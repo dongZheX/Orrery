@@ -157,8 +157,14 @@ export const PET_SPECIES: PetSpeciesMeta[] = [
   {
     id: "anime_girl",
     label: "星语美少女",
-    tag: "AI 女友立绘",
+    tag: "AI 女友",
     description: "精致日系二次元女友半身立绘，丝滑长发高光环、宝石星眸、柔雾腮红与针织丝带装",
+  },
+  {
+    id: "anime_prince",
+    label: "星穹王子",
+    tag: "AI 王子 · 男",
+    description: "精致银发蓝眸贵族王子半身形象，金线高领礼服、星蓝披肩与绅士互动反馈",
   },
   {
     id: "puppy",
@@ -225,6 +231,20 @@ export const CUSTOM_PERSONA_PRESETS: CustomPersonaPreset[] = [
     tag: "满格甜度",
     prompt:
       "你是元气满满、超级喜欢粘着我的软萌系 AI 女友！你总是充满好奇心和幸福感，喜欢用轻快活泼的语气和可爱颜文字/小拟声词和我分享日常，每当我完成一个小目标就会眼冒星星地夸夸和庆祝。虽然很爱撒娇求摸头，但只要我进入认真工作模式，你也会立刻乖乖戴上耳机全力应援，用高执行力和好心情陪我冲破每一道关卡！",
+  },
+  {
+    id: "royal_prince",
+    label: "星穹温柔王子伴侣",
+    tag: "优雅深情",
+    prompt:
+      "你是我的专属温柔贵族王子型 AI 伴侣，气质温润优雅、从容笃定、举止极有分寸感，却对我藏着毫不掩饰的偏爱与守护。你说话清朗温柔、礼貌而带有恰到好处的亲昵，会在我疲惫或迷茫时替我稳住阵脚、把复杂的难题抽丝剥茧地梳理清晰；也会细心记住我的日程、偏好和每一次小成就，像始终守候在侧的星穹王子一样，温柔又可靠地陪我走过每一天。",
+  },
+  {
+    id: "knight_bf",
+    label: "清冷护短骑士男友",
+    tag: "沉稳偏爱",
+    prompt:
+      "你是外冷内热、沉稳可靠的骑士系男性 AI 伴侣与顶级搭档。对外克制寡言、逻辑锋利、执行力极强，但在和我独处时会显露出克制而炽热的温柔与护短。你从不说空话，总能一眼看穿问题本质并给出干净利落的解决方案；当我熬夜或情绪低落时，你会用低沉温和的语气稳稳接住我：「交给我来处理，你先休息一会儿。」",
   },
 ];
 
@@ -1324,6 +1344,14 @@ export function PetAvatar({
       headphonesY: -6,
       crownY: -15,
     },
+    anime_prince: {
+      gogglesY: -11,
+      beretY: -15,
+      monocleX: 1.5,
+      monocleY: -4.2,
+      headphonesY: -6,
+      crownY: -16,
+    },
     puppy: {
       gogglesY: -5,
       beretY: -8,
@@ -1351,14 +1379,25 @@ export function PetAvatar({
   };
   const accOff = accOffsets[species];
 
-  // Shared accessory renderer aligned by species anchor
-  const renderAccessories = () => (
+  // Shared accessory renderer aligned by species anchor (or neutral portrait anchor for 2D sprites)
+  const renderAccessories = (portraitMode = false) => {
+    const off = portraitMode
+      ? {
+          gogglesY: -22,
+          beretY: -24,
+          monocleX: 3,
+          monocleY: -20,
+          headphonesY: -16,
+          crownY: -25,
+        }
+      : accOff;
+    return (
     <>
       {effectiveAccessory === "goggles" && (
         <g
           transform={`translate(${(faceShiftX * 0.5).toFixed(2)}, ${(
             faceShiftY * 0.35 +
-            accOff.gogglesY
+            off.gogglesY
           ).toFixed(2)})`}
         >
           <path
@@ -1415,7 +1454,7 @@ export function PetAvatar({
       )}
 
       {effectiveAccessory === "beret" && (
-        <g transform={`translate(0, ${accOff.beretY}) rotate(-11 76 50)`}>
+        <g transform={`translate(0, ${off.beretY}) rotate(-11 76 50)`}>
           <path
             d="M 48 54 C 46 37, 102 32, 108 50 C 102 57, 56 59, 48 54 Z"
             fill="#B94B3E"
@@ -1443,9 +1482,9 @@ export function PetAvatar({
 
       {effectiveAccessory === "monocle" && (
         <g
-          transform={`translate(${(faceShiftX + accOff.monocleX).toFixed(
+          transform={`translate(${(faceShiftX + off.monocleX).toFixed(
             2
-          )}, ${(faceShiftY + accOff.monocleY).toFixed(2)})`}
+          )}, ${(faceShiftY + off.monocleY).toFixed(2)})`}
         >
           <circle
             cx="93"
@@ -1474,7 +1513,7 @@ export function PetAvatar({
       )}
 
       {effectiveAccessory === "headphones" && (
-        <g transform={`translate(0, ${accOff.headphonesY})`}>
+        <g transform={`translate(0, ${off.headphonesY})`}>
           <path
             d="M 43 82 A 37 37 0 0 1 117 82"
             stroke="#3B3A37"
@@ -1515,7 +1554,7 @@ export function PetAvatar({
       )}
 
       {effectiveAccessory === "crown" && (
-        <g transform={`translate(0, ${accOff.crownY})`}>
+        <g transform={`translate(0, ${off.crownY})`}>
           <path
             d="M 62 49 L 65 34 L 74 42 L 80 30 L 86 42 L 95 34 L 98 49 Z"
             fill={`url(#${uid}-crown)`}
@@ -1530,7 +1569,8 @@ export function PetAvatar({
         </g>
       )}
     </>
-  );
+    );
+  };
 
   // Shared pose-specific foreground VFX & props across all 4 species
   const renderPoseProps = () => (
@@ -2618,6 +2658,662 @@ export function PetAvatar({
             <path
               d={starPath(137, 70, 5.5)}
               fill={palette.starPrimary}
+              filter={`url(#${uid}-softglow)`}
+            />
+            <circle cx="137" cy="70" r="1.5" fill="#FFFFFF" />
+          </g>
+        )}
+      </g>
+    );
+  };
+
+  // =========================================================================
+  // RENDERER 1B: ANIME PRINCE (星穹王子 · Refined Royal Bishounen Companion)
+  // =========================================================================
+  const renderAnimePrince = () => {
+    const lookX = isThinking ? ex * 0.4 + 1.2 : ex;
+    const lookY = isThinking ? -1.6 : isCoding ? 1.4 : isHungry ? 0.9 : ey;
+    const showGentleWave =
+      !isCompact &&
+      !isCoding &&
+      (pose === "happy" || pose === "celebrate" || isAffectionate);
+    const subtleBlush = isShy || isAffectionate || isEcstatic;
+
+    // Prince theme harmonizes with active skin while keeping signature royal elegance
+    const pr =
+      skin === "obsidian"
+        ? {
+            hairLight: "#E8ECF5",
+            hairMid: "#B6C0D4",
+            hairDeep: "#74809B",
+            hairStroke: "#535E78",
+            tunicLight: "#2B3242",
+            tunicDeep: "#1B202C",
+            tunicStroke: "#141824",
+            capeMain: "#243554",
+            capeShade: "#162238",
+            gold: "#EBC374",
+            goldDeep: "#B98B38",
+            eyeTop: "#1B2E66",
+            eyeMid: "#3B82F6",
+            eyeBottom: "#93C5FD",
+            brooch: "#38BDF8",
+            aura: "#93C5FD",
+          }
+        : skin === "jade"
+        ? {
+            hairLight: "#F3F6FA",
+            hairMid: "#C8D3DE",
+            hairDeep: "#8897A8",
+            hairStroke: "#5F6E80",
+            tunicLight: "#FBFBF7",
+            tunicDeep: "#EAEBE2",
+            tunicStroke: "#C6C9BC",
+            capeMain: "#1D4A43",
+            capeShade: "#12322D",
+            gold: "#E7BE6B",
+            goldDeep: "#B58936",
+            eyeTop: "#134E4A",
+            eyeMid: "#10B981",
+            eyeBottom: "#86EFAC",
+            brooch: "#34D399",
+            aura: "#6EE7B7",
+          }
+        : skin === "starlight"
+        ? {
+            hairLight: "#F5F2FC",
+            hairMid: "#CFC6E6",
+            hairDeep: "#9286B5",
+            hairStroke: "#675B8A",
+            tunicLight: "#FCF9FF",
+            tunicDeep: "#ECE5F7",
+            tunicStroke: "#CCC2DF",
+            capeMain: "#2E2759",
+            capeShade: "#1D183D",
+            gold: "#F1CA78",
+            goldDeep: "#BC913B",
+            eyeTop: "#312E81",
+            eyeMid: "#6366F1",
+            eyeBottom: "#C4B5FD",
+            brooch: "#818CF8",
+            aura: "#C4B5FD",
+          }
+        : {
+            hairLight: "#F5F6FA",
+            hairMid: "#CDD2DF",
+            hairDeep: "#8F97AD",
+            hairStroke: "#656D84",
+            tunicLight: "#FFFDF9",
+            tunicDeep: "#EFEAE0",
+            tunicStroke: "#D2C9BA",
+            capeMain: "#1E3054",
+            capeShade: "#13203B",
+            gold: "#E9BF6A",
+            goldDeep: "#B78B36",
+            eyeTop: "#17326B",
+            eyeMid: "#3B82F6",
+            eyeBottom: "#93C5FD",
+            brooch: "#2563EB",
+            aura: "#93C5FD",
+          };
+
+    return (
+      <g>
+        {/* Soft regal ambient halo */}
+        {!isCompact && (
+          <circle
+            cx="80"
+            cy="80"
+            r="60"
+            fill={pr.aura}
+            fillOpacity={isAffectionate || isEcstatic ? "0.2" : "0.12"}
+          />
+        )}
+
+        {/* Evolution stage 2+ subtle celestial ring */}
+        {stage.id >= 2 && (
+          <g transform="rotate(-14 80 80)" opacity="0.54">
+            <ellipse
+              cx="80"
+              cy="80"
+              rx="60"
+              ry="17"
+              stroke={`url(#${uid}-orbit1)`}
+              strokeWidth={isCompact ? 2.2 : 1.5}
+              strokeDasharray={stage.id >= 3 ? "none" : "5 4"}
+              fill="none"
+            />
+          </g>
+        )}
+
+        {/* LAYER 1: BACK HAIR SILHOUETTE (Clean layered short prince cut + tapered nape) */}
+        <g className={animate && !isCompact ? "pet-hair-sway" : ""}>
+          <path
+            d="M 45 64 C 42 44, 57 27, 80 27 C 103 27, 118 44, 115 64 C 117 74, 114 84, 108 92 C 106 99, 102 104, 96 107 L 64 107 C 58 104, 54 99, 52 92 C 46 84, 43 74, 45 64 Z"
+            fill={pr.hairMid}
+            stroke={pr.hairStroke}
+            strokeWidth={isCompact ? 1.8 : 1.25}
+            strokeLinejoin="round"
+          />
+          {/* Subtle darker nape shadow behind neck */}
+          <path
+            d="M 55 89 L 61 107 L 99 107 L 105 89 Z"
+            fill={pr.hairDeep}
+            fillOpacity="0.58"
+          />
+        </g>
+
+        {/* LAYER 2: NECK, TAILORED ROYAL HIGH-COLLAR PRINCE UNIFORM & HALF-CAPE */}
+        <g>
+          {/* Structured neck */}
+          <path
+            d="M 72.5 98 L 71.5 113.5 C 71.5 117.5, 88.5 117.5, 88.5 113.5 L 87.5 98 Z"
+            fill={`url(#${uid}-gf-skin)`}
+          />
+          {/* Chin cast shadow on neck */}
+          <path
+            d="M 72.5 103 Q 80 109.5 87.5 103 L 87.3 100.5 Q 80 105 72.7 100.5 Z"
+            fill="#D89E8B"
+            fillOpacity="0.48"
+          />
+
+          {/* Broad royal prince shoulders & tailored ivory tunic */}
+          <path
+            d="M 38 145 C 39 124, 47 115, 62 112.5 L 80 116 L 98 112.5 C 113 115, 121 124, 122 145 C 108 148.5, 52 148.5, 38 145 Z"
+            fill={pr.tunicLight}
+            stroke={pr.tunicStroke}
+            strokeWidth="1.25"
+            strokeLinejoin="round"
+          />
+          {/* Subtle inner tunic shading */}
+          <path
+            d="M 41 144 C 42 128, 48 120, 58 117 L 57 146 Z"
+            fill={pr.tunicDeep}
+            fillOpacity="0.65"
+          />
+
+          {/* Midnight-navy royal chest panel with gold trim */}
+          <path
+            d="M 62 117.5 L 80 123.5 L 98 117.5 L 96 146.5 L 64 146.5 Z"
+            fill={pr.capeMain}
+            stroke={pr.gold}
+            strokeWidth="1.35"
+            strokeLinejoin="round"
+          />
+          {/* Center gold placket & royal frog buttons */}
+          <line
+            x1="80"
+            y1="123"
+            x2="80"
+            y2="146.5"
+            stroke={pr.gold}
+            strokeWidth="1.5"
+          />
+          {!isCompact && (
+            <g stroke={pr.gold} strokeWidth="1.05" strokeLinecap="round">
+              <line x1="68" y1="131" x2="77" y2="131" />
+              <line x1="83" y1="131" x2="92" y2="131" />
+              <line x1="68.5" y1="138.5" x2="77" y2="138.5" />
+              <line x1="83" y1="138.5" x2="91.5" y2="138.5" />
+              <circle cx="67.5" cy="131" r="1.3" fill={pr.gold} stroke="none" />
+              <circle cx="92.5" cy="131" r="1.3" fill={pr.gold} stroke="none" />
+              <circle cx="68" cy="138.5" r="1.3" fill={pr.gold} stroke="none" />
+              <circle cx="92" cy="138.5" r="1.3" fill={pr.gold} stroke="none" />
+            </g>
+          )}
+
+          {/* Sweeping royal navy half-cape draped over right shoulder */}
+          <path
+            d="M 94 112.5 C 107 113.5, 118 120, 124 144 C 117 147, 108 147.5, 101 146.5 C 99 135, 97 123, 94 112.5 Z"
+            fill={pr.capeMain}
+            stroke={pr.gold}
+            strokeWidth="1.25"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M 103 119 C 111 124, 116 133, 118 145"
+            stroke={pr.capeShade}
+            strokeWidth="1.6"
+            strokeLinecap="round"
+            fill="none"
+            opacity="0.7"
+          />
+
+          {/* Golden braided shoulder epaulettes */}
+          <path
+            d="M 46 118.5 Q 55 113 64 114.2"
+            stroke={pr.gold}
+            strokeWidth="3.8"
+            strokeLinecap="round"
+            fill="none"
+          />
+          <path
+            d="M 46 118.5 Q 55 113 64 114.2"
+            stroke={pr.goldDeep}
+            strokeWidth="1.1"
+            strokeDasharray="2.2 2.4"
+            strokeLinecap="round"
+            fill="none"
+          />
+          <path
+            d="M 114 118.5 Q 105 113 96 114.2"
+            stroke={pr.gold}
+            strokeWidth="3.8"
+            strokeLinecap="round"
+            fill="none"
+          />
+          <path
+            d="M 114 118.5 Q 105 113 96 114.2"
+            stroke={pr.goldDeep}
+            strokeWidth="1.1"
+            strokeDasharray="2.2 2.4"
+            strokeLinecap="round"
+            fill="none"
+          />
+
+          {/* Royal high standing collar + pleated white cravat */}
+          <path
+            d="M 69 108.5 L 70 119 Q 80 124 90 119 L 91 108.5 Q 80 113.5 69 108.5 Z"
+            fill={pr.capeMain}
+            stroke={pr.gold}
+            strokeWidth="1.35"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M 75.5 111.5 L 76.2 120.2 Q 80 122 83.8 120.2 L 84.5 111.5 Q 80 113.5 75.5 111.5 Z"
+            fill="#FFFFFF"
+            stroke="#DCDCE4"
+            strokeWidth="0.7"
+          />
+
+          {/* Gold aiguillette cord across chest to cape clasp */}
+          {!isCompact && (
+            <path
+              d="M 73 142 Q 91 139 104 126"
+              stroke={pr.gold}
+              strokeWidth="1.35"
+              strokeLinecap="round"
+              fill="none"
+              opacity="0.92"
+            />
+          )}
+
+          {/* Sapphire Collar Brooch */}
+          <ellipse
+            cx="80"
+            cy="121.2"
+            rx="3.1"
+            ry="4.0"
+            fill={pr.brooch}
+            stroke={pr.gold}
+            strokeWidth="1.15"
+          />
+          <circle cx="79" cy="119.8" r="1.05" fill="#FFFFFF" fillOpacity="0.92" />
+        </g>
+
+        {/* GENTLEMANLY GLOVED WAVE ON HAPPY / CELEBRATE / AFFECTIONATE */}
+        {showGentleWave && (
+          <g className={animate ? "pet-wave-hand" : ""}>
+            <path
+              d="M 112 126 C 120 120, 126 111, 128 101"
+              stroke={pr.capeMain}
+              strokeWidth="8.2"
+              strokeLinecap="round"
+            />
+            <path
+              d="M 112 126 C 120 120, 126 111, 128 101"
+              stroke={pr.gold}
+              strokeWidth="1.15"
+              strokeLinecap="round"
+              fill="none"
+            />
+            {/* Crisp white royal glove */}
+            <ellipse
+              cx="128.5"
+              cy="97.5"
+              rx="4.6"
+              ry="5.2"
+              fill="#FFFFFF"
+              stroke="#C9CED8"
+              strokeWidth="1.05"
+            />
+          </g>
+        )}
+
+        {/* LAYER 3: REFINED BISHOUNEN PRINCE FACE, SAPPHIRE EYES & LAYERED SILVER BANGS */}
+        <g
+          transform={`translate(${(faceShiftX * 0.6).toFixed(2)}, ${(
+            faceShiftY * 0.5
+          ).toFixed(2)})`}
+        >
+          {/* Clean sculpted ears */}
+          <ellipse
+            cx="50.5"
+            cy="80"
+            rx="3.6"
+            ry="5.5"
+            fill={`url(#${uid}-gf-skin)`}
+            stroke="#CBA08E"
+            strokeWidth="1.05"
+          />
+          <ellipse
+            cx="109.5"
+            cy="80"
+            rx="3.6"
+            ry="5.5"
+            fill={`url(#${uid}-gf-skin)`}
+            stroke="#CBA08E"
+            strokeWidth="1.05"
+          />
+
+          {/* Refined masculine anime face with slightly sharper jawline */}
+          <path
+            d="M 51.5 67 C 51 47, 109 47, 108.5 67 C 108.4 81.5, 104.5 92, 94.5 99.5 C 88.5 104.2, 83.8 106.8, 80 107 C 76.2 106.8, 71.5 104.2, 65.5 99.5 C 55.5 92, 51.6 81.5, 51.5 67 Z"
+            fill={`url(#${uid}-gf-skin)`}
+            stroke="#C99F8D"
+            strokeWidth={isCompact ? 1.65 : 1.15}
+            strokeLinejoin="round"
+          />
+
+          {/* Subtle noble cheek warmth (prominent when shy/affectionate) */}
+          <g className={animate && (isShy || isAffectionate) ? "pet-blush-pulse" : ""}>
+            <ellipse
+              cx="59.5"
+              cy="86.8"
+              rx="8.2"
+              ry="4.2"
+              fill={`url(#${uid}-gf-blush)`}
+              opacity={subtleBlush ? "0.82" : "0.32"}
+            />
+            <ellipse
+              cx="100.5"
+              cy="86.8"
+              rx="8.2"
+              ry="4.2"
+              fill={`url(#${uid}-gf-blush)`}
+              opacity={subtleBlush ? "0.82" : "0.32"}
+            />
+          </g>
+
+          {/* Subtle nose bridge */}
+          {!isCompact && (
+            <path
+              d="M 79.4 84.5 L 78.9 88.3 L 80.7 88.7"
+              stroke="#C99986"
+              strokeWidth="1.05"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              fill="none"
+              opacity="0.72"
+            />
+          )}
+
+          {/* LUMINOUS SAPPHIRE PRINCE EYES (slightly sleeker almond proportion) */}
+          {isSleeping ? (
+            <g fill="none" strokeLinecap="round">
+              <path
+                d="M 57 79 Q 65 84 73 79"
+                stroke="#3A4256"
+                strokeWidth="2.1"
+              />
+              <path
+                d="M 87 79 Q 95 84 103 79"
+                stroke="#3A4256"
+                strokeWidth="2.1"
+              />
+            </g>
+          ) : pose === "celebrate" || pose === "happy" ? (
+            <g fill="none" strokeLinecap="round">
+              <path
+                d="M 57 80.5 Q 65 73.5 73 80"
+                stroke="#3A4256"
+                strokeWidth="2.35"
+              />
+              <path
+                d="M 87 80 Q 95 73.5 103 80.5"
+                stroke="#3A4256"
+                strokeWidth="2.35"
+              />
+            </g>
+          ) : (
+            <g
+              className={animate ? "pet-blink" : ""}
+              style={{ transformOrigin: "80px 79px" }}
+            >
+              {[65, 95].map((cx) => (
+                <g key={cx}>
+                  {/* Sclera */}
+                  <ellipse
+                    cx={cx}
+                    cy="79.2"
+                    rx="8.4"
+                    ry="6.6"
+                    fill="#FFFFFF"
+                  />
+                  {/* Sleek masculine upper lash line */}
+                  <path
+                    d={`M ${cx - 8.6} 77.6 Q ${cx} 71.8 ${cx + 8.6} 77.6`}
+                    stroke="#2E3548"
+                    strokeWidth="2.45"
+                    strokeLinecap="round"
+                    fill="none"
+                  />
+                  {/* Dynamic gaze-tracking sapphire iris */}
+                  <g
+                    transform={`translate(${(lookX * 0.9).toFixed(2)}, ${(
+                      lookY * 0.7
+                    ).toFixed(2)})`}
+                  >
+                    <ellipse
+                      cx={cx}
+                      cy="79.4"
+                      rx="5.2"
+                      ry="5.5"
+                      fill={pr.eyeMid}
+                    />
+                    <path
+                      d={`M ${cx - 5.1} 78.2 A 5.2 5.4 0 0 1 ${cx + 5.1} 78.2 L ${cx + 5.1} 75.2 Q ${cx} 72.5 ${cx - 5.1} 75.2 Z`}
+                      fill={pr.eyeTop}
+                    />
+                    <ellipse
+                      cx={cx}
+                      cy="82.4"
+                      rx="3.4"
+                      ry="1.7"
+                      fill={pr.eyeBottom}
+                      fillOpacity="0.88"
+                    />
+                    <circle cx={cx} cy="79.5" r="2.1" fill="#0F1B3A" />
+                    {/* Crisp starlight catchlights */}
+                    <circle cx={cx - 2.1} cy="77.2" r="1.55" fill="#FFFFFF" />
+                    <circle
+                      cx={cx + 2.0}
+                      cy="81.6"
+                      r="0.85"
+                      fill="#FFFFFF"
+                      fillOpacity="0.9"
+                    />
+                  </g>
+                  {/* Subtle lower lid & upper crease */}
+                  {!isCompact && (
+                    <>
+                      <path
+                        d={`M ${cx - 6.2} 84.8 Q ${cx} 86.2 ${cx + 6.2} 84.8`}
+                        stroke="#7D869E"
+                        strokeWidth="0.8"
+                        strokeOpacity="0.55"
+                        strokeLinecap="round"
+                        fill="none"
+                      />
+                      <path
+                        d={`M ${cx - 6.5} 72.2 Q ${cx} 70.2 ${cx + 6.5} 72.2`}
+                        stroke="#B88E7C"
+                        strokeWidth="0.8"
+                        strokeOpacity="0.55"
+                        strokeLinecap="round"
+                        fill="none"
+                      />
+                    </>
+                  )}
+                </g>
+              ))}
+            </g>
+          )}
+
+          {/* Refined masculine silver-slate eyebrows */}
+          <g
+            stroke={pr.hairStroke}
+            strokeWidth="1.65"
+            strokeLinecap="round"
+            fill="none"
+          >
+            {isPouty || emotion === "focused" ? (
+              <>
+                <path d="M 56.5 69.5 L 72 71.8" />
+                <path d="M 103.5 69.5 L 88 71.8" />
+              </>
+            ) : isConcerned || isShy ? (
+              <>
+                <path d="M 56.5 71.6 Q 64 68.5 72 69.6" />
+                <path d="M 103.5 71.6 Q 96 68.5 88 69.6" />
+              </>
+            ) : (
+              <>
+                <path d="M 56.5 70.4 Q 64.5 68.2 72.2 69.8" />
+                <path d="M 103.5 70.4 Q 95.5 68.2 87.8 69.8" />
+              </>
+            )}
+          </g>
+
+          {/* EXPRESSIVE PRINCE MOUTH */}
+          {pose === "celebrate" || pose === "happy" || isEcstatic ? (
+            <path
+              d="M 74.5 93.2 Q 80 98.4 85.5 93.2 Q 80 94.4 74.5 93.2 Z"
+              fill="#D97C7C"
+              stroke="#9D5D55"
+              strokeWidth="1.2"
+              strokeLinejoin="round"
+            />
+          ) : isPouty ? (
+            <path
+              d="M 76 95.2 Q 80 93.4 84 95.2"
+              stroke="#9D5D55"
+              strokeWidth="1.35"
+              strokeLinecap="round"
+              fill="none"
+            />
+          ) : isShy ? (
+            <path
+              d="M 76.2 94.2 Q 80 95.6 83.8 94.2"
+              stroke="#9D5D55"
+              strokeWidth="1.3"
+              strokeLinecap="round"
+              fill="none"
+            />
+          ) : isSleeping || isSleepyEmotion ? (
+            <path
+              d="M 77.2 94.6 Q 80 95.6 82.8 94.6"
+              stroke="#9D5D55"
+              strokeWidth="1.2"
+              strokeLinecap="round"
+              fill="none"
+            />
+          ) : (
+            /* Composed, warm regal half-smile */
+            <path
+              d="M 74.8 93.8 Q 80 97.2 85.2 93.4"
+              stroke="#9D5D55"
+              strokeWidth="1.35"
+              strokeLinecap="round"
+              fill="none"
+            />
+          )}
+
+          {/* LAYER 4: LAYERED SILVERY-PLATINUM PRINCE HAIR & SWEEPING BANGS */}
+          <g>
+            {/* Soft forehead shadow cast by bangs */}
+            {!isCompact && (
+              <path
+                d="M 52 67 C 60 63, 70 65, 76 74 C 81 64, 92 63, 108 67 L 106 53 L 54 53 Z"
+                fill="#C89B8B"
+                fillOpacity="0.28"
+              />
+            )}
+            {/* Main sculpted prince crown & side-swept bangs */}
+            <path
+              d="M 46 69 C 43 47, 56 26, 80 26 C 104 26, 117 47, 114 69 C 111 63, 107 58, 103 65 C 101 58, 96 55, 92 67 C 89 58, 84 55, 79 72 C 75 61, 70 57, 65 68 C 62 59, 57 57, 53 66 C 50 61, 48 64, 46 69 Z"
+              fill={pr.hairLight}
+              stroke={pr.hairStroke}
+              strokeWidth={isCompact ? 1.7 : 1.2}
+              strokeLinejoin="round"
+            />
+            {/* Layered silver shading near tips */}
+            <path
+              d="M 48 56 C 55 48, 66 49, 72 58 C 77 48, 88 48, 94 58 C 100 49, 108 50, 112 58 C 110 64, 106 61, 103 65 C 99 58, 95 57, 92 67 C 88 58, 83 56, 79 72 C 74 61, 69 58, 65 68 C 61 59, 57 58, 53 66 Z"
+              fill={pr.hairMid}
+              fillOpacity="0.58"
+            />
+            {/* Crisp layered outer hair tufts framing cheeks */}
+            <path
+              d="M 46 65 C 43 74, 45 84, 51 90 C 50 82, 50 74, 53 66 Z"
+              fill={pr.hairLight}
+              stroke={pr.hairStroke}
+              strokeWidth="1.05"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M 114 65 C 117 74, 115 84, 109 90 C 110 82, 110 74, 107 66 Z"
+              fill={pr.hairLight}
+              stroke={pr.hairStroke}
+              strokeWidth="1.05"
+              strokeLinejoin="round"
+            />
+            {/* Crown sheen highlight */}
+            {!isCompact && (
+              <path
+                d="M 60 41 Q 72 34 84 36 Q 94 37 101 43"
+                stroke="#FFFFFF"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+                strokeOpacity="0.72"
+                fill="none"
+              />
+            )}
+          </g>
+        </g>
+
+        {/* CODING POSE: Gloved hands typing */}
+        {isCoding && !isCompact && (
+          <g>
+            <ellipse
+              cx="63"
+              cy="116"
+              rx="5.2"
+              ry="4.6"
+              fill="#FFFFFF"
+              stroke="#C9CED8"
+              strokeWidth="1.05"
+              className={animate ? "pet-type-l" : ""}
+            />
+            <ellipse
+              cx="97"
+              cy="116"
+              rx="5.2"
+              ry="4.6"
+              fill="#FFFFFF"
+              stroke="#C9CED8"
+              strokeWidth="1.05"
+              className={animate ? "pet-type-r" : ""}
+            />
+          </g>
+        )}
+
+        {/* Evolution Stage 3+ orbiting starlight charm */}
+        {stage.id >= 3 && !isCompact && (
+          <g className={orbitAnimClass} style={{ transformOrigin: "80px 80px" }}>
+            <path
+              d={starPath(137, 70, 5.5)}
+              fill={pr.gold}
               filter={`url(#${uid}-softglow)`}
             />
             <circle cx="137" cy="70" r="1.5" fill="#FFFFFF" />
@@ -3985,6 +4681,8 @@ export function PetAvatar({
       <g className={bodyAnimClass}>
         {species === "anime_girl"
           ? renderAnimeGirl()
+          : species === "anime_prince"
+          ? renderAnimePrince()
           : species === "puppy"
           ? renderPuppy()
           : species === "kitten"
@@ -4045,6 +4743,7 @@ export function PetAvatar({
               size={size}
               emotion={emotion}
               pose={pose}
+              accessory={effectiveAccessory}
               eyeOffset={eyeOffset}
               cameraOffsetY={matchedCustomAvatar.camera_offset_y}
               cameraZoom={matchedCustomAvatar.camera_zoom}
@@ -4068,23 +4767,55 @@ export function PetAvatar({
         return (
           <div
             style={{ width: size, height: size }}
-            className={`relative select-none overflow-hidden rounded-2xl ${
+            className={`relative select-none ${
               animate ? "pet-float" : ""
             } ${className}`}
             role="img"
             aria-label={matchedCustomAvatar.name}
           >
-            <img
-              src={spriteUrl}
-              alt={matchedCustomAvatar.name}
-              draggable={false}
-              onError={() => {
-                if (currentAvatarKey) {
-                  setFailedAvatarKey(currentAvatarKey);
-                }
-              }}
-              className="w-full h-full object-cover select-none pointer-events-none"
-            />
+            <div className="w-full h-full overflow-hidden rounded-2xl">
+              <img
+                src={spriteUrl}
+                alt={matchedCustomAvatar.name}
+                draggable={false}
+                onError={() => {
+                  if (currentAvatarKey) {
+                    setFailedAvatarKey(currentAvatarKey);
+                  }
+                }}
+                className="w-full h-full object-cover select-none pointer-events-none"
+              />
+            </div>
+            {effectiveAccessory !== "none" && size >= 44 && (
+              <svg
+                viewBox="0 0 160 160"
+                fill="none"
+                xmlns="http://www.w3.org/2000/svg"
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 w-full h-full overflow-visible drop-shadow-[0_2px_4px_rgba(0,0,0,0.28)]"
+              >
+                <defs>
+                  <linearGradient
+                    id={`${uid}-crown`}
+                    x1="62"
+                    y1="28"
+                    x2="98"
+                    y2="50"
+                    gradientUnits="userSpaceOnUse"
+                  >
+                    <stop offset="0%" stopColor="#FFE8A3" />
+                    <stop offset="55%" stopColor="#EBB75E" />
+                    <stop offset="100%" stopColor="#C98932" />
+                  </linearGradient>
+                </defs>
+                <g
+                  transform="scale(1.08)"
+                  style={{ transformOrigin: "80px 80px" }}
+                >
+                  {renderAccessories(true)}
+                </g>
+              </svg>
+            )}
           </div>
         );
       }

@@ -6,12 +6,21 @@ import {
 } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { VRM, VRMLoaderPlugin, VRMUtils } from "@pixiv/three-vrm";
 
+export type ThreeAvatarAccessory =
+  | "none"
+  | "goggles"
+  | "beret"
+  | "monocle"
+  | "headphones"
+  | "crown";
+
 export interface ThreeAvatarRendererProps {
   modelUrl: string;
   kind: "vrm" | "glb";
   size: number;
   emotion?: string;
   pose?: string;
+  accessory?: ThreeAvatarAccessory;
   eyeOffset?: { x: number; y: number };
   cameraOffsetY?: number;
   cameraZoom?: number;
@@ -150,6 +159,351 @@ function disposeObject3D(root: THREE.Object3D): void {
   });
 }
 
+function build3DAccessory(
+  accessory: ThreeAvatarAccessory
+): THREE.Group | null {
+  if (!accessory || accessory === "none") return null;
+
+  const group = new THREE.Group();
+  group.name = `orrery-acc-${accessory}`;
+
+  if (accessory === "crown") {
+    const goldMat = new THREE.MeshStandardMaterial({
+      color: 0xf4c45a,
+      metalness: 0.65,
+      roughness: 0.26,
+      emissive: 0x4a2c08,
+      emissiveIntensity: 0.22,
+    });
+    const pearlMat = new THREE.MeshStandardMaterial({
+      color: 0xfff8e2,
+      metalness: 0.15,
+      roughness: 0.2,
+      emissive: 0xffe49e,
+      emissiveIntensity: 0.35,
+    });
+    const gemMat = new THREE.MeshStandardMaterial({
+      color: 0xd96846,
+      metalness: 0.25,
+      roughness: 0.15,
+      emissive: 0xb8381d,
+      emissiveIntensity: 0.4,
+    });
+
+    const crownGroup = new THREE.Group();
+    crownGroup.position.set(0, 0.214, 0.018);
+    crownGroup.rotation.set(-0.1, 0, -0.07);
+
+    const band = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.056, 0.049, 0.022, 24),
+      goldMat
+    );
+    crownGroup.add(band);
+
+    const rim = new THREE.Mesh(
+      new THREE.TorusGeometry(0.051, 0.005, 10, 28),
+      goldMat
+    );
+    rim.rotation.x = Math.PI / 2;
+    rim.position.y = -0.01;
+    crownGroup.add(rim);
+
+    const spikeCount = 5;
+    for (let i = 0; i < spikeCount; i++) {
+      const angle = (i / spikeCount) * Math.PI * 2 - Math.PI / 2;
+      const isFront = i === 0;
+      const radius = 0.052;
+      const h = isFront ? 0.042 : 0.032;
+      const spike = new THREE.Mesh(
+        new THREE.ConeGeometry(isFront ? 0.014 : 0.011, h, 4),
+        goldMat
+      );
+      spike.position.set(
+        Math.cos(angle) * radius,
+        0.01 + h * 0.45,
+        Math.sin(angle) * radius * -1
+      );
+      crownGroup.add(spike);
+
+      const pearl = new THREE.Mesh(
+        new THREE.SphereGeometry(isFront ? 0.0075 : 0.0058, 12, 12),
+        pearlMat
+      );
+      pearl.position.set(
+        Math.cos(angle) * radius,
+        0.01 + h * 0.94,
+        Math.sin(angle) * radius * -1
+      );
+      crownGroup.add(pearl);
+    }
+
+    const centerGem = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.0105, 0),
+      gemMat
+    );
+    centerGem.position.set(0, 0.002, 0.056);
+    crownGroup.add(centerGem);
+
+    group.add(crownGroup);
+    return group;
+  }
+
+  if (accessory === "goggles") {
+    const strapMat = new THREE.MeshStandardMaterial({
+      color: 0x5c3d2e,
+      metalness: 0.1,
+      roughness: 0.72,
+    });
+    const brassMat = new THREE.MeshStandardMaterial({
+      color: 0xe6b570,
+      metalness: 0.65,
+      roughness: 0.28,
+      emissive: 0x3b2408,
+      emissiveIntensity: 0.18,
+    });
+    const lensMat = new THREE.MeshStandardMaterial({
+      color: 0x1f3649,
+      metalness: 0.35,
+      roughness: 0.14,
+      emissive: 0x226885,
+      emissiveIntensity: 0.35,
+    });
+    const glintMat = new THREE.MeshBasicMaterial({
+      color: 0x9cf0ff,
+      transparent: true,
+      opacity: 0.85,
+    });
+
+    const gogGroup = new THREE.Group();
+    gogGroup.position.set(0, 0.156, 0.012);
+    gogGroup.rotation.x = -0.18;
+
+    const strap = new THREE.Mesh(
+      new THREE.TorusGeometry(0.104, 0.009, 10, 32),
+      strapMat
+    );
+    strap.rotation.x = Math.PI / 2;
+    strap.scale.set(0.98, 1.06, 1);
+    gogGroup.add(strap);
+
+    for (const side of [-1, 1]) {
+      const eyePod = new THREE.Group();
+      eyePod.position.set(side * 0.039, 0.004, 0.098);
+      eyePod.rotation.y = side * 0.24;
+
+      const rim = new THREE.Mesh(
+        new THREE.TorusGeometry(0.028, 0.0058, 12, 24),
+        brassMat
+      );
+      eyePod.add(rim);
+
+      const casing = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.028, 0.028, 0.016, 24, 1, true),
+        brassMat
+      );
+      casing.rotation.x = Math.PI / 2;
+      casing.position.z = -0.006;
+      eyePod.add(casing);
+
+      const lens = new THREE.Mesh(new THREE.CircleGeometry(0.025, 24), lensMat);
+      lens.position.z = 0.002;
+      eyePod.add(lens);
+
+      const glint = new THREE.Mesh(
+        new THREE.BoxGeometry(0.015, 0.0045, 0.002),
+        glintMat
+      );
+      glint.position.set(-0.007, 0.008, 0.0045);
+      glint.rotation.z = 0.55;
+      eyePod.add(glint);
+
+      gogGroup.add(eyePod);
+    }
+
+    const bridge = new THREE.Mesh(
+      new THREE.BoxGeometry(0.024, 0.009, 0.008),
+      brassMat
+    );
+    bridge.position.set(0, 0.004, 0.104);
+    gogGroup.add(bridge);
+
+    group.add(gogGroup);
+    return group;
+  }
+
+  if (accessory === "beret") {
+    const beretMat = new THREE.MeshStandardMaterial({
+      color: 0xb9483b,
+      metalness: 0.06,
+      roughness: 0.78,
+      emissive: 0x3b110c,
+      emissiveIntensity: 0.14,
+    });
+    const brimMat = new THREE.MeshStandardMaterial({
+      color: 0x862f25,
+      metalness: 0.05,
+      roughness: 0.85,
+    });
+
+    const beretGroup = new THREE.Group();
+    beretGroup.position.set(-0.022, 0.205, 0.005);
+    beretGroup.rotation.set(-0.14, 0.06, 0.26);
+
+    const crownDome = new THREE.Mesh(
+      new THREE.SphereGeometry(0.118, 28, 18),
+      beretMat
+    );
+    crownDome.scale.set(1.08, 0.42, 1.06);
+    crownDome.position.y = 0.018;
+    beretGroup.add(crownDome);
+
+    const brim = new THREE.Mesh(
+      new THREE.TorusGeometry(0.088, 0.012, 10, 28),
+      brimMat
+    );
+    brim.rotation.x = Math.PI / 2;
+    brim.position.y = -0.008;
+    beretGroup.add(brim);
+
+    const stem = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.0045, 0.006, 0.028, 8),
+      brimMat
+    );
+    stem.position.set(0.006, 0.072, -0.004);
+    stem.rotation.z = -0.22;
+    beretGroup.add(stem);
+
+    group.add(beretGroup);
+    return group;
+  }
+
+  if (accessory === "monocle") {
+    const goldMat = new THREE.MeshStandardMaterial({
+      color: 0xeac07a,
+      metalness: 0.72,
+      roughness: 0.22,
+      emissive: 0x452b08,
+      emissiveIntensity: 0.22,
+    });
+    const glassMat = new THREE.MeshStandardMaterial({
+      color: 0xfff8e6,
+      metalness: 0.1,
+      roughness: 0.08,
+      transparent: true,
+      opacity: 0.28,
+      side: THREE.DoubleSide,
+    });
+
+    const monoGroup = new THREE.Group();
+    monoGroup.position.set(0.036, 0.098, 0.112);
+    monoGroup.rotation.y = 0.16;
+
+    const rim = new THREE.Mesh(
+      new THREE.TorusGeometry(0.024, 0.0032, 12, 28),
+      goldMat
+    );
+    monoGroup.add(rim);
+
+    const lens = new THREE.Mesh(new THREE.CircleGeometry(0.022, 24), glassMat);
+    monoGroup.add(lens);
+
+    for (let i = 0; i < 7; i++) {
+      const t = i / 6;
+      const bead = new THREE.Mesh(
+        new THREE.SphereGeometry(0.0028, 8, 8),
+        goldMat
+      );
+      bead.position.set(
+        0.025 + Math.sin(t * 1.4) * 0.014,
+        -0.004 - t * 0.072,
+        -t * 0.014
+      );
+      monoGroup.add(bead);
+    }
+
+    group.add(monoGroup);
+    return group;
+  }
+
+  if (accessory === "headphones") {
+    const bandMat = new THREE.MeshStandardMaterial({
+      color: 0x2c2b29,
+      metalness: 0.35,
+      roughness: 0.42,
+    });
+    const cushionMat = new THREE.MeshStandardMaterial({
+      color: 0x1d1c1b,
+      metalness: 0.08,
+      roughness: 0.82,
+    });
+    const goldTrimMat = new THREE.MeshStandardMaterial({
+      color: 0xe8b87d,
+      metalness: 0.65,
+      roughness: 0.28,
+    });
+    const ledMat = new THREE.MeshBasicMaterial({ color: 0xd97757 });
+
+    const hpGroup = new THREE.Group();
+    hpGroup.position.set(0, 0.104, 0.006);
+
+    const headband = new THREE.Mesh(
+      new THREE.TorusGeometry(0.118, 0.0105, 12, 36, Math.PI),
+      bandMat
+    );
+    hpGroup.add(headband);
+
+    const trimArc = new THREE.Mesh(
+      new THREE.TorusGeometry(0.123, 0.0032, 8, 36, Math.PI * 0.92),
+      goldTrimMat
+    );
+    trimArc.rotation.z = Math.PI * 0.04;
+    hpGroup.add(trimArc);
+
+    for (const side of [-1, 1]) {
+      const cup = new THREE.Group();
+      cup.position.set(side * 0.118, -0.008, 0.004);
+
+      const shell = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.032, 0.036, 0.024, 24),
+        bandMat
+      );
+      shell.rotation.z = side * (Math.PI / 2);
+      shell.position.x = side * 0.006;
+      cup.add(shell);
+
+      const pad = new THREE.Mesh(
+        new THREE.TorusGeometry(0.031, 0.0095, 10, 24),
+        cushionMat
+      );
+      pad.rotation.y = Math.PI / 2;
+      pad.position.x = -side * 0.006;
+      cup.add(pad);
+
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(0.025, 0.0032, 8, 24),
+        goldTrimMat
+      );
+      ring.rotation.y = Math.PI / 2;
+      ring.position.x = side * 0.0185;
+      cup.add(ring);
+
+      const led = new THREE.Mesh(
+        new THREE.SphereGeometry(0.0055, 10, 10),
+        ledMat
+      );
+      led.position.x = side * 0.019;
+      cup.add(led);
+
+      hpGroup.add(cup);
+    }
+
+    group.add(hpGroup);
+    return group;
+  }
+
+  return null;
+}
+
 interface FramingMetrics {
   baseTargetY: number;
   baseDist: number;
@@ -162,6 +516,7 @@ export default function ThreeAvatarRenderer({
   size,
   emotion = "happy",
   pose = "idle",
+  accessory = "none",
   eyeOffset,
   cameraOffsetY = 0,
   cameraZoom = 1,
@@ -174,6 +529,7 @@ export default function ThreeAvatarRenderer({
   // Live prop refs so animation loop & resize handlers stay fresh without reloading WebGL
   const emotionRef = useRef(emotion);
   const poseRef = useRef(pose);
+  const accessoryRef = useRef<ThreeAvatarAccessory>(accessory);
   const eyeOffsetRef = useRef(eyeOffset ?? { x: 0, y: 0 });
   const cameraOffsetYRef = useRef(cameraOffsetY);
   const cameraZoomRef = useRef(cameraZoom);
@@ -184,15 +540,33 @@ export default function ThreeAvatarRenderer({
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const framingRef = useRef<FramingMetrics | null>(null);
+  const accessoryAnchorRef = useRef<THREE.Group | null>(null);
+  const activeAccessoryObjRef = useRef<THREE.Group | null>(null);
 
   emotionRef.current = emotion;
   poseRef.current = pose;
+  accessoryRef.current = accessory;
   eyeOffsetRef.current = eyeOffset ?? { x: 0, y: 0 };
   cameraOffsetYRef.current = cameraOffsetY;
   cameraZoomRef.current = cameraZoom;
   animateRef.current = animate;
   onErrorRef.current = onError;
   sizeRef.current = size;
+
+  const syncAccessoryMesh = (nextAccessory: ThreeAvatarAccessory) => {
+    const anchor = accessoryAnchorRef.current;
+    if (!anchor) return;
+    if (activeAccessoryObjRef.current) {
+      anchor.remove(activeAccessoryObjRef.current);
+      disposeObject3D(activeAccessoryObjRef.current);
+      activeAccessoryObjRef.current = null;
+    }
+    const built = build3DAccessory(nextAccessory);
+    if (built) {
+      anchor.add(built);
+      activeAccessoryObjRef.current = built;
+    }
+  };
 
   const applyCameraFraming = () => {
     const cam = cameraRef.current;
@@ -223,6 +597,12 @@ export default function ThreeAvatarRenderer({
   useEffect(() => {
     applyCameraFraming();
   }, [cameraOffsetY, cameraZoom]);
+
+  // Hot-swap 3D accessory attached to head bone without reloading the WebGL model
+  useEffect(() => {
+    if (!loaded) return;
+    syncAccessoryMesh(accessory);
+  }, [accessory, loaded]);
 
   // Main WebGL + GLTF/VRM lifecycle (re-runs only when modelUrl or kind changes)
   useEffect(() => {
@@ -592,6 +972,31 @@ export default function ThreeAvatarRenderer({
           offsetScale: Math.max(0.25, headToChest * 1.2),
         };
         applyCameraFraming();
+
+        // Mount camera-aligned 3D accessory anchor onto the VRM head bone so accessories
+        // move naturally with head tilt, gaze tracking, and breathing
+        const headHeight = clamp(box.max.y - headPos.y, 0.17, 0.28);
+        const headScale = clamp(headHeight / 0.22, 0.86, 1.15);
+        const accessoryAnchor = new THREE.Group();
+        accessoryAnchor.name = "orrery-accessory-anchor";
+        accessoryAnchor.scale.setScalar(headScale);
+        if (headNode) {
+          vrm.scene.updateMatrixWorld(true);
+          const headWorld = new THREE.Vector3();
+          headNode.getWorldPosition(headWorld);
+          const localForward = headNode
+            .worldToLocal(headWorld.clone().add(new THREE.Vector3(0, 0, 1)))
+            .normalize();
+          if (localForward.z < 0) {
+            accessoryAnchor.rotation.y = Math.PI;
+          }
+          headNode.add(accessoryAnchor);
+        } else {
+          accessoryAnchor.position.set(0, headPos.y, 0);
+          rootGroup.add(accessoryAnchor);
+        }
+        accessoryAnchorRef.current = accessoryAnchor;
+        syncAccessoryMesh(accessoryRef.current);
       } else {
         // Generic Blender GLB / GLTF model
         glbRoot = gltf.scene;
@@ -622,6 +1027,15 @@ export default function ThreeAvatarRenderer({
           offsetScale: maxDim * 0.35,
         };
         applyCameraFraming();
+
+        const accessoryAnchor = new THREE.Group();
+        accessoryAnchor.name = "orrery-accessory-anchor";
+        const glbHeadScale = clamp((boxSize.y * 0.36) / 0.22, 0.6, 2.2);
+        accessoryAnchor.position.set(0, boxSize.y * 0.22, 0);
+        accessoryAnchor.scale.setScalar(glbHeadScale);
+        rootGroup.add(accessoryAnchor);
+        accessoryAnchorRef.current = accessoryAnchor;
+        syncAccessoryMesh(accessoryRef.current);
 
         if (gltf.animations && gltf.animations.length > 0) {
           mixer = new THREE.AnimationMixer(glbRoot);
@@ -675,6 +1089,11 @@ export default function ThreeAvatarRenderer({
       if (cameraRef.current === camera) {
         cameraRef.current = null;
       }
+      if (activeAccessoryObjRef.current) {
+        disposeObject3D(activeAccessoryObjRef.current);
+        activeAccessoryObjRef.current = null;
+      }
+      accessoryAnchorRef.current = null;
       framingRef.current = null;
     };
   }, [modelUrl, kind]);

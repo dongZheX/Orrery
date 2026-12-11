@@ -966,13 +966,13 @@ export function PetSanctuaryModal({
             <section>
               <div className="flex items-center justify-between mb-2.5">
                 <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
-                  内置基础形态 · 4 选 1
+                  内置基础形态 · 5 选 1
                 </h3>
                 <span className="text-[11px] text-[var(--text-muted)]">
-                  点击即可实时切回内置二次元少女、小狗、小猫或星灵
+                  点击即可实时切回内置少女、王子、小狗、小猫或星灵
                 </span>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
                 {PET_SPECIES.map((sp) => {
                   const active =
                     !pet.custom_avatar_id &&
@@ -1532,7 +1532,7 @@ export function PetSanctuaryModal({
                           <Sparkles className="w-4 h-4 text-[var(--accent)]" />
                         ) : (
                           <PetAvatar
-                            pet={pet}
+                            pet={{ ...pet, custom_avatar_id: null }}
                             accessoryOverride={acc.id}
                             pose="idle"
                             size={34}
@@ -1604,7 +1604,7 @@ export function PetSanctuaryModal({
                       </span>
                       <div className={unlocked ? "" : "grayscale opacity-65"}>
                         <PetAvatar
-                          pet={pet}
+                          pet={{ ...pet, custom_avatar_id: null }}
                           levelOverride={st.minLevel}
                           accessoryOverride="none"
                           pose={isCurrent ? "happy" : "idle"}

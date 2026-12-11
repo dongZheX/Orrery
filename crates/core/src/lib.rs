@@ -1286,6 +1286,14 @@ fn pet_species_flavor_cue(species: &str, action: &str) -> &'static str {
         ("orb", "poke") => "（球体像果冻一样轻颤了一下）",
         ("orb", "gift") => "（把这份心意收进旋转的星核里）",
         ("orb", "nap") => "（调暗星芒进入柔和呼吸灯模式）",
+        ("anime_prince", "pet") => "（微微俯身任你轻触发梢，眼底漾开温柔笑意）",
+        ("anime_prince", "greet") => "（优雅地向你行了个绅士致意礼）",
+        ("anime_prince", "feed") => "（微笑着接过点心，清朗地轻声道谢）",
+        ("anime_prince", "play") => "（唇角微扬，从容地陪你放松片刻）",
+        ("anime_prince", "praise") => "（耳尖微微泛红，温和地轻笑了一声）",
+        ("anime_prince", "poke") => "（无奈又纵容地轻轻扶了扶高领徽章）",
+        ("anime_prince", "gift") => "（郑重地把礼物收进怀中，眼中满是珍视）",
+        ("anime_prince", "nap") => "（披着星蓝披肩闭目小憩，呼吸平稳清浅）",
         (_, "pet") => "（眼角弯弯地轻轻蹭近掌心）",
         (_, "greet") => "（眨眨眼睛朝你挥了挥手）",
         (_, "feed") => "（眼睛一亮，开心地抿了一口）",
@@ -1535,7 +1543,10 @@ impl PetState {
         }
 
         if let Some(raw_species) = species
-            && !matches!(raw_species, "anime_girl" | "puppy" | "kitten" | "orb")
+            && !matches!(
+                raw_species,
+                "anime_girl" | "anime_prince" | "puppy" | "kitten" | "orb"
+            )
         {
             return Err(CoreError::Config(format!(
                 "invalid pet species: {raw_species}"
@@ -1702,6 +1713,7 @@ impl PetState {
     /// system prompt stays byte-identical across turns and preserves prefix KV-Cache.
     pub fn personal_agent_persona_prompt(&self) -> String {
         let species_desc = match self.species.as_str() {
+            "anime_prince" => "anime_prince (温润优雅的星穹王子男性桌面伴侣)",
             "puppy" => "puppy (忠诚活泼的小狗桌面伴侣)",
             "kitten" => "kitten (灵巧治愈的猫咪桌面伴侣)",
             "orb" => "orb (星灵光球形态的科技感桌面伴侣)",
@@ -2942,7 +2954,7 @@ mod tests {
             "custom",
         ];
         let actions = ["pet", "greet", "feed", "play", "praise", "poke", "gift", "nap"];
-        let species_list = ["anime_girl", "puppy", "kitten", "orb"];
+        let species_list = ["anime_girl", "anime_prince", "puppy", "kitten", "orb"];
 
         // Every personality must produce a unique line for each action
         for action in actions {

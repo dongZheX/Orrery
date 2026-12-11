@@ -564,7 +564,12 @@ export type AgentEvent =
 
 export type PetSkin = "terracotta" | "obsidian" | "jade" | "starlight";
 
-export type PetSpecies = "anime_girl" | "puppy" | "kitten" | "orb";
+export type PetSpecies =
+  | "anime_girl"
+  | "anime_prince"
+  | "puppy"
+  | "kitten"
+  | "orb";
 
 export type PetPersonality =
   | "warm"

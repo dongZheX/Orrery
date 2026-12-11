@@ -7,7 +7,10 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "clean:target": "bash ../../scripts/clean-target.sh",
+    "clean:target:aggressive": "bash ../../scripts/clean-target.sh --aggressive",
+    "build:standalone": "bash ../../scripts/build-standalone.sh"
   },
   "dependencies": {
     "@pixiv/three-vrm": "^3.6.1",

@@ -60,3 +60,10 @@ cr-browser = { path = "crates/browser" }
 cr-computer-use = { path = "crates/computer_use" }
 cr-mcp = { path = "crates/mcp" }
 cr-harness = { path = "crates/harness" }
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "packed"
+
+[profile.dev.package."*"]
+debug = 0
