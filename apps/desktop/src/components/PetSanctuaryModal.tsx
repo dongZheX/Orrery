@@ -227,9 +227,18 @@ export function PetSanctuaryModal({
 
   const customAvatars = useCustomAvatars();
   const [presetAvatars, setPresetAvatars] = useState<Preset3DAvatar[]>([]);
+  const genderForSpecies = (sp?: PetSpecies): "all" | "female" | "male" =>
+    sp === "anime_girl"
+      ? "female"
+      : sp === "anime_prince"
+      ? "male"
+      : "all";
   const [presetGenderFilter, setPresetGenderFilter] = useState<
     "all" | "female" | "male"
-  >("all");
+  >(() => genderForSpecies(pet.species ?? "anime_girl"));
+  useEffect(() => {
+    setPresetGenderFilter(genderForSpecies(pet.species ?? "anime_girl"));
+  }, [pet.species]);
   const [importingAvatar, setImportingAvatar] = useState(false);
   const [installingPresetId, setInstallingPresetId] = useState<string | null>(
     null
@@ -1092,7 +1101,11 @@ export function PetSanctuaryModal({
                 <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-3 space-y-2.5">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <span className="text-[11.5px] font-semibold text-[var(--text-primary)]">
-                      精选 3D 伴侣图鉴（男女 10 款 · 一键切换/下载）
+                      {presetGenderFilter === "female"
+                        ? "精选 3D 伴侣图鉴 · 女生角色（随基础形象联动）"
+                        : presetGenderFilter === "male"
+                        ? "精选 3D 伴侣图鉴 · 男生角色（随基础形象联动）"
+                        : "精选 3D 伴侣图鉴（男女 10 款 · 一键切换/下载）"}
                     </span>
                     <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-subtle)] text-[10.5px]">
                       {(

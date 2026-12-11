@@ -52,6 +52,10 @@ function inferWorkspaceRootFromPaths(paths: string[]): string | null {
 
   // Prefer known default workspace folder root if present
   for (const p of valid) {
+    const isolatedMatch = p.match(/^(.*\/Orrery-Workspaces\/[^/]+)\//);
+    if (isolatedMatch) {
+      return isolatedMatch[1];
+    }
     const marker = "/claude-rust-workspace/";
     const idx = p.indexOf(marker);
     if (idx !== -1) {

@@ -4387,11 +4387,17 @@ export function App() {
               <button
                 onClick={handlePickWorkspace}
                 className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-subtle)] text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                title={activeSession.workspace_dir}
+                title={`当前会话工作区：${activeSession.workspace_dir}（点击可切换目录）`}
               >
                 <FolderOpen className="w-3 h-3" />
                 <span className="truncate max-w-[110px]">
-                  {activeSession.workspace_dir.split("/").pop()}
+                  {activeSession.workspace_dir.endsWith("/Orrery-Workspaces/companion")
+                    ? "伴侣工作区"
+                    : /\/Orrery-Workspaces\/s-[A-Za-z0-9_-]+$/.test(
+                        activeSession.workspace_dir
+                      )
+                    ? "独立工作区"
+                    : activeSession.workspace_dir.split("/").pop()}
                 </span>
               </button>
             )}

@@ -563,10 +563,16 @@ export function PersonalAgentView({
   const [presetAvatarsError, setPresetAvatarsError] = useState<string | null>(
     null
   );
+  const genderForSpecies = (sp?: PetSpecies): "all" | "female" | "male" =>
+    sp === "anime_girl"
+      ? "female"
+      : sp === "anime_prince"
+      ? "male"
+      : "all";
   const [presetGalleryOpen, setPresetGalleryOpen] = useState(true);
   const [presetGenderFilter, setPresetGenderFilter] = useState<
     "all" | "female" | "male"
-  >("all");
+  >(() => genderForSpecies(pet.species ?? "anime_girl"));
   const [installingPresetId, setInstallingPresetId] = useState<string | null>(
     null
   );
@@ -582,7 +588,9 @@ export function PersonalAgentView({
   }, [pet.name]);
 
   useEffect(() => {
-    setSpeciesDraft(pet.species ?? "anime_girl");
+    const nextSpecies = pet.species ?? "anime_girl";
+    setSpeciesDraft(nextSpecies);
+    setPresetGenderFilter(genderForSpecies(nextSpecies));
   }, [pet.species]);
 
   useEffect(() => {

@@ -239,19 +239,52 @@ struct CreateSessionInput {
     workspace_dir: Option<String>,
 }
 
+pub(crate) fn default_session_workspace_dir(session_id: &str) -> PathBuf {
+    let clean: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(12)
+        .collect();
+    let slug = if clean.is_empty() {
+        "default".to_string()
+    } else {
+        format!("s-{clean}")
+    };
+    dirs::document_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Orrery-Workspaces")
+        .join(slug)
+}
+
+pub(crate) fn default_companion_workspace_dir() -> PathBuf {
+    dirs::document_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Orrery-Workspaces")
+        .join("companion")
+}
+
 #[tauri::command]
 fn create_session(
     state: State<'_, AppState>,
     input: CreateSessionInput,
 ) -> Result<Session, String> {
     let settings = state.storage.load_settings().map_err(err_str)?;
+    let explicit_ws = input
+        .workspace_dir
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| settings.default_workspace.filter(|s| !s.trim().is_empty()));
     let mut session = Session::new(
         input.title.unwrap_or_else(|| "New Chat".into()),
         input.mode.unwrap_or(SessionMode::Chat),
         input.provider.unwrap_or(settings.default_provider),
         input.model.unwrap_or(settings.default_model),
-        input.workspace_dir.or(settings.default_workspace),
+        explicit_ws,
     );
+    if session.workspace_dir.is_none() {
+        let isolated_ws = default_session_workspace_dir(&session.id);
+        let _ = std::fs::create_dir_all(&isolated_ws);
+        session.workspace_dir = Some(isolated_ws.to_string_lossy().to_string());
+    }
     session.project_id = input.project_id;
     state.storage.create_session(&session).map_err(err_str)?;
     Ok(session)
@@ -1884,6 +1917,7 @@ async fn resolve_local_preview_url_core(
             roots.push(PathBuf::from(sws));
         }
         if let Some(doc) = dirs::document_dir() {
+            roots.push(doc.join("Orrery-Workspaces"));
             roots.push(doc.join("claude-rust-workspace"));
         }
 
@@ -2985,19 +3019,42 @@ fn ensure_pet_personal_session(storage: &Storage, pet: &mut PetState) -> cr_core
         .map(ToString::to_string);
 
     if let Some(ref sid) = stale_sid
-        && let Some(sess) = storage.get_session(sid)?
+        && let Some(mut sess) = storage.get_session(sid)?
     {
+        if sess.workspace_dir.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            let ws = default_companion_workspace_dir();
+            let _ = std::fs::create_dir_all(&ws);
+            let ws_str = ws.to_string_lossy().to_string();
+            let _ = storage.update_session_meta(
+                &sess.id,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(ws_str.as_str())),
+                None,
+            );
+            sess.workspace_dir = Some(ws_str);
+        }
         return Ok(sess);
     }
 
     let settings = storage.load_settings()?;
     let (provider, model) = pick_pet_session_provider_and_model(&settings);
+    let companion_ws = settings
+        .default_workspace
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            let ws = default_companion_workspace_dir();
+            let _ = std::fs::create_dir_all(&ws);
+            ws.to_string_lossy().to_string()
+        });
     let mut session = Session::new(
         pet_personal_session_title(&pet.name),
         SessionMode::Chat,
         provider,
         model,
-        settings.default_workspace,
+        Some(companion_ws),
     );
     session.pinned = true;
     storage.create_session(&session)?;

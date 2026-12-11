@@ -390,8 +390,14 @@ Use tools seamlessly on demand whenever the task calls for action:
     let ws_info = session
         .workspace_dir
         .as_deref()
+        .filter(|w| !w.trim().is_empty())
         .map(|w| format!("Workspace: {w}"))
-        .unwrap_or_else(|| "Workspace: ~/Documents/claude-rust-workspace".into());
+        .unwrap_or_else(|| {
+            format!(
+                "Workspace: {}",
+                crate::default_session_workspace_dir(&session.id).display()
+            )
+        });
 
     let mut prompt = format!(
         "You are Orrery, a thoughtful local-first AI assistant.\n\n\
@@ -1514,14 +1520,30 @@ async fn run_single_turn(
     let workspace_path = session
         .workspace_dir
         .as_deref()
-        .or(settings.default_workspace.as_deref())
+        .filter(|w| !w.trim().is_empty())
+        .or_else(|| settings.default_workspace.as_deref().filter(|w| !w.trim().is_empty()))
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::document_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("claude-rust-workspace")
-        });
+        .unwrap_or_else(|| crate::default_session_workspace_dir(session_id));
     let _ = std::fs::create_dir_all(&workspace_path);
+    if session
+        .workspace_dir
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        let ws_str = workspace_path.to_string_lossy().to_string();
+        let _ = ctx.storage.update_session_meta(
+            session_id,
+            None,
+            None,
+            None,
+            None,
+            Some(Some(ws_str.as_str())),
+            None,
+        );
+        session.workspace_dir = Some(ws_str);
+    }
 
     let cowork = CoworkExecutor::new(&workspace_path);
     let browser = BrowserController::new()?;
