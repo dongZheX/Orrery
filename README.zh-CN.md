@@ -70,6 +70,24 @@
 
 ---
 
+### 4. 全能右侧工作台 — 逐页 PPT / Office 套件 & 自检内置浏览器
+随时按 `⌘ \` 展开右侧工作台，在对话旁无缝切换 **智能作品**、**协作白板**、**Word / Excel / 幻灯片（PPT）**、**内置浏览器** 与 **本地工作区**——支持自动排版质检、`.pptx / .pdf / .html / .md` 四格式原生导出，以及在内置浏览器里边预览网页边一键让 AI「检查效果」与「总结此页」。
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/workbench-slides.png" width="100%" alt="右侧工作台 — PPT 幻灯片与 Office 套件" />
+      <p align="center"><em>幻灯片 & Office 工坊 — 16:9 实时编辑、自动排版检测、5 套精选配色、全屏演示与四格式导出</em></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/workbench-browser.png" width="100%" alt="右侧工作台 — 内置自检浏览器" />
+      <p align="center"><em>内置浏览器 — 对话旁实时预览本地/在线网页，支持原生网页 / AI 精读切换、一键「检查效果」与「总结此页」</em></p>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## 为什么选择 Orrery？
 
 | 产品体验 | 单厂商官方客户端 | 常见多模型套壳客户端 | **Orrery** |

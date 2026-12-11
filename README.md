@@ -70,6 +70,24 @@ Every morning when your schedule is empty, your companion gently asks *"What are
 
 ---
 
+### 4. Right Workbench — Live Slides (PPT), Office Suite & Self-Verifying Browser
+Toggle the Right Workbench anytime (`⌘ \`) to switch seamlessly across **Live Artifacts**, **Whiteboard**, **Word / Excel / Slides (PPT)**, **Built-In Browser**, and **Local Workspace** right beside your conversation — complete with automatic slide layout checks, 4-format export (`.pptx` / `.pdf` / `.html` / `.md`), and one-click AI visual self-verification inside the browser.
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/workbench-slides.png" width="100%" alt="Right Workbench — Live PPT & Office Studio" />
+      <p align="center"><em>Slides & Office Studio — 16:9 live deck editor, layout health check, 5 themes, fullscreen presenter & 4-format export</em></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/workbench-browser.png" width="100%" alt="Right Workbench — Built-In Self-Verifying Browser" />
+      <p align="center"><em>Built-In Browser — live local/web app preview beside chat, AI Reader mode, one-click Inspect Effect & Summarize</em></p>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## Why Orrery?
 
 | Experience | Single-Vendor Official Desktop | Typical Multi-Model Wrapper | **Orrery** |
