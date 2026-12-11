@@ -14,12 +14,16 @@ import type {
   PetState,
 } from "../types";
 
-import type { Pet3DAnimalBreedId } from "./ThreePetAnimalRenderer";
+export type Pet3DAnimalBreedId =
+  | "pet3d:dog-golden"
+  | "pet3d:dog-labrador"
+  | "pet3d:dog-shiba"
+  | "pet3d:dog-corgi"
+  | "pet3d:cat-abyssinian"
+  | "pet3d:cat-bsh-cream"
+  | "pet3d:cat-ragdoll";
 
 const LazyThreeAvatarRenderer = lazy(() => import("./ThreeAvatarRenderer"));
-const LazyThreePetAnimalRenderer = lazy(
-  () => import("./ThreePetAnimalRenderer")
-);
 
 let customAvatarsCache: CustomAvatarDescriptor[] = [];
 let customAvatarsLoaded = false;
@@ -198,6 +202,8 @@ export interface Pet3DAnimalBreedMeta {
   tag: string;
   description: string;
   accentColor: string;
+  imageUrl: string;
+  modelUrl: string;
 }
 
 export const PET_3D_ANIMAL_BREEDS: Pet3DAnimalBreedMeta[] = [
@@ -205,73 +211,71 @@ export const PET_3D_ANIMAL_BREEDS: Pet3DAnimalBreedMeta[] = [
     id: "pet3d:dog-golden",
     species: "puppy",
     name: "金毛寻回犬",
-    tag: "暖金治愈",
-    description: "暖蜜金色长毛、软垂双耳与蓬松奶油围脖，温柔笑眼摇羽尾",
+    tag: "3D 萌犬",
+    description: "暖蜜金色长毛、软垂双耳与蓬松奶油围脖，温柔笑眼",
     accentColor: "#E3A84E",
+    imageUrl: "/avatars/breeds/dog-golden.jpg",
+    modelUrl: "/avatars/breeds/dog-golden.glb",
   },
   {
     id: "pet3d:dog-labrador",
     species: "puppy",
     name: "拉布拉多",
-    tag: "元气陪伴",
-    description: "顺滑香槟奶白被毛、标志水獭尾与圆润大眼，忠诚又活泼",
+    tag: "3D 萌犬",
+    description: "顺滑香槟奶白被毛、软垂耳与圆润大眼，忠诚又活泼",
     accentColor: "#DFC89B",
+    imageUrl: "/avatars/breeds/dog-labrador.jpg",
+    modelUrl: "/avatars/breeds/dog-labrador.glb",
   },
   {
     id: "pet3d:dog-shiba",
     species: "puppy",
     name: "元气柴犬",
-    tag: "卷尾豆眉",
+    tag: "3D 萌犬",
     description: "浓郁赤柴毛色、奶油腮帮与豆豆眉、标志甜甜圈卷尾",
     accentColor: "#D87638",
+    imageUrl: "/avatars/breeds/dog-shiba.jpg",
+    modelUrl: "/avatars/breeds/dog-shiba.glb",
   },
   {
     id: "pet3d:dog-corgi",
     species: "puppy",
     name: "短腿柯基",
-    tag: "雷达大耳",
-    description: "杏色通鼻线与蓬松白围脖、超大灵动雷达耳与短腿摇小尾",
+    tag: "3D 萌犬",
+    description: "杏色通鼻线与蓬松白围脖、超大灵动雷达耳与微笑脸",
     accentColor: "#E49248",
-  },
-  {
-    id: "pet3d:cat-duo",
-    species: "kitten",
-    name: "双猫同框（阿比 & 乳白）",
-    tag: "双猫互动",
-    description: "阿比西尼亚猫与英短乳白并肩同坐，一起眨眼抖耳、同步追随目光",
-    accentColor: "#C87A52",
+    imageUrl: "/avatars/breeds/dog-corgi.jpg",
+    modelUrl: "/avatars/breeds/dog-corgi.glb",
   },
   {
     id: "pet3d:cat-abyssinian",
     species: "kitten",
     name: "阿比西尼亚猫",
-    tag: "琥珀优雅",
-    description: "红棕肉桂色短毛与深棕背线、杯状大耳、明澈琥珀杏眼与修长摆尾",
+    tag: "3D 萌猫",
+    description: "红棕肉桂色短毛与深棕背线、杯状大耳与明澈琥珀眼",
     accentColor: "#B95F36",
+    imageUrl: "/avatars/breeds/cat-abyssinian.jpg",
+    modelUrl: "/avatars/breeds/cat-abyssinian.glb",
   },
   {
     id: "pet3d:cat-bsh-cream",
     species: "kitten",
     name: "英短乳白",
-    tag: "圆脸发腮",
-    description: "圆润奶油杏色发腮大脸、雪白围兜与白手套、圆滚滚金铜大眼",
+    tag: "3D 萌猫",
+    description: "圆润奶油杏色发腮大脸、雪白围兜与白手套、金铜大眼",
     accentColor: "#E8C79B",
-  },
-  {
-    id: "pet3d:cat-calico",
-    species: "kitten",
-    name: "奶油三花猫",
-    tag: "招财萌花",
-    description: "奶油白底搭配焦糖橘与炭灰三花色块、粉嫩耳廓与灵动榛果眼",
-    accentColor: "#DE7A3E",
+    imageUrl: "/avatars/breeds/cat-bsh-cream.jpg",
+    modelUrl: "/avatars/breeds/cat-bsh-cream.glb",
   },
   {
     id: "pet3d:cat-ragdoll",
     species: "kitten",
     name: "蓝眸布偶猫",
-    tag: "仙气蓝瞳",
+    tag: "3D 萌猫",
     description: "蓬松雪白长毛围脖、柔和海豹重点色面具与璀璨蓝宝石星眸",
     accentColor: "#4592EA",
+    imageUrl: "/avatars/breeds/cat-ragdoll.jpg",
+    modelUrl: "/avatars/breeds/cat-ragdoll.glb",
   },
 ];
 
@@ -4791,24 +4795,87 @@ export function PetAvatar({
     </svg>
   );
 
+  const renderPortraitWith3DTilt = (
+    imgUrl: string,
+    label: string,
+    isSmall: boolean
+  ) => {
+    const tiltStyle =
+      animate && !isSmall
+        ? {
+            transform: `perspective(520px) rotateY(${(ex * 3.8).toFixed(
+              2
+            )}deg) rotateX(${(-ey * 2.8).toFixed(2)}deg)`,
+            transition: "transform 160ms ease-out",
+          }
+        : undefined;
+    return (
+      <div
+        style={{ width: size, height: size, ...tiltStyle }}
+        className={`relative select-none ${
+          animate && !isSmall ? "pet-float" : ""
+        } ${className}`}
+        role="img"
+        aria-label={label}
+        title={label}
+      >
+        <div
+          className={`w-full h-full overflow-hidden ${
+            isSmall ? "rounded-full" : "rounded-2xl shadow-xs"
+          }`}
+        >
+          <img
+            src={imgUrl}
+            alt={label}
+            draggable={false}
+            onError={() => {
+              if (currentAvatarKey) {
+                setFailedAvatarKey(currentAvatarKey);
+              }
+            }}
+            className="w-full h-full object-cover select-none pointer-events-none"
+          />
+        </div>
+        {effectiveAccessory !== "none" && size >= 44 && (
+          <svg
+            viewBox="0 0 160 160"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 w-full h-full overflow-visible drop-shadow-[0_2px_4px_rgba(0,0,0,0.28)]"
+          >
+            <defs>
+              <linearGradient
+                id={`${uid}-crown`}
+                x1="62"
+                y1="28"
+                x2="98"
+                y2="50"
+                gradientUnits="userSpaceOnUse"
+              >
+                <stop offset="0%" stopColor="#FFE8A3" />
+                <stop offset="55%" stopColor="#EBB75E" />
+                <stop offset="100%" stopColor="#C98932" />
+              </linearGradient>
+            </defs>
+            <g
+              transform="scale(1.08)"
+              style={{ transformOrigin: "80px 80px" }}
+            >
+              {renderAccessories(true)}
+            </g>
+          </svg>
+        )}
+      </div>
+    );
+  };
+
   if (matched3DAnimalBreed && !customAvatarFailed) {
     if (size <= 56) {
-      return (
-        <div
-          style={{ width: size, height: size }}
-          className={`relative select-none ${className}`}
-          role="img"
-          aria-label={`${matched3DAnimalBreed.name} (3D)`}
-          title={`${matched3DAnimalBreed.name} · 3D 品种`}
-        >
-          {renderBuiltinSvg()}
-          <span
-            className="pointer-events-none absolute -bottom-0.5 -right-0.5 px-1 rounded-full bg-[#241E1C] text-[#F7D7C7] font-code font-bold leading-tight ring-1 ring-white/80"
-            style={{ fontSize: Math.max(7, Math.round(size * 0.22)) }}
-          >
-            3D
-          </span>
-        </div>
+      return renderPortraitWith3DTilt(
+        matched3DAnimalBreed.imageUrl,
+        matched3DAnimalBreed.name,
+        true
       );
     }
 
@@ -4817,16 +4884,19 @@ export function PetAvatar({
         style={{ width: size, height: size }}
         className={`relative select-none ${className}`}
         role="img"
-        aria-label={`${matched3DAnimalBreed.name} (3D)`}
+        aria-label={`${matched3DAnimalBreed.name} (3D GLB)`}
       >
         <Suspense fallback={renderBuiltinSvg()}>
-          <LazyThreePetAnimalRenderer
-            breedId={matched3DAnimalBreed.id}
+          <LazyThreeAvatarRenderer
+            modelUrl={matched3DAnimalBreed.modelUrl}
+            kind="glb"
             size={size}
             emotion={emotion}
             pose={pose}
             accessory={effectiveAccessory}
             eyeOffset={eyeOffset}
+            cameraOffsetY={0}
+            cameraZoom={1.06}
             animate={animate}
             onError={() => {
               if (currentAvatarKey) {
@@ -4908,59 +4978,10 @@ export function PetAvatar({
         matchedCustomAvatar.emotion_urls?.[emotion] ||
         matchedCustomAvatar.model_url;
       if (spriteUrl) {
-        return (
-          <div
-            style={{ width: size, height: size }}
-            className={`relative select-none ${
-              animate ? "pet-float" : ""
-            } ${className}`}
-            role="img"
-            aria-label={matchedCustomAvatar.name}
-          >
-            <div className="w-full h-full overflow-hidden rounded-2xl">
-              <img
-                src={spriteUrl}
-                alt={matchedCustomAvatar.name}
-                draggable={false}
-                onError={() => {
-                  if (currentAvatarKey) {
-                    setFailedAvatarKey(currentAvatarKey);
-                  }
-                }}
-                className="w-full h-full object-cover select-none pointer-events-none"
-              />
-            </div>
-            {effectiveAccessory !== "none" && size >= 44 && (
-              <svg
-                viewBox="0 0 160 160"
-                fill="none"
-                xmlns="http://www.w3.org/2000/svg"
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 w-full h-full overflow-visible drop-shadow-[0_2px_4px_rgba(0,0,0,0.28)]"
-              >
-                <defs>
-                  <linearGradient
-                    id={`${uid}-crown`}
-                    x1="62"
-                    y1="28"
-                    x2="98"
-                    y2="50"
-                    gradientUnits="userSpaceOnUse"
-                  >
-                    <stop offset="0%" stopColor="#FFE8A3" />
-                    <stop offset="55%" stopColor="#EBB75E" />
-                    <stop offset="100%" stopColor="#C98932" />
-                  </linearGradient>
-                </defs>
-                <g
-                  transform="scale(1.08)"
-                  style={{ transformOrigin: "80px 80px" }}
-                >
-                  {renderAccessories(true)}
-                </g>
-              </svg>
-            )}
-          </div>
+        return renderPortraitWith3DTilt(
+          spriteUrl,
+          matchedCustomAvatar.name,
+          size <= 44
         );
       }
     }

@@ -7647,8 +7647,19 @@ pub fn run() {
             test_remote_bridge,
             seal_secrets_to_keychain,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Orrery desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building Orrery desktop application")
+        .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event
+                && let Some(main_win) = app_handle.get_webview_window("main")
+            {
+                let _ = main_win.unminimize();
+                let _ = main_win.show();
+                let _ = main_win.set_focus();
+            }
+            let _ = (app_handle, event);
+        });
 }
 
 #[cfg(test)]

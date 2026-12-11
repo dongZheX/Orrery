@@ -1119,6 +1119,86 @@ export function PetSanctuaryModal({
                 </div>
               </div>
 
+              {/* User-imported custom avatars FIRST (e.g., user's own high-fidelity cats / custom models) */}
+              {userCustomAvatars.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-[var(--text-secondary)]">
+                    我的专属形象（{userCustomAvatars.length}）
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {userCustomAvatars.map((av) => {
+                      const active = pet.custom_avatar_id === av.id;
+                      const kindBadge =
+                        av.kind === "vrm"
+                          ? "3D VRM"
+                          : av.kind === "glb"
+                          ? "3D GLB"
+                          : "专属立绘";
+                      return (
+                        <div
+                          key={av.id}
+                          className={`group relative flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border transition-all ${
+                            active
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)] shadow-2xs"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)]"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void runAction(
+                                {
+                                  action: "customize",
+                                  customAvatarId: av.id,
+                                },
+                                {
+                                  pop: av.name,
+                                  pose: "happy",
+                                  note: `已切换至「${av.name}」`,
+                                }
+                              )
+                            }
+                            className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
+                          >
+                            {av.kind === "sprite" ? (
+                              <img
+                                src={av.model_url}
+                                alt={av.name}
+                                className="w-9 h-9 rounded-lg object-cover shrink-0 border border-[var(--border-subtle)]"
+                              />
+                            ) : (
+                              <span className="w-9 h-9 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold flex items-center justify-center shrink-0 border border-[var(--accent)]/25">
+                                3D
+                              </span>
+                            )}
+                            <div className="min-w-0">
+                              <div className="text-[11.5px] font-semibold truncate">
+                                {av.name}
+                              </div>
+                              <div className="text-[9.5px] text-[var(--text-muted)] flex items-center gap-1.5">
+                                <span className="text-[var(--accent)] font-medium">
+                                  {kindBadge}
+                                </span>
+                                {active && <span>· 使用中</span>}
+                              </div>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingAvatarId === av.id}
+                            onClick={() => void handleDeleteCustomAvatar(av)}
+                            className="p-1 rounded-md text-[var(--text-muted)] hover:text-red-500 hover:bg-red-500/10 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer shrink-0"
+                            title="删除该自定义形象"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Human 3D VRM Gallery: strictly female for anime_girl, strictly male for anime_prince */}
               {(activeSpecies === "anime_girl" ||
                 activeSpecies === "anime_prince") &&
@@ -1276,18 +1356,16 @@ export function PetSanctuaryModal({
                                 : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
                             }`}
                           >
-                            <div className="flex items-start gap-2 min-w-0">
-                              <span
-                                className="w-2.5 h-2.5 rounded-full mt-1 shrink-0 ring-1 ring-black/10 dark:ring-white/15"
-                                style={{ backgroundColor: breed.accentColor }}
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <img
+                                src={breed.imageUrl}
+                                alt={breed.name}
+                                className="w-9 h-9 rounded-lg object-cover shrink-0 border border-[var(--border-subtle)]"
                               />
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5 flex-wrap">
                                   <span className="text-[11.5px] font-semibold truncate">
                                     {breed.name}
-                                  </span>
-                                  <span className="px-1.5 py-0.2 rounded-full bg-[#D97757]/12 text-[#B95738] dark:text-[#F09A7B] font-code text-[9px] font-semibold">
-                                    3D
                                   </span>
                                   <span className="px-1.5 py-0.2 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[9.5px]">
                                     {breed.tag}
@@ -1337,86 +1415,6 @@ export function PetSanctuaryModal({
               {activeSpecies === "orb" && (
                 <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-card)]/60 px-3 py-2.5 text-[11px] text-[var(--text-muted)]">
                   星轨星灵采用内置星盘进化外观，请直接选择下方的「星灵配色 · 4 款主题」与「星灵衣橱 · 专属配饰」，或点击右上角导入自定义形象。
-                </div>
-              )}
-
-              {/* User-imported custom avatars ONLY (excludes curated presets above to avoid duplicate cards) */}
-              {userCustomAvatars.length > 0 && (
-                <div className="space-y-1.5">
-                  <div className="text-[11px] font-medium text-[var(--text-secondary)]">
-                    我的自定义导入（{userCustomAvatars.length}）
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                    {userCustomAvatars.map((av) => {
-                      const active = pet.custom_avatar_id === av.id;
-                      const kindBadge =
-                        av.kind === "vrm"
-                          ? "3D VRM"
-                          : av.kind === "glb"
-                          ? "3D GLB"
-                          : "2D 立绘";
-                      return (
-                        <div
-                          key={av.id}
-                          className={`group relative flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border transition-all ${
-                            active
-                              ? "border-[var(--accent)] bg-[var(--accent-soft)] shadow-2xs"
-                              : "border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)]"
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void runAction(
-                                {
-                                  action: "customize",
-                                  customAvatarId: av.id,
-                                },
-                                {
-                                  pop: av.name,
-                                  pose: "happy",
-                                  note: `已切换至「${av.name}」`,
-                                }
-                              )
-                            }
-                            className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
-                          >
-                            {av.kind === "sprite" ? (
-                              <img
-                                src={av.model_url}
-                                alt={av.name}
-                                className="w-8 h-8 rounded-lg object-cover shrink-0 border border-[var(--border-subtle)]"
-                              />
-                            ) : (
-                              <span className="w-8 h-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold flex items-center justify-center shrink-0 border border-[var(--accent)]/25">
-                                3D
-                              </span>
-                            )}
-                            <div className="min-w-0">
-                              <div className="text-[11.5px] font-semibold truncate">
-                                {av.name}
-                              </div>
-                              <div className="text-[9.5px] text-[var(--text-muted)] flex items-center gap-1.5">
-                                <span className="text-[var(--accent)] font-medium">
-                                  {kindBadge}
-                                </span>
-                                {active && <span>· 使用中</span>}
-                              </div>
-                            </div>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={deletingAvatarId === av.id}
-                            onClick={() => void handleDeleteCustomAvatar(av)}
-                            className="p-1 rounded-md text-[var(--text-muted)] hover:text-red-500 hover:bg-red-500/10 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer shrink-0"
-                            title="删除该自定义形象"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
                 </div>
               )}
             </section>

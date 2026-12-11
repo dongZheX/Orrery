@@ -3991,17 +3991,15 @@ export function PersonalAgentView({
                                 : "border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-[#D97757]/35"
                             }`}
                           >
+                            <img
+                              src={breed.imageUrl}
+                              alt={breed.name}
+                              className="w-8 h-8 rounded-lg object-cover shrink-0 border border-[var(--border-subtle)]"
+                            />
                             <div className="min-w-0 flex-1 space-y-0.5">
                               <div className="flex items-center gap-1 min-w-0">
-                                <span
-                                  className="w-2.5 h-2.5 rounded-full shrink-0 ring-1 ring-black/10 dark:ring-white/15"
-                                  style={{ backgroundColor: breed.accentColor }}
-                                />
                                 <span className="text-[11px] font-semibold text-[var(--text-primary)] truncate">
                                   {breed.name}
-                                </span>
-                                <span className="px-1 py-0.2 rounded-full bg-[#D97757]/12 text-[#B95738] dark:text-[#F09A7B] font-code text-[8.5px] font-semibold shrink-0">
-                                  3D
                                 </span>
                                 <span className="px-1.5 py-0.2 rounded-full text-[9px] font-medium shrink-0 border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]">
                                   {breed.tag}
