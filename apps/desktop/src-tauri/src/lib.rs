@@ -4579,34 +4579,40 @@ fn run_command_with_timeout(
 
 /// Reads lightweight foreground application name + window title on macOS (zero screenshots),
 /// excluding Orrery itself so the companion stays aware of the user's current work context.
+/// Reads the currently focused macOS application name using `lsappinfo` (zero TCC/Automation
+/// permission prompts — never triggers the "wants to control System Events" dialog).
 pub fn read_frontmost_app_context() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        const SCRIPT: &str = r#"
-tell application "System Events"
-  set frontApp to first application process whose frontmost is true
-  set appName to name of frontApp
-  set winTitle to ""
-  try
-    if (count of windows of frontApp) > 0 then
-      set winTitle to name of front window of frontApp
-    end if
-  end try
-  return appName & "|||" & winTitle
-end tell
-"#;
-        let out = run_command_with_timeout(
-            "/usr/bin/osascript",
-            &["-e", SCRIPT],
-            std::time::Duration::from_millis(900),
+        let front = run_command_with_timeout(
+            "/usr/bin/lsappinfo",
+            &["front"],
+            std::time::Duration::from_millis(500),
         )
         .ok()?;
-        if !out.status.success() {
+        if !front.status.success() {
             return None;
         }
-        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let (app_name, win_title) = raw.split_once("|||").unwrap_or((&raw, ""));
-        let app_clean = app_name.trim();
+        let asn = String::from_utf8_lossy(&front.stdout).trim().to_string();
+        if asn.is_empty() {
+            return None;
+        }
+        let info = run_command_with_timeout(
+            "/usr/bin/lsappinfo",
+            &["info", "-only", "name", &asn],
+            std::time::Duration::from_millis(500),
+        )
+        .ok()?;
+        if !info.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&info.stdout);
+        // Output format: `"LSDisplayName"="iTerm2"`
+        let app_clean = raw
+            .split_once('=')
+            .map(|(_, rhs)| rhs.trim().trim_matches('"').trim())
+            .unwrap_or("")
+            .trim();
         let lower = app_clean.to_ascii_lowercase();
         if app_clean.is_empty()
             || lower.contains("orrery")
@@ -4615,17 +4621,11 @@ end tell
         {
             return None;
         }
-        let win_clean = win_title.trim();
-        let combined = if !win_clean.is_empty() && !win_clean.eq_ignore_ascii_case(app_clean) {
-            format!("{app_clean} — {win_clean}")
-        } else {
-            app_clean.to_string()
-        };
-        if combined.chars().count() > 120 {
-            let prefix: String = combined.chars().take(119).collect();
+        if app_clean.chars().count() > 120 {
+            let prefix: String = app_clean.chars().take(119).collect();
             Some(format!("{prefix}…"))
         } else {
-            Some(combined)
+            Some(app_clean.to_string())
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -4634,9 +4634,14 @@ end tell
     }
 }
 
+static CALENDAR_AUTOMATION_DENIED: AtomicBool = AtomicBool::new(false);
+
 /// Fetches upcoming macOS Calendar events for the next `days_ahead` days (clamped 1..7).
 /// Fails gracefully returning an empty list if Calendar permission is denied or times out.
 pub fn fetch_macos_calendar_events(days_ahead: u32) -> cr_core::Result<Vec<MacCalendarEvent>> {
+    if CALENDAR_AUTOMATION_DENIED.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
     let days = days_ahead.clamp(1, 7);
     #[cfg(target_os = "macos")]
     {
@@ -4704,7 +4709,14 @@ function run(argv) {
         };
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::warn!("macOS Calendar osascript failed: {}", stderr.trim());
+            let trimmed = stderr.trim();
+            if trimmed.contains("-1743")
+                || trimmed.to_ascii_lowercase().contains("not authorized")
+                || trimmed.to_ascii_lowercase().contains("not permitted")
+            {
+                CALENDAR_AUTOMATION_DENIED.store(true, Ordering::Relaxed);
+            }
+            tracing::warn!("macOS Calendar osascript failed: {}", trimmed);
             return Ok(Vec::new());
         }
         let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();

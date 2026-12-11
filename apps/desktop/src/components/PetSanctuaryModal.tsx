@@ -43,6 +43,7 @@ import type {
 import {
   computePetXpProgress,
   CUSTOM_PERSONA_PRESETS,
+  PET_3D_ANIMAL_BREEDS,
   PET_ACCESSORIES,
   PET_EMOTIONS,
   PET_EVOLUTION_STAGES,
@@ -227,18 +228,6 @@ export function PetSanctuaryModal({
 
   const customAvatars = useCustomAvatars();
   const [presetAvatars, setPresetAvatars] = useState<Preset3DAvatar[]>([]);
-  const genderForSpecies = (sp?: PetSpecies): "all" | "female" | "male" =>
-    sp === "anime_girl"
-      ? "female"
-      : sp === "anime_prince"
-      ? "male"
-      : "all";
-  const [presetGenderFilter, setPresetGenderFilter] = useState<
-    "all" | "female" | "male"
-  >(() => genderForSpecies(pet.species ?? "anime_girl"));
-  useEffect(() => {
-    setPresetGenderFilter(genderForSpecies(pet.species ?? "anime_girl"));
-  }, [pet.species]);
   const [importingAvatar, setImportingAvatar] = useState(false);
   const [installingPresetId, setInstallingPresetId] = useState<string | null>(
     null
@@ -538,6 +527,24 @@ export function PetSanctuaryModal({
     () => customAvatars.filter((av) => !presetAvatarIdSet.has(av.id)),
     [customAvatars, presetAvatarIdSet]
   );
+
+  const activeSpecies: PetSpecies = pet.species ?? "anime_girl";
+  const speciesPresets = useMemo(() => {
+    if (activeSpecies === "anime_girl") {
+      return presetAvatars.filter((p) => p.gender === "female");
+    }
+    if (activeSpecies === "anime_prince") {
+      return presetAvatars.filter((p) => p.gender === "male");
+    }
+    return [];
+  }, [activeSpecies, presetAvatars]);
+
+  const speciesAnimalBreeds = useMemo(() => {
+    if (activeSpecies === "puppy" || activeSpecies === "kitten") {
+      return PET_3D_ANIMAL_BREEDS.filter((b) => b.species === activeSpecies);
+    }
+    return [];
+  }, [activeSpecies]);
 
   const handleOpenAvatarsFolder = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -1059,15 +1066,31 @@ export function PetSanctuaryModal({
               </div>
             </section>
 
-            {/* SECTION 1.5: Custom & 3D VRM / Blender GLB Character Roster (Installed + 10 Curated Male/Female) */}
+            {/* SECTION 1.5: Context-Aware 3D Gallery & Custom Imports (strictly follows active base species) */}
             <section className="space-y-3">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div>
                   <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
-                    3D 伴侣 & 自定义形象库（支持 VRM · Blender GLB · 图片立绘）
+                    {activeSpecies === "anime_girl"
+                      ? `女生 3D 伴侣图鉴（${speciesPresets.length || 6} 款）& 自定义导入`
+                      : activeSpecies === "anime_prince"
+                      ? `男生 3D 伴侣图鉴（${speciesPresets.length || 4} 款）& 自定义导入`
+                      : activeSpecies === "puppy"
+                      ? `3D 萌犬品种库（${speciesAnimalBreeds.length} 款）& 自定义导入`
+                      : activeSpecies === "kitten"
+                      ? `3D 萌猫品种库（${speciesAnimalBreeds.length} 款）& 自定义导入`
+                      : "星轨星灵外观 & 自定义导入"}
                   </h3>
                   <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                    男女 10 款官方精选 3D 模型一键切换/下载，或直接导入你自己的角色模型与立绘
+                    {activeSpecies === "anime_girl"
+                      ? "仅展示与「星语美少女」匹配的女生 3D 伴侣，支持一键切换/下载或导入个人模型"
+                      : activeSpecies === "anime_prince"
+                      ? "仅展示与「星穹王子」匹配的男生 3D 伴侣，支持一键切换/下载或导入个人模型"
+                      : activeSpecies === "puppy"
+                      ? "内置 4 款零下载实时 3D 萌犬一键切换（点击上方「元气小狗」切回经典插画）"
+                      : activeSpecies === "kitten"
+                      ? "内置 5 款零下载实时 3D 萌猫（含双猫同框）一键切换，或使用下方自定义猫咪形象包"
+                      : "星轨星灵使用下方 4 款星穹配色与专属配饰，也支持导入自定义 3D 模型或立绘"}
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
@@ -1096,60 +1119,23 @@ export function PetSanctuaryModal({
                 </div>
               </div>
 
-              {/* Curated 10 Male & Female 3D VRM Gallery (Single unified grid, zero duplication) */}
-              {presetAvatars.length > 0 && (
-                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-3 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <span className="text-[11.5px] font-semibold text-[var(--text-primary)]">
-                      {presetGenderFilter === "female"
-                        ? "精选 3D 伴侣图鉴 · 女生角色（随基础形象联动）"
-                        : presetGenderFilter === "male"
-                        ? "精选 3D 伴侣图鉴 · 男生角色（随基础形象联动）"
-                        : "精选 3D 伴侣图鉴（男女 10 款 · 一键切换/下载）"}
-                    </span>
-                    <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-subtle)] text-[10.5px]">
-                      {(
-                        [
-                          { id: "all", label: `全部 (${presetAvatars.length})` },
-                          {
-                            id: "female",
-                            label: `女生 (${
-                              presetAvatars.filter((p) => p.gender === "female")
-                                .length
-                            })`,
-                          },
-                          {
-                            id: "male",
-                            label: `男生 (${
-                              presetAvatars.filter((p) => p.gender === "male")
-                                .length
-                            })`,
-                          },
-                        ] as const
-                      ).map((tab) => (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          onClick={() => setPresetGenderFilter(tab.id)}
-                          className={`px-2 py-0.5 rounded-md transition-colors cursor-pointer ${
-                            presetGenderFilter === tab.id
-                              ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] font-medium shadow-2xs"
-                              : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                          }`}
-                        >
-                          {tab.label}
-                        </button>
-                      ))}
+              {/* Human 3D VRM Gallery: strictly female for anime_girl, strictly male for anime_prince */}
+              {(activeSpecies === "anime_girl" ||
+                activeSpecies === "anime_prince") &&
+                speciesPresets.length > 0 && (
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-[11.5px] font-semibold text-[var(--text-primary)]">
+                        {activeSpecies === "anime_girl"
+                          ? `女生 3D 伴侣图鉴（${speciesPresets.length} 款）`
+                          : `男生 3D 伴侣图鉴（${speciesPresets.length} 款）`}
+                      </span>
+                      <span className="text-[10.5px] text-[var(--text-muted)]">
+                        支持实时眼动追随、自然眨眼与 5 款 3D 配饰
+                      </span>
                     </div>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {presetAvatars
-                      .filter(
-                        (p) =>
-                          presetGenderFilter === "all" ||
-                          p.gender === presetGenderFilter
-                      )
-                      .map((preset) => {
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {speciesPresets.map((preset) => {
                         const isInstalled =
                           preset.installed ||
                           customAvatars.some((a) => a.id === preset.id);
@@ -1177,15 +1163,6 @@ export function PetSanctuaryModal({
                                 <div className="flex items-center gap-1.5 flex-wrap">
                                   <span className="text-[11.5px] font-semibold truncate">
                                     {preset.name}
-                                  </span>
-                                  <span
-                                    className={`px-1.5 py-0.2 rounded-full text-[9px] font-medium ${
-                                      preset.gender === "male"
-                                        ? "bg-sky-500/12 text-sky-700 dark:text-sky-300"
-                                        : "bg-rose-500/12 text-rose-700 dark:text-rose-300"
-                                    }`}
-                                  >
-                                    {preset.gender === "male" ? "男生" : "女生"}
                                   </span>
                                   <span className="px-1.5 py-0.2 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[9.5px]">
                                     {preset.archetype}
@@ -1269,7 +1246,97 @@ export function PetSanctuaryModal({
                           </div>
                         );
                       })}
+                    </div>
                   </div>
+                )}
+
+              {/* Built-in Procedural 3D Dog / Cat Breeds Gallery (zero-download instant WebGL) */}
+              {(activeSpecies === "puppy" || activeSpecies === "kitten") &&
+                speciesAnimalBreeds.length > 0 && (
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-[11.5px] font-semibold text-[var(--text-primary)]">
+                        {activeSpecies === "puppy"
+                          ? `3D 萌犬品种库（${speciesAnimalBreeds.length} 款 · 零下载实时渲染）`
+                          : `3D 萌猫品种库（${speciesAnimalBreeds.length} 款 · 零下载实时渲染）`}
+                      </span>
+                      <span className="text-[10.5px] text-[var(--text-muted)]">
+                        点击上方「{activeSpecies === "puppy" ? "元气小狗" : "软萌小猫"}」可切回经典插画
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {speciesAnimalBreeds.map((breed) => {
+                        const isActive = pet.custom_avatar_id === breed.id;
+                        return (
+                          <div
+                            key={breed.id}
+                            className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border transition-colors ${
+                              isActive
+                                ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
+                            }`}
+                          >
+                            <div className="flex items-start gap-2 min-w-0">
+                              <span
+                                className="w-2.5 h-2.5 rounded-full mt-1 shrink-0 ring-1 ring-black/10 dark:ring-white/15"
+                                style={{ backgroundColor: breed.accentColor }}
+                              />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="text-[11.5px] font-semibold truncate">
+                                    {breed.name}
+                                  </span>
+                                  <span className="px-1.5 py-0.2 rounded-full bg-[#D97757]/12 text-[#B95738] dark:text-[#F09A7B] font-code text-[9px] font-semibold">
+                                    3D
+                                  </span>
+                                  <span className="px-1.5 py-0.2 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[9.5px]">
+                                    {breed.tag}
+                                  </span>
+                                </div>
+                                <div className="text-[10px] text-[var(--text-muted)] truncate mt-0.5">
+                                  {breed.description}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {isActive ? (
+                                <span className="px-2 py-1 rounded-lg bg-[var(--accent)]/15 text-[var(--accent)] text-[10.5px] font-medium">
+                                  使用中
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void runAction(
+                                      {
+                                        action: "customize",
+                                        species: breed.species,
+                                        customAvatarId: breed.id,
+                                      },
+                                      {
+                                        pop: `${breed.name} ✨`,
+                                        pose: "happy",
+                                        note: `已切换至 3D「${breed.name}」`,
+                                      }
+                                    )
+                                  }
+                                  className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--accent-soft)] hover:border-[var(--accent)]/40 text-[10.5px] font-medium cursor-pointer"
+                                >
+                                  切换
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+              {/* Star Orb hint (no mismatched human 3D grid) */}
+              {activeSpecies === "orb" && (
+                <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-card)]/60 px-3 py-2.5 text-[11px] text-[var(--text-muted)]">
+                  星轨星灵采用内置星盘进化外观，请直接选择下方的「星灵配色 · 4 款主题」与「星灵衣橱 · 专属配饰」，或点击右上角导入自定义形象。
                 </div>
               )}
 

@@ -14,7 +14,12 @@ import type {
   PetState,
 } from "../types";
 
+import type { Pet3DAnimalBreedId } from "./ThreePetAnimalRenderer";
+
 const LazyThreeAvatarRenderer = lazy(() => import("./ThreeAvatarRenderer"));
+const LazyThreePetAnimalRenderer = lazy(
+  () => import("./ThreePetAnimalRenderer")
+);
 
 let customAvatarsCache: CustomAvatarDescriptor[] = [];
 let customAvatarsLoaded = false;
@@ -183,6 +188,90 @@ export const PET_SPECIES: PetSpeciesMeta[] = [
     label: "星轨星灵",
     tag: "经典形态",
     description: "经典暖陶土双环星轨小精灵，随等级进化解锁星盘光环",
+  },
+];
+
+export interface Pet3DAnimalBreedMeta {
+  id: Pet3DAnimalBreedId;
+  species: "puppy" | "kitten";
+  name: string;
+  tag: string;
+  description: string;
+  accentColor: string;
+}
+
+export const PET_3D_ANIMAL_BREEDS: Pet3DAnimalBreedMeta[] = [
+  {
+    id: "pet3d:dog-golden",
+    species: "puppy",
+    name: "金毛寻回犬",
+    tag: "暖金治愈",
+    description: "暖蜜金色长毛、软垂双耳与蓬松奶油围脖，温柔笑眼摇羽尾",
+    accentColor: "#E3A84E",
+  },
+  {
+    id: "pet3d:dog-labrador",
+    species: "puppy",
+    name: "拉布拉多",
+    tag: "元气陪伴",
+    description: "顺滑香槟奶白被毛、标志水獭尾与圆润大眼，忠诚又活泼",
+    accentColor: "#DFC89B",
+  },
+  {
+    id: "pet3d:dog-shiba",
+    species: "puppy",
+    name: "元气柴犬",
+    tag: "卷尾豆眉",
+    description: "浓郁赤柴毛色、奶油腮帮与豆豆眉、标志甜甜圈卷尾",
+    accentColor: "#D87638",
+  },
+  {
+    id: "pet3d:dog-corgi",
+    species: "puppy",
+    name: "短腿柯基",
+    tag: "雷达大耳",
+    description: "杏色通鼻线与蓬松白围脖、超大灵动雷达耳与短腿摇小尾",
+    accentColor: "#E49248",
+  },
+  {
+    id: "pet3d:cat-duo",
+    species: "kitten",
+    name: "双猫同框（阿比 & 乳白）",
+    tag: "双猫互动",
+    description: "阿比西尼亚猫与英短乳白并肩同坐，一起眨眼抖耳、同步追随目光",
+    accentColor: "#C87A52",
+  },
+  {
+    id: "pet3d:cat-abyssinian",
+    species: "kitten",
+    name: "阿比西尼亚猫",
+    tag: "琥珀优雅",
+    description: "红棕肉桂色短毛与深棕背线、杯状大耳、明澈琥珀杏眼与修长摆尾",
+    accentColor: "#B95F36",
+  },
+  {
+    id: "pet3d:cat-bsh-cream",
+    species: "kitten",
+    name: "英短乳白",
+    tag: "圆脸发腮",
+    description: "圆润奶油杏色发腮大脸、雪白围兜与白手套、圆滚滚金铜大眼",
+    accentColor: "#E8C79B",
+  },
+  {
+    id: "pet3d:cat-calico",
+    species: "kitten",
+    name: "奶油三花猫",
+    tag: "招财萌花",
+    description: "奶油白底搭配焦糖橘与炭灰三花色块、粉嫩耳廓与灵动榛果眼",
+    accentColor: "#DE7A3E",
+  },
+  {
+    id: "pet3d:cat-ragdoll",
+    species: "kitten",
+    name: "蓝眸布偶猫",
+    tag: "仙气蓝瞳",
+    description: "蓬松雪白长毛围脖、柔和海豹重点色面具与璀璨蓝宝石星眸",
+    accentColor: "#4592EA",
   },
 ];
 
@@ -1246,13 +1335,19 @@ export function PetAvatar({
 }: PetAvatarProps) {
   const uid = useId().replace(/:/g, "");
   const customAvatars = useCustomAvatars();
+  const matched3DAnimalBreed =
+    !speciesOverride && pet.custom_avatar_id?.startsWith("pet3d:")
+      ? PET_3D_ANIMAL_BREEDS.find((b) => b.id === pet.custom_avatar_id) ?? null
+      : null;
   const matchedCustomAvatar =
-    !speciesOverride && pet.custom_avatar_id
+    !speciesOverride && !matched3DAnimalBreed && pet.custom_avatar_id
       ? customAvatars.find((av) => av.id === pet.custom_avatar_id) ?? null
       : null;
 
   const [failedAvatarKey, setFailedAvatarKey] = useState<string | null>(null);
-  const currentAvatarKey = matchedCustomAvatar
+  const currentAvatarKey = matched3DAnimalBreed
+    ? matched3DAnimalBreed.id
+    : matchedCustomAvatar
     ? `${matchedCustomAvatar.id}:${matchedCustomAvatar.model_url}`
     : null;
   const customAvatarFailed =
@@ -1264,7 +1359,8 @@ export function PetAvatar({
     }
   }, [currentAvatarKey, failedAvatarKey]);
 
-  const species: PetSpecies = speciesOverride ?? pet.species ?? "anime_girl";
+  const species: PetSpecies =
+    speciesOverride ?? matched3DAnimalBreed?.species ?? pet.species ?? "anime_girl";
   const emotion: PetEmotion = emotionOverride ?? pet.emotion ?? "happy";
   const skin: PetSkin = skinOverride ?? pet.skin ?? "terracotta";
   const level = levelOverride ?? pet.level ?? 1;
@@ -4694,6 +4790,54 @@ export function PetAvatar({
       </g>
     </svg>
   );
+
+  if (matched3DAnimalBreed && !customAvatarFailed) {
+    if (size <= 56) {
+      return (
+        <div
+          style={{ width: size, height: size }}
+          className={`relative select-none ${className}`}
+          role="img"
+          aria-label={`${matched3DAnimalBreed.name} (3D)`}
+          title={`${matched3DAnimalBreed.name} · 3D 品种`}
+        >
+          {renderBuiltinSvg()}
+          <span
+            className="pointer-events-none absolute -bottom-0.5 -right-0.5 px-1 rounded-full bg-[#241E1C] text-[#F7D7C7] font-code font-bold leading-tight ring-1 ring-white/80"
+            style={{ fontSize: Math.max(7, Math.round(size * 0.22)) }}
+          >
+            3D
+          </span>
+        </div>
+      );
+    }
+
+    return (
+      <div
+        style={{ width: size, height: size }}
+        className={`relative select-none ${className}`}
+        role="img"
+        aria-label={`${matched3DAnimalBreed.name} (3D)`}
+      >
+        <Suspense fallback={renderBuiltinSvg()}>
+          <LazyThreePetAnimalRenderer
+            breedId={matched3DAnimalBreed.id}
+            size={size}
+            emotion={emotion}
+            pose={pose}
+            accessory={effectiveAccessory}
+            eyeOffset={eyeOffset}
+            animate={animate}
+            onError={() => {
+              if (currentAvatarKey) {
+                setFailedAvatarKey(currentAvatarKey);
+              }
+            }}
+          />
+        </Suspense>
+      </div>
+    );
+  }
 
   if (matchedCustomAvatar && !customAvatarFailed) {
     if (

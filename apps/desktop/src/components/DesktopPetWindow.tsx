@@ -47,6 +47,7 @@ import {
   computePetXpProgress,
   DEFAULT_PET_STATE,
   getPersonalityBubble,
+  PET_3D_ANIMAL_BREEDS,
   PET_ACCESSORIES,
   PET_EMOTIONS,
   PET_INTERACTIONS,
@@ -1656,41 +1657,30 @@ export function DesktopPetWindow() {
                     </button>
                   ))}
                 </div>
-                {customAvatars.length > 0 && (
+                {(pet.species === "puppy" || pet.species === "kitten") && (
                   <div className="space-y-1 pt-1">
                     <div className="text-[9.5px] font-medium text-[var(--text-muted)]">
-                      已安装 3D / 自定义形象（{customAvatars.length}）
+                      {pet.species === "puppy"
+                        ? "3D 萌犬品种（4 款）"
+                        : "3D 萌猫品种（5 款）"}
                     </div>
                     <div className="flex flex-wrap gap-1">
-                      {customAvatars.map((av) => {
-                        const active = pet.custom_avatar_id === av.id;
-                        const kindTag =
-                          av.kind === "vrm"
-                            ? "VRM"
-                            : av.kind === "glb"
-                            ? "GLB"
-                            : "2D";
-                        const presetGender = presetGenderById[av.id];
-                        const syncedSpecies: PetSpecies | undefined =
-                          presetGender === "male"
-                            ? "anime_prince"
-                            : presetGender === "female"
-                            ? "anime_girl"
-                            : undefined;
+                      {PET_3D_ANIMAL_BREEDS.filter(
+                        (b) => b.species === pet.species
+                      ).map((breed) => {
+                        const active = pet.custom_avatar_id === breed.id;
                         return (
                           <button
-                            key={av.id}
+                            key={breed.id}
                             type="button"
                             onClick={() =>
                               void handleInteract(
                                 {
                                   action: "customize",
-                                  ...(syncedSpecies
-                                    ? { species: syncedSpecies }
-                                    : {}),
-                                  customAvatarId: av.id,
+                                  species: breed.species,
+                                  customAvatarId: breed.id,
                                 },
-                                { pop: `${av.name} ✨`, pose: "happy" }
+                                { pop: `${breed.name} ✨`, pose: "happy" }
                               )
                             }
                             className={`inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full text-[10px] border transition-colors cursor-pointer ${
@@ -1698,13 +1688,17 @@ export function DesktopPetWindow() {
                                 ? "bg-[#D97757]/16 border-[#D97757]/45 text-[#D97757] font-semibold"
                                 : "bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                             }`}
-                            title={`切换到 ${av.name} (${kindTag})`}
+                            title={`${breed.name} · ${breed.description}`}
                           >
-                            <span className="truncate max-w-[100px]">
-                              {av.name}
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0 ring-1 ring-black/10"
+                              style={{ backgroundColor: breed.accentColor }}
+                            />
+                            <span className="truncate max-w-[116px]">
+                              {breed.name}
                             </span>
                             <span className="font-code text-[8.5px] opacity-75 shrink-0">
-                              {kindTag}
+                              3D
                             </span>
                           </button>
                         );
@@ -1712,6 +1706,76 @@ export function DesktopPetWindow() {
                     </div>
                   </div>
                 )}
+                {(() => {
+                  const visibleCustomAvatars = customAvatars.filter((av) => {
+                    const g = presetGenderById[av.id];
+                    if (!g) return true; // user custom import
+                    if (pet.species === "anime_girl") return g === "female";
+                    if (pet.species === "anime_prince") return g === "male";
+                    return false;
+                  });
+                  if (visibleCustomAvatars.length === 0) return null;
+                  return (
+                    <div className="space-y-1 pt-1">
+                      <div className="text-[9.5px] font-medium text-[var(--text-muted)]">
+                        {pet.species === "puppy" ||
+                        pet.species === "kitten" ||
+                        pet.species === "orb"
+                          ? `我的自定义导入（${visibleCustomAvatars.length}）`
+                          : `已安装 3D / 自定义形象（${visibleCustomAvatars.length}）`}
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {visibleCustomAvatars.map((av) => {
+                          const active = pet.custom_avatar_id === av.id;
+                          const kindTag =
+                            av.kind === "vrm"
+                              ? "VRM"
+                              : av.kind === "glb"
+                              ? "GLB"
+                              : "2D";
+                          const presetGender = presetGenderById[av.id];
+                          const syncedSpecies: PetSpecies | undefined =
+                            presetGender === "male"
+                              ? "anime_prince"
+                              : presetGender === "female"
+                              ? "anime_girl"
+                              : undefined;
+                          return (
+                            <button
+                              key={av.id}
+                              type="button"
+                              onClick={() =>
+                                void handleInteract(
+                                  {
+                                    action: "customize",
+                                    ...(syncedSpecies
+                                      ? { species: syncedSpecies }
+                                      : {}),
+                                    customAvatarId: av.id,
+                                  },
+                                  { pop: `${av.name} ✨`, pose: "happy" }
+                                )
+                              }
+                              className={`inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full text-[10px] border transition-colors cursor-pointer ${
+                                active
+                                  ? "bg-[#D97757]/16 border-[#D97757]/45 text-[#D97757] font-semibold"
+                                  : "bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                              }`}
+                              title={`切换到 ${av.name} (${kindTag})`}
+                            >
+                              <span className="truncate max-w-[100px]">
+                                {av.name}
+                              </span>
+                              <span className="font-code text-[8.5px] opacity-75 shrink-0">
+                                {kindTag}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Personality Quick-Switcher (all 7 including custom) */}
