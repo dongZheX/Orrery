@@ -3272,11 +3272,11 @@ struct Preset3DAvatarSpec {
 const PRESET_3D_AVATAR_SPECS: &[Preset3DAvatarSpec] = &[
     Preset3DAvatarSpec {
         id: "vroid-chinatsu",
-        name: "千夏 · 粉发甜妹",
+        name: "千夏 · 紫发酷妹",
         gender: "female",
-        archetype: "元气甜妹",
-        description: "粉发蝴蝶结元气系美少女，表情灵动可爱",
-        accent_color: "#F472B6",
+        archetype: "街头甜酷",
+        description: "紫黑挑染发夹街头甜酷少女，表情灵动可爱",
+        accent_color: "#A855F7",
         size_mb: 20.0,
         download_url: "https://raw.githubusercontent.com/pixiv/ChatVRM/main/public/AvatarSample_B.vrm",
         file_name: "AvatarSample_B.vrm",
@@ -3285,10 +3285,10 @@ const PRESET_3D_AVATAR_SPECS: &[Preset3DAvatarSpec] = &[
     },
     Preset3DAvatarSpec {
         id: "vroid-hoshiri",
-        name: "星璃 · 长发御姐",
+        name: "星璃 · 温柔短发",
         gender: "female",
-        archetype: "清冷御姐",
-        description: "优雅长发高颜值二次元御姐，气质沉静温柔",
+        archetype: "温柔治愈",
+        description: "暖棕短发蝴蝶结针织衫系治愈少女，温柔贴心",
         accent_color: "#6366F1",
         size_mb: 14.4,
         download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/stable/AvatarSample_A.vrm",
@@ -3297,25 +3297,25 @@ const PRESET_3D_AVATAR_SPECS: &[Preset3DAvatarSpec] = &[
         license: "CC0 1.0",
     },
     Preset3DAvatarSpec {
-        id: "vroid-fumiriya",
-        name: "樱田芙米莉亚 · 学院学姐",
+        id: "vroid-shino",
+        name: "千駄谷筱 · 黑长直学姐",
         gender: "female",
-        archetype: "温柔学姐",
-        description: "经典日系学院风知性学姐，知心陪伴首选",
-        accent_color: "#EC4899",
-        size_mb: 18.4,
-        download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Sakurada_Fumiriya.vrm",
-        file_name: "Sakurada_Fumiriya.vrm",
+        archetype: "知性学姐",
+        description: "绀蓝长直发蓝领结学院系美少女，沉静知性",
+        accent_color: "#10B981",
+        size_mb: 14.4,
+        download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Sendagaya_Shino.vrm",
+        file_name: "Sendagaya_Shino.vrm",
         author: "Pixiv VRoid",
         license: "CC0 1.0",
     },
     Preset3DAvatarSpec {
         id: "vroid-victoria",
-        name: "维多利亚 · 暗黑女王",
+        name: "维多利亚 · 金发公主",
         gender: "female",
-        archetype: "哥特女王",
-        description: "暗黑华丽红眸哥特风大小姐，气场拉满",
-        accent_color: "#9F1239",
+        archetype: "优雅公主",
+        description: "金发薄荷缎带优雅少女，精致灵动气质出众",
+        accent_color: "#F472B6",
         size_mb: 14.8,
         download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Victoria_Rubin.vrm",
         file_name: "Victoria_Rubin.vrm",
@@ -3324,11 +3324,11 @@ const PRESET_3D_AVATAR_SPECS: &[Preset3DAvatarSpec] = &[
     },
     Preset3DAvatarSpec {
         id: "vroid-vita",
-        name: "维塔 · 元气短发",
+        name: "维塔 · 银发异瞳",
         gender: "female",
-        archetype: "活力短发",
-        description: "利落短发明朗系活力少女，元气满满",
-        accent_color: "#F59E0B",
+        archetype: "赛博机能",
+        description: "银白短发异色瞳未来机能少女，飒爽灵动",
+        accent_color: "#06B6D4",
         size_mb: 13.7,
         download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Vita.vrm",
         file_name: "Vita.vrm",
@@ -3337,11 +3337,11 @@ const PRESET_3D_AVATAR_SPECS: &[Preset3DAvatarSpec] = &[
     },
     Preset3DAvatarSpec {
         id: "vroid-vivi",
-        name: "薇薇 · 赛博酷妹",
+        name: "薇薇 · 甜美森系",
         gender: "female",
-        archetype: "赛博潮酷",
-        description: "潮流机能街头风个性少女，甜酷兼备",
-        accent_color: "#06B6D4",
+        archetype: "森系甜妹",
+        description: "暖棕齐肩短发清澈青眸少女，软萌治愈",
+        accent_color: "#F59E0B",
         size_mb: 17.3,
         download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Vivi.vrm",
         file_name: "Vivi.vrm",
@@ -3350,10 +3350,10 @@ const PRESET_3D_AVATAR_SPECS: &[Preset3DAvatarSpec] = &[
     },
     Preset3DAvatarSpec {
         id: "vroid-shibu",
-        name: "千駄谷涩 · 清爽少年",
-        gender: "male",
-        archetype: "温柔少年",
-        description: "阳光清爽白衣日系美少年，温润可靠",
+        name: "千駄谷涩 · 学院少女",
+        gender: "female",
+        archetype: "元气学院",
+        description: "利落绀蓝短发橙领结活力女生，明朗直率",
         accent_color: "#3B82F6",
         size_mb: 16.3,
         download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Sendagaya_Shibu.vrm",
@@ -3363,11 +3363,11 @@ const PRESET_3D_AVATAR_SPECS: &[Preset3DAvatarSpec] = &[
     },
     Preset3DAvatarSpec {
         id: "vroid-darkness-shibu",
-        name: "暗夜涩 · 高冷男神",
-        gender: "male",
-        archetype: "暗黑高冷",
-        description: "暗黑系神秘冷峻男神，低沉克制又护短",
-        accent_color: "#6D28D9",
+        name: "暗夜涩 · 哥特女王",
+        gender: "female",
+        archetype: "哥特御姐",
+        description: "绯红短发暗黑蕾丝哥特系御姐，冷艳护短",
+        accent_color: "#9F1239",
         size_mb: 19.5,
         download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Darkness_Shibu.vrm",
         file_name: "Darkness_Shibu.vrm",
@@ -3375,28 +3375,28 @@ const PRESET_3D_AVATAR_SPECS: &[Preset3DAvatarSpec] = &[
         license: "CC0 1.0",
     },
     Preset3DAvatarSpec {
-        id: "vroid-shino",
-        name: "千駄谷筱 · 治愈学弟",
-        gender: "male",
-        archetype: "治愈学弟",
-        description: "柔和细腻的邻家治愈系少年，乖巧贴心",
-        accent_color: "#10B981",
-        size_mb: 14.4,
-        download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Sendagaya_Shino.vrm",
-        file_name: "Sendagaya_Shino.vrm",
-        author: "Pixiv VRoid",
-        license: "CC0 1.0",
-    },
-    Preset3DAvatarSpec {
         id: "vroid-ren",
-        name: "凛 · 潮酷型男",
+        name: "凛 · 潮酷男神",
         gender: "male",
-        archetype: "街头酷哥",
-        description: "洒脱随性街头风清爽男生，松弛感十足",
+        archetype: "高冷酷哥",
+        description: "黑发绯眸街头机能风冷峻帅哥，松弛护短",
         accent_color: "#0EA5E9",
         size_mb: 12.5,
         download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/stable/AvatarSample_C.vrm",
         file_name: "AvatarSample_C.vrm",
+        author: "Pixiv VRoid",
+        license: "CC0 1.0",
+    },
+    Preset3DAvatarSpec {
+        id: "vroid-fumiriya",
+        name: "樱田芙米 · 学院学长",
+        gender: "male",
+        archetype: "阳光学长",
+        description: "暖棕短发橙领带清爽日系学长，温润可靠",
+        accent_color: "#EC4899",
+        size_mb: 18.4,
+        download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Sakurada_Fumiriya.vrm",
+        file_name: "Sakurada_Fumiriya.vrm",
         author: "Pixiv VRoid",
         license: "CC0 1.0",
     },
@@ -3749,6 +3749,93 @@ fn build_folder_avatar_descriptor(
         license: String::new(),
         file_size_bytes: folder_size_bytes(folder, 0),
     })
+}
+
+pub(crate) fn seed_bundled_avatars_from(source_dir: &Path, avatars_dir: &Path) -> usize {
+    if !source_dir.is_dir() {
+        return 0;
+    }
+    if std::fs::create_dir_all(avatars_dir).is_err() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(source_dir) else {
+        return 0;
+    };
+    let mut seeded = 0usize;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let name_str = fname.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let src_pack = entry.path();
+        let dst_pack = avatars_dir.join(&fname);
+        if std::fs::create_dir_all(&dst_pack).is_err() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&src_pack) else {
+            continue;
+        };
+        let mut pack_copied = false;
+        for file_entry in files.flatten() {
+            let file_name = file_entry.file_name();
+            if file_name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let Ok(file_ft) = file_entry.file_type() else {
+                continue;
+            };
+            if !file_ft.is_file() {
+                continue;
+            }
+            let dst_file = dst_pack.join(&file_name);
+            if dst_file.is_file() {
+                continue;
+            }
+            if std::fs::copy(file_entry.path(), &dst_file).is_ok() {
+                pack_copied = true;
+            }
+        }
+        if pack_copied {
+            seeded += 1;
+        }
+    }
+    seeded
+}
+
+fn seed_bundled_avatars(app: &tauri::AppHandle, avatars_dir: &Path) -> usize {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        // Tauri 2 bundle places "resources/avatars/**/*" under resource_dir/resources/avatars,
+        // while standalone macOS packaging copies directly to resource_dir/avatars.
+        candidates.push(res_dir.join("resources").join("avatars"));
+        candidates.push(res_dir.join("avatars"));
+    }
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("avatars"),
+    );
+
+    for candidate in candidates {
+        if candidate.is_dir() {
+            let seeded = seed_bundled_avatars_from(&candidate, avatars_dir);
+            if seeded > 0 {
+                tracing::info!(
+                    "seeded {seeded} bundled 3D avatar pack(s) from {}",
+                    candidate.display()
+                );
+            }
+            return seeded;
+        }
+    }
+    0
 }
 
 pub(crate) fn discover_custom_avatars(
@@ -7529,6 +7616,8 @@ pub fn run() {
         .manage(app_state)
         .setup(|app| {
             let state = app.state::<AppState>();
+            let avatars_dir = state.data_dir.join("avatars");
+            let _ = seed_bundled_avatars(app.handle(), &avatars_dir);
             if let Ok(pet) = state.storage.load_pet_state()
                 && pet.enabled
                 && let Err(err) = ensure_pet_window(app.handle(), true)
@@ -9219,8 +9308,8 @@ mod tests {
 
         let female_count = catalog.iter().filter(|item| item.gender == "female").count();
         let male_count = catalog.iter().filter(|item| item.gender == "male").count();
-        assert_eq!(female_count, 6);
-        assert_eq!(male_count, 4);
+        assert_eq!(female_count, 8);
+        assert_eq!(male_count, 2);
 
         let mut unique_ids = HashSet::new();
         for item in &catalog {
@@ -9268,6 +9357,41 @@ mod tests {
         assert_eq!(installed_ids.len(), 2);
         assert!(installed_ids.contains("vroid-chinatsu"));
         assert!(installed_ids.contains("vroid-shibu"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seed_bundled_avatars_copies_missing_packs_idempotently() {
+        let root = std::env::temp_dir().join(format!(
+            "orrery-seed-avatars-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bundled = root.join("bundled");
+        let dest = root.join("user-avatars");
+
+        let pack_a = bundled.join("vroid-chinatsu");
+        std::fs::create_dir_all(&pack_a).unwrap();
+        std::fs::write(pack_a.join("AvatarSample_B.vrm"), b"glTF-vrm-a").unwrap();
+        std::fs::write(pack_a.join("avatar.json"), r#"{"name":"Chinatsu"}"#).unwrap();
+
+        let pack_b = bundled.join("vroid-ren");
+        std::fs::create_dir_all(&pack_b).unwrap();
+        std::fs::write(pack_b.join("AvatarSample_C.vrm"), b"glTF-vrm-b").unwrap();
+
+        let first = seed_bundled_avatars_from(&bundled, &dest);
+        assert_eq!(first, 2);
+        assert!(dest.join("vroid-chinatsu").join("AvatarSample_B.vrm").is_file());
+        assert!(dest.join("vroid-ren").join("AvatarSample_C.vrm").is_file());
+
+        // Customize an existing file and verify second run is idempotent and preserves user edits
+        std::fs::write(dest.join("vroid-chinatsu").join("avatar.json"), r#"{"name":"Custom"}"#)
+            .unwrap();
+        let second = seed_bundled_avatars_from(&bundled, &dest);
+        assert_eq!(second, 0);
+        let preserved =
+            std::fs::read_to_string(dest.join("vroid-chinatsu").join("avatar.json")).unwrap();
+        assert_eq!(preserved, r#"{"name":"Custom"}"#);
 
         let _ = std::fs::remove_dir_all(&root);
     }

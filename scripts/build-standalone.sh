@@ -23,6 +23,11 @@ chmod +x "$APP_BUNDLE/Contents/MacOS/Orrery"
 if [[ -f "$ICON_SRC" ]]; then
   cp -f "$ICON_SRC" "$APP_BUNDLE/Contents/Resources/icon.icns"
 fi
+AVATARS_SRC="$ROOT_DIR/apps/desktop/src-tauri/resources/avatars"
+if [[ -d "$AVATARS_SRC" ]]; then
+  rm -rf "$APP_BUNDLE/Contents/Resources/avatars"
+  cp -R "$AVATARS_SRC" "$APP_BUNDLE/Contents/Resources/avatars"
+fi
 
 cat <<'PLIST' > "$APP_BUNDLE/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>

@@ -43,6 +43,8 @@ import type {
 import {
   computePetXpProgress,
   CUSTOM_PERSONA_PRESETS,
+  getAvatarThumbnailUrl,
+  inferSpeciesForCustomAvatar,
   PET_3D_ANIMAL_BREEDS,
   PET_ACCESSORIES,
   PET_EMOTIONS,
@@ -1010,9 +1012,9 @@ export function PetSanctuaryModal({
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
                 {PET_SPECIES.map((sp) => {
-                  const active =
-                    !pet.custom_avatar_id &&
-                    (pet.species ?? "anime_girl") === sp.id;
+                  const isGroupActive = (pet.species ?? "anime_girl") === sp.id;
+                  const isExactBuiltin = isGroupActive && !pet.custom_avatar_id;
+                  const active = isGroupActive;
                   return (
                     <button
                       key={sp.id}
@@ -1037,17 +1039,21 @@ export function PetSanctuaryModal({
                           : "border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)]"
                       }`}
                     >
-                      {active && (
+                      {isExactBuiltin ? (
                         <span className="absolute top-2 right-2 w-4 h-4 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shadow-xs">
                           <Check className="w-2.5 h-2.5" />
                         </span>
-                      )}
+                      ) : isGroupActive ? (
+                        <span className="absolute top-1.5 right-1.5 px-1.5 py-0.2 rounded-full bg-[var(--accent)] text-white font-code text-[8.5px] font-semibold shadow-xs">
+                          3D
+                        </span>
+                      ) : null}
                       <PetAvatar
                         pet={{ ...pet, custom_avatar_id: null }}
                         speciesOverride={sp.id}
                         pose={active ? "happy" : "idle"}
                         size={60}
-                        animate={active}
+                        animate={isExactBuiltin}
                       />
                       <div>
                         <div className="text-[12px] font-semibold leading-tight">
@@ -1072,9 +1078,9 @@ export function PetSanctuaryModal({
                 <div>
                   <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
                     {activeSpecies === "anime_girl"
-                      ? `女生 3D 伴侣图鉴（${speciesPresets.length || 6} 款）& 自定义导入`
+                      ? `女生 3D 伴侣图鉴（${speciesPresets.length || 8} 款）& 自定义导入`
                       : activeSpecies === "anime_prince"
-                      ? `男生 3D 伴侣图鉴（${speciesPresets.length || 4} 款）& 自定义导入`
+                      ? `男生 3D 伴侣图鉴（${speciesPresets.length || 2} 款）& 自定义导入`
                       : activeSpecies === "puppy"
                       ? `3D 萌犬品种库（${speciesAnimalBreeds.length} 款）& 自定义导入`
                       : activeSpecies === "kitten"
@@ -1089,7 +1095,7 @@ export function PetSanctuaryModal({
                       : activeSpecies === "puppy"
                       ? "内置 4 款零下载实时 3D 萌犬一键切换（点击上方「元气小狗」切回经典插画）"
                       : activeSpecies === "kitten"
-                      ? "内置 5 款零下载实时 3D 萌猫（含双猫同框）一键切换，或使用下方自定义猫咪形象包"
+                      ? `内置 ${speciesAnimalBreeds.length} 款零下载实时 3D 萌猫（含双猫同框）一键切换，或使用下方自定义猫咪形象包`
                       : "星轨星灵使用下方 4 款星穹配色与专属配饰，也支持导入自定义 3D 模型或立绘"}
                   </p>
                 </div>
@@ -1145,10 +1151,15 @@ export function PetSanctuaryModal({
                         >
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              const inferredSpecies =
+                                inferSpeciesForCustomAvatar(av);
                               void runAction(
                                 {
                                   action: "customize",
+                                  ...(inferredSpecies
+                                    ? { species: inferredSpecies }
+                                    : {}),
                                   customAvatarId: av.id,
                                 },
                                 {
@@ -1156,21 +1167,24 @@ export function PetSanctuaryModal({
                                   pose: "happy",
                                   note: `已切换至「${av.name}」`,
                                 }
-                              )
-                            }
+                              );
+                            }}
                             className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
                           >
-                            {av.kind === "sprite" ? (
-                              <img
-                                src={av.model_url}
-                                alt={av.name}
-                                className="w-9 h-9 rounded-lg object-cover shrink-0 border border-[var(--border-subtle)]"
-                              />
-                            ) : (
-                              <span className="w-9 h-9 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold flex items-center justify-center shrink-0 border border-[var(--accent)]/25">
-                                3D
-                              </span>
-                            )}
+                            {(() => {
+                              const thumb = getAvatarThumbnailUrl(av.id, av);
+                              return thumb ? (
+                                <img
+                                  src={thumb}
+                                  alt={av.name}
+                                  className="w-9 h-9 rounded-lg object-cover shrink-0 border border-[var(--border-subtle)]"
+                                />
+                              ) : (
+                                <span className="w-9 h-9 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold flex items-center justify-center shrink-0 border border-[var(--accent)]/25">
+                                  3D
+                                </span>
+                              );
+                            })()}
                             <div className="min-w-0">
                               <div className="text-[11.5px] font-semibold truncate">
                                 {av.name}
@@ -1234,11 +1248,22 @@ export function PetSanctuaryModal({
                                 : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
                             }`}
                           >
-                            <div className="flex items-start gap-2 min-w-0">
-                              <span
-                                className="w-2.5 h-2.5 rounded-full mt-1 shrink-0"
-                                style={{ backgroundColor: preset.accent_color }}
-                              />
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {(() => {
+                                const thumb = getAvatarThumbnailUrl(preset.id);
+                                return thumb ? (
+                                  <img
+                                    src={thumb}
+                                    alt={preset.name}
+                                    className="w-9 h-9 rounded-lg object-cover shrink-0 border border-[var(--border-subtle)]"
+                                  />
+                                ) : (
+                                  <span
+                                    className="w-2.5 h-2.5 rounded-full mt-1 shrink-0"
+                                    style={{ backgroundColor: preset.accent_color }}
+                                  />
+                                );
+                              })()}
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5 flex-wrap">
                                   <span className="text-[11.5px] font-semibold truncate">
@@ -1262,7 +1287,10 @@ export function PetSanctuaryModal({
                               ) : isInstalled ? (
                                 <button
                                   type="button"
-                                  onClick={() =>
+                                  onClick={() => {
+                                    if (!customAvatars.some((a) => a.id === preset.id)) {
+                                      void refreshCustomAvatars();
+                                    }
                                     void runAction(
                                       {
                                         action: "customize",
@@ -1274,8 +1302,8 @@ export function PetSanctuaryModal({
                                         pose: "happy",
                                         note: `已切换至「${preset.name}」`,
                                       }
-                                    )
-                                  }
+                                    );
+                                  }}
                                   className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--accent-soft)] hover:border-[var(--accent)]/40 text-[10.5px] font-medium cursor-pointer"
                                 >
                                   切换

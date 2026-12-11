@@ -15,7 +15,7 @@
 <p>
   <img src="https://img.shields.io/badge/macOS-原生桌面应用-1A1A18?style=flat-square&logo=apple&logoColor=white" alt="macOS 原生" />
   <img src="https://img.shields.io/badge/Models-Claude%20%7C%20OpenAI%20%7C%20Qwen%20%7C%20DeepSeek%20%7C%20Gemini-D97757?style=flat-square" alt="多模型自由" />
-  <img src="https://img.shields.io/badge/3D%20伴侣-男女%2010%20款%20VRM%20一键换装-E879A0?style=flat-square" alt="3D 伴侣" />
+  <img src="https://img.shields.io/badge/3D%20伴侣-18%20款%203D%20形象开箱即用-E879A0?style=flat-square" alt="3D 伴侣" />
   <img src="https://img.shields.io/badge/Privacy-100%25%20本地优先-10B981?style=flat-square" alt="本地优先" />
 </p>
 
@@ -104,23 +104,23 @@
 
 ## 伴侣系统详解：3D 形象图鉴、性格矩阵与陪伴属性
 
-### 精选 3D 伴侣图鉴（女生 6 款 + 男生 4 款 · 应用内一键下载）
-无需自己到处找模型，在伴侣「性格」页直接按 **全部 / 女生 / 男生** 筛选一键下载启用，也支持一键导入任何 **Blender / VRoid** `.vrm` / `.glb` 模型或自定义立绘图片：
+### 精选 3D 伴侣与萌宠图鉴（18 款 3D 模型内置打包 · 开箱即用）
+全部 **10 款男女 3D 二次元模型（女生 8 款 + 男生 2 款）** 与 **8 款 3D 立体犬猫品种（4 款萌犬 + 4 款萌猫）** 均已**内置打包在应用内**，安装打开即可秒切、无需联网下载；同样支持一键导入你自己的 **Blender / VRoid** `.vrm` / `.glb` 模型：
 
 | 角色 | 性别 | 风格标签 | 气质特点 |
 |---|---|---|---|
-| **千夏** | 女生 | 元气甜妹 | 粉发蝴蝶结元气系美少女，表情灵动可爱 |
-| **星璃** | 女生 | 清冷御姐 | 优雅长发高颜值二次元御姐，气质沉静温柔 |
-| **樱田芙米莉亚** | 女生 | 温柔学姐 | 经典日系学院风知性学姐，知心陪伴首选 |
-| **维多利亚** | 女生 | 哥特女王 | 暗黑华丽红眸哥特风大小姐，气场拉满 |
-| **维塔** | 女生 | 活力短发 | 利落短发明朗系活力少女，元气满满 |
-| **薇薇** | 女生 | 赛博酷妹 | 潮流机能街头风个性少女，甜酷兼备 |
-| **千駄谷涩** | 男生 | 温柔少年 | 阳光清爽白衣日系美少年，温润可靠 |
-| **暗夜涩** | 男生 | 暗黑高冷男神 | 暗黑系神秘冷峻男神，低沉克制又护短 |
-| **千駄谷筱** | 男生 | 治愈学弟 | 柔和细腻的邻家治愈系少年，乖巧贴心 |
-| **凛** | 男生 | 街头酷哥 | 洒脱随性街头风清爽男生，松弛感十足 |
+| **千夏** | 女生 | 街头甜酷 | 紫黑挑染发夹街头甜酷少女，表情灵动可爱 |
+| **星璃** | 女生 | 温柔治愈 | 暖棕短发蝴蝶结针织衫系治愈少女，温柔贴心 |
+| **千駄谷筱** | 女生 | 知性学姐 | 绀蓝长直发蓝领结学院系美少女，沉静知性 |
+| **维多利亚** | 女生 | 优雅公主 | 金发薄荷缎带优雅少女，精致灵动气质出众 |
+| **维塔** | 女生 | 赛博机能 | 银白短发异色瞳未来机能少女，飒爽灵动 |
+| **薇薇** | 女生 | 森系甜妹 | 暖棕齐肩短发清澈青眸少女，软萌治愈 |
+| **千駄谷涩** | 女生 | 元气学院 | 利落绀蓝短发橙领结活力女生，明朗直率 |
+| **暗夜涩** | 女生 | 哥特御姐 | 绯红短发暗黑蕾丝哥特系御姐，冷艳护短 |
+| **凛** | 男生 | 高冷酷哥 | 黑发绯眸街头机能风冷峻帅哥，松弛护短 |
+| **樱田芙米** | 男生 | 阳光学长 | 暖棕短发橙领带清爽日系学长，温润可靠 |
 
-同时内置 4 套零下载开箱形象（*星语美少女 / 元气小狗 / 软萌小猫 / 星轨星灵*），并支持开放的零代码形象包扩展。
+同时内置 **8 款 3D 立体犬猫品种**（*金毛寻回犬 / 拉布拉多 / 元气柴犬 / 短腿柯基 / 双猫同框（阿比 & 乳白） / 阿比西尼亚猫 / 英短乳白 / 蓝眸布偶猫*）、**5 套基础形象**（*星语美少女 / 星穹王子 / 元气小狗 / 软萌小猫 / 星轨星灵*）、**5 款 3D 实时头饰**（*王冠 / 护目镜 / 贝雷帽 / 单片眼镜 / 耳机*），并支持零代码导入自定义 3D 模型包。
 
 ---
 
@@ -188,28 +188,31 @@
 
 ## 快速开始（macOS）
 
-### 环境要求
+### 方式一：直接下载安装包（推荐 · 开箱即用）
+1. 前往 [**GitHub Releases**](https://github.com/dongZheX/Orrery/releases/latest) 下载 **`Orrery_0.1.0_aarch64.dmg`**。
+2. 双击挂载后将 **`Orrery.app`** 拖入「应用程序」文件夹（支持 Spotlight / Alfred 直接搜索 `Orrery` 启动）。
+3. 应用内已完整打包 **10 款男女 3D 模型 + 8 款 3D 萌犬萌猫品种 + 5 套基础形象**，打开即可直接切换，无需额外下载。
+
+> *提示：开源版本使用本地签名，首次打开如遇 macOS 提示“无法验证开发者”，右键 `Orrery.app` → 点击「打开」，或在终端执行 `xattr -cr /Applications/Orrery.app` 即可。*
+
+### 方式二：从源码编译安装
 - **macOS 13+**（Apple Silicon / Intel）
 - **Rust**（stable）· **Node.js 20+** · **pnpm**
 - *（可选）* 已安装 Chrome / Edge / Brave 用于导出 PDF；如需桌面操控请在系统设置授予辅助功能与录屏权限
 
-### 编译并启动独立版（推荐日常使用）
-
 ```bash
 git clone https://github.com/dongZheX/Orrery.git
-cd Orrery/apps/desktop
-pnpm install
-pnpm build
-cd ../..
-cargo build -p claude-rust-desktop --features tauri/custom-protocol
-./target/debug/claude-rust-desktop
+cd Orrery
+./scripts/build-standalone.sh
+open /Applications/Orrery.app
 ```
 
 ### 打包 macOS 安装包（`.app` / `.dmg`）
 
 ```bash
 cd apps/desktop
-pnpm tauri build
+pnpm install
+pnpm tauri build --bundles dmg,app
 ```
 
 ---

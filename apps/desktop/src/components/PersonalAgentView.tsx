@@ -69,7 +69,9 @@ import {
   CUSTOM_PERSONA_PRESETS,
   DEFAULT_COMPANION_CARE,
   DEFAULT_COMPANION_REMINDERS,
+  getAvatarThumbnailUrl,
   getPersonalityBubble,
+  inferSpeciesForCustomAvatar,
   PET_3D_ANIMAL_BREEDS,
   PET_EMOTIONS,
   PET_INTERACTIONS,
@@ -857,8 +859,16 @@ export function PersonalAgentView({
 
   const handleSelectCustomAvatar = useCallback(
     async (avatar: CustomAvatarDescriptor) => {
+      const inferredSpecies = inferSpeciesForCustomAvatar(avatar);
+      if (inferredSpecies) {
+        setSpeciesDraft(inferredSpecies);
+      }
       const updated = await runPetInteract(
-        { action: "customize", customAvatarId: avatar.id },
+        {
+          action: "customize",
+          ...(inferredSpecies ? { species: inferredSpecies } : {}),
+          customAvatarId: avatar.id,
+        },
         {
           pop: `${avatar.name} ✨`,
           pose: "happy",
@@ -938,6 +948,9 @@ export function PersonalAgentView({
 
   const handleSwitchPresetAvatar = useCallback(
     async (preset: Preset3DAvatar) => {
+      if (!customAvatarIdSet.has(preset.id)) {
+        void refreshCustomAvatars();
+      }
       const syncedSpecies: PetSpecies =
         preset.gender === "male" ? "anime_prince" : "anime_girl";
       setSpeciesDraft(syncedSpecies);
@@ -957,7 +970,7 @@ export function PersonalAgentView({
         onNotice?.(`已切换至「${preset.name}」`);
       }
     },
-    [onNotice, runPetInteract]
+    [customAvatarIdSet, onNotice, runPetInteract]
   );
 
   const handleInstallPresetAvatar = useCallback(
@@ -3740,9 +3753,10 @@ export function PersonalAgentView({
                 </div>
                 <div className="grid grid-cols-2 gap-1.5">
                   {PET_SPECIES.map((sp) => {
-                    const active =
-                      !pet.custom_avatar_id &&
+                    const isGroupActive =
                       (pet.species ?? "anime_girl") === sp.id;
+                    const isExactBuiltin =
+                      isGroupActive && !pet.custom_avatar_id;
                     return (
                       <button
                         key={sp.id}
@@ -3758,12 +3772,17 @@ export function PersonalAgentView({
                             { pop: sp.label, pose: "happy" }
                           );
                         }}
-                        className={`flex items-center gap-2 p-1.5 rounded-xl border text-left transition-all cursor-pointer ${
-                          active
+                        className={`relative flex items-center gap-2 p-1.5 rounded-xl border text-left transition-all cursor-pointer ${
+                          isGroupActive
                             ? "border-[var(--accent)] bg-[var(--accent-soft)] shadow-2xs"
                             : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)]"
                         }`}
                       >
+                        {isGroupActive && !isExactBuiltin && (
+                          <span className="absolute top-1 right-1 px-1 py-0.2 rounded-full bg-[var(--accent)] text-white font-code text-[8px] font-semibold leading-tight">
+                            3D
+                          </span>
+                        )}
                         <PetAvatar
                           pet={{ ...pet, custom_avatar_id: null }}
                           speciesOverride={sp.id}
@@ -3799,8 +3818,8 @@ export function PersonalAgentView({
                       <Sparkles className="w-3.5 h-3.5 text-[#D97757] shrink-0" />
                       <span className="truncate">
                         {activeSpecies === "anime_girl"
-                          ? `女生 3D 伴侣图鉴（${filteredPresetAvatars.length || 6} 款）`
-                          : `男生 3D 伴侣图鉴（${filteredPresetAvatars.length || 4} 款）`}
+                          ? `女生 3D 伴侣图鉴（${filteredPresetAvatars.length || 8} 款）`
+                          : `男生 3D 伴侣图鉴（${filteredPresetAvatars.length || 2} 款）`}
                       </span>
                     </span>
                     <span className="inline-flex items-center gap-1 text-[var(--text-muted)] group-hover:text-[var(--text-primary)] transition-colors shrink-0">
@@ -3857,28 +3876,43 @@ export function PersonalAgentView({
                                     : "border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-[#D97757]/35"
                                 }`}
                               >
-                                <div className="min-w-0 flex-1 space-y-0.5">
-                                  <div className="flex items-center gap-1 min-w-0">
-                                    <span
-                                      className="w-2.5 h-2.5 rounded-full shrink-0 ring-1 ring-black/10 dark:ring-white/15"
-                                      style={{
-                                        backgroundColor: preset.accent_color,
-                                      }}
-                                    />
-                                    <span className="text-[11px] font-semibold text-[var(--text-primary)] truncate">
-                                      {preset.name}
-                                    </span>
-                                    <span className="px-1.5 py-0.2 rounded-full text-[9px] font-medium shrink-0 border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]">
-                                      {preset.archetype}
-                                    </span>
-                                  </div>
-                                  <div className="flex items-center gap-1.5 min-w-0">
-                                    <span className="text-[10px] text-[var(--text-muted)] truncate flex-1">
-                                      {preset.description}
-                                    </span>
-                                    <span className="font-code text-[9px] text-[var(--text-muted)] tabular-nums shrink-0">
-                                      {preset.size_mb.toFixed(1)} MB
-                                    </span>
+                                <div className="flex items-center gap-2 min-w-0 flex-1">
+                                  {(() => {
+                                    const thumb = getAvatarThumbnailUrl(
+                                      preset.id
+                                    );
+                                    return thumb ? (
+                                      <img
+                                        src={thumb}
+                                        alt={preset.name}
+                                        className="w-8 h-8 rounded-lg object-cover shrink-0 border border-[var(--border-subtle)]"
+                                      />
+                                    ) : (
+                                      <span
+                                        className="w-2.5 h-2.5 rounded-full shrink-0 ring-1 ring-black/10 dark:ring-white/15"
+                                        style={{
+                                          backgroundColor: preset.accent_color,
+                                        }}
+                                      />
+                                    );
+                                  })()}
+                                  <div className="min-w-0 flex-1 space-y-0.5">
+                                    <div className="flex items-center gap-1 min-w-0">
+                                      <span className="text-[11px] font-semibold text-[var(--text-primary)] truncate">
+                                        {preset.name}
+                                      </span>
+                                      <span className="px-1.5 py-0.2 rounded-full text-[9px] font-medium shrink-0 border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]">
+                                        {preset.archetype}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <span className="text-[10px] text-[var(--text-muted)] truncate flex-1">
+                                        {preset.description}
+                                      </span>
+                                      <span className="font-code text-[9px] text-[var(--text-muted)] tabular-nums shrink-0">
+                                        {preset.size_mb.toFixed(1)} MB
+                                      </span>
+                                    </div>
                                   </div>
                                 </div>
 
@@ -4120,6 +4154,16 @@ export function PersonalAgentView({
                             onClick={() => void handleSelectCustomAvatar(av)}
                             className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
                           >
+                            {(() => {
+                              const thumb = getAvatarThumbnailUrl(av.id, av);
+                              return thumb ? (
+                                <img
+                                  src={thumb}
+                                  alt={av.name}
+                                  className="w-6 h-6 rounded-md object-cover shrink-0 border border-[var(--border-subtle)]"
+                                />
+                              ) : null;
+                            })()}
                             <span className="text-[11px] font-medium text-[var(--text-primary)] truncate">
                               {av.name}
                             </span>

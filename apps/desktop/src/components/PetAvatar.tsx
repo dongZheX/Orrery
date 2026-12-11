@@ -19,6 +19,7 @@ export type Pet3DAnimalBreedId =
   | "pet3d:dog-labrador"
   | "pet3d:dog-shiba"
   | "pet3d:dog-corgi"
+  | "pet3d:cat-duo"
   | "pet3d:cat-abyssinian"
   | "pet3d:cat-bsh-cream"
   | "pet3d:cat-ragdoll";
@@ -248,6 +249,16 @@ export const PET_3D_ANIMAL_BREEDS: Pet3DAnimalBreedMeta[] = [
     modelUrl: "/avatars/breeds/dog-corgi.glb",
   },
   {
+    id: "pet3d:cat-duo",
+    species: "kitten",
+    name: "双猫同框（阿比 & 乳白）",
+    tag: "3D 双猫",
+    description: "红棕阿比西尼亚与奶油英短乳白依偎同框，毛绒治愈双倍陪伴",
+    accentColor: "#D97757",
+    imageUrl: "/avatars/breeds/cat-duo.jpg",
+    modelUrl: "/avatars/breeds/cat-duo.glb",
+  },
+  {
     id: "pet3d:cat-abyssinian",
     species: "kitten",
     name: "阿比西尼亚猫",
@@ -278,6 +289,66 @@ export const PET_3D_ANIMAL_BREEDS: Pet3DAnimalBreedMeta[] = [
     modelUrl: "/avatars/breeds/cat-ragdoll.glb",
   },
 ];
+
+export const PRESET_3D_AVATAR_THUMBNAILS: Record<string, string> = {
+  "vroid-chinatsu": "/avatars/presets/vroid-chinatsu.jpg",
+  "vroid-hoshiri": "/avatars/presets/vroid-hoshiri.jpg",
+  "vroid-fumiriya": "/avatars/presets/vroid-fumiriya.jpg",
+  "vroid-victoria": "/avatars/presets/vroid-victoria.jpg",
+  "vroid-vita": "/avatars/presets/vroid-vita.jpg",
+  "vroid-vivi": "/avatars/presets/vroid-vivi.jpg",
+  "vroid-shibu": "/avatars/presets/vroid-shibu.jpg",
+  "vroid-darkness-shibu": "/avatars/presets/vroid-darkness-shibu.jpg",
+  "vroid-shino": "/avatars/presets/vroid-shino.jpg",
+  "vroid-ren": "/avatars/presets/vroid-ren.jpg",
+  "my-cats-duo-3d": "/avatars/breeds/cat-duo.jpg",
+  "my-cat-abyssinian-3d": "/avatars/breeds/cat-abyssinian.jpg",
+  "my-cat-bsh-cream-3d": "/avatars/breeds/cat-bsh-cream.jpg",
+};
+
+export function getAvatarThumbnailUrl(
+  avatarId?: string | null,
+  customAvatar?: CustomAvatarDescriptor | null
+): string | null {
+  if (avatarId) {
+    if (avatarId.startsWith("pet3d:")) {
+      const breed = PET_3D_ANIMAL_BREEDS.find((b) => b.id === avatarId);
+      if (breed?.imageUrl) return breed.imageUrl;
+    }
+    const presetThumb = PRESET_3D_AVATAR_THUMBNAILS[avatarId];
+    if (presetThumb) return presetThumb;
+  }
+  if (customAvatar) {
+    if (customAvatar.kind === "sprite" && customAvatar.model_url) {
+      return customAvatar.model_url;
+    }
+    const embeddedThumb =
+      customAvatar.emotion_urls?.thumbnail ||
+      customAvatar.emotion_urls?.preview;
+    if (embeddedThumb) return embeddedThumb;
+  }
+  return null;
+}
+
+export function inferSpeciesForCustomAvatar(
+  av: Pick<CustomAvatarDescriptor, "id" | "name">
+): PetSpecies | undefined {
+  const hay = `${av.id} ${av.name}`.toLowerCase();
+  if (hay.includes("cat") || hay.includes("kitten") || hay.includes("猫")) {
+    return "kitten";
+  }
+  if (
+    hay.includes("dog") ||
+    hay.includes("puppy") ||
+    hay.includes("狗") ||
+    hay.includes("犬") ||
+    hay.includes("柴") ||
+    hay.includes("柯基")
+  ) {
+    return "puppy";
+  }
+  return undefined;
+}
 
 export interface PetPersonalityMeta {
   id: PetPersonality;
@@ -1349,6 +1420,31 @@ export function PetAvatar({
       : null;
 
   const [failedAvatarKey, setFailedAvatarKey] = useState<string | null>(null);
+  const [retriedMissingAvatarId, setRetriedMissingAvatarId] = useState<
+    string | null
+  >(null);
+
+  // Auto-refresh custom avatar registry if pet points to a newly seeded/installed pack not yet in cache
+  useEffect(() => {
+    const targetId = pet.custom_avatar_id;
+    if (
+      speciesOverride ||
+      !targetId ||
+      targetId.startsWith("pet3d:") ||
+      matchedCustomAvatar ||
+      retriedMissingAvatarId === targetId
+    ) {
+      return;
+    }
+    setRetriedMissingAvatarId(targetId);
+    void refreshCustomAvatars();
+  }, [
+    matchedCustomAvatar,
+    pet.custom_avatar_id,
+    retriedMissingAvatarId,
+    speciesOverride,
+  ]);
+
   const currentAvatarKey = matched3DAnimalBreed
     ? matched3DAnimalBreed.id
     : matchedCustomAvatar
@@ -4915,6 +5011,17 @@ export function PetAvatar({
       matchedCustomAvatar.kind === "glb"
     ) {
       if (size <= 56) {
+        const thumbUrl = getAvatarThumbnailUrl(
+          matchedCustomAvatar.id,
+          matchedCustomAvatar
+        );
+        if (thumbUrl) {
+          return renderPortraitWith3DTilt(
+            thumbUrl,
+            matchedCustomAvatar.name,
+            true
+          );
+        }
         const monogram = (matchedCustomAvatar.name || pet.name || "3D")
           .trim()
           .slice(0, 1)

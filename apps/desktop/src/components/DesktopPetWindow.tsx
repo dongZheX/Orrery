@@ -1648,7 +1648,7 @@ export function DesktopPetWindow() {
                         )
                       }
                       className={`px-1 py-1 rounded-lg text-[10px] border truncate transition-colors cursor-pointer ${
-                        !pet.custom_avatar_id && pet.species === sp.id
+                        pet.species === sp.id
                           ? "bg-[#D97757]/16 border-[#D97757]/45 text-[#D97757] font-semibold"
                           : "bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                       }`}
@@ -1661,8 +1661,8 @@ export function DesktopPetWindow() {
                   <div className="space-y-1 pt-1">
                     <div className="text-[9.5px] font-medium text-[var(--text-muted)]">
                       {pet.species === "puppy"
-                        ? "3D 萌犬品种（4 款）"
-                        : "3D 萌猫品种（5 款）"}
+                        ? `3D 萌犬品种（${PET_3D_ANIMAL_BREEDS.filter((b) => b.species === "puppy").length} 款）`
+                        : `3D 萌猫品种（${PET_3D_ANIMAL_BREEDS.filter((b) => b.species === "kitten").length} 款）`}
                     </div>
                     <div className="flex flex-wrap gap-1">
                       {PET_3D_ANIMAL_BREEDS.filter(

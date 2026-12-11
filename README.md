@@ -15,7 +15,7 @@
 <p>
   <img src="https://img.shields.io/badge/macOS-Native%20Desktop-1A1A18?style=flat-square&logo=apple&logoColor=white" alt="macOS Native" />
   <img src="https://img.shields.io/badge/Models-Claude%20%7C%20OpenAI%20%7C%20Qwen%20%7C%20DeepSeek%20%7C%20Gemini-D97757?style=flat-square" alt="Multi-Model" />
-  <img src="https://img.shields.io/badge/3D%20Companion-10%20Male%20%26%20Female%20VRM%20Avatars-E879A0?style=flat-square" alt="3D Companion" />
+  <img src="https://img.shields.io/badge/3D%20Companion-18%20Bundled%203D%20Models%20%28Zero%20Download%29-E879A0?style=flat-square" alt="3D Companion" />
   <img src="https://img.shields.io/badge/Privacy-100%25%20Local--First-10B981?style=flat-square" alt="Local-First" />
 </p>
 
@@ -104,23 +104,23 @@ Toggle the Right Workbench anytime (`⌘ \`) to switch seamlessly across **Live 
 
 ## Meet Your Companion: 3D Roster, Personalities & Attributes
 
-### Curated 3D Character Gallery (6 Female + 4 Male · One-Click Download)
-Browse and install **10 distinct 3D anime characters** right inside Orrery — or import any `.vrm`, Blender `.glb`, or custom 2D image/GIF in one click:
+### Curated 3D Character & Pet Gallery (18 Bundled 3D Models · Ready Out of the Box)
+Every **3D anime character (8 Female + 2 Male)** and every **3D sculpted dog & cat breed (4 Dogs + 4 Cats)** is **bundled right inside Orrery** — switch instantaneously with zero downloads, or import any custom `.vrm` / Blender `.glb` in one click:
 
 | Character | Gender | Archetype | Vibe |
 |---|---|---|---|
-| **Chinatsu (千夏)** | Female | Sweet & Energetic | Pink hair, ribbons, lively & expressive |
-| **Hoshiri (星璃)** | Female | Cool & Graceful | Long dark hair, poised, gentle elder-sister aura |
-| **Fumiriya (樱田芙米莉亚)** | Female | Campus Senior | Classic academy aesthetic, thoughtful confidante |
-| **Victoria (维多利亚)** | Female | Gothic Queen | Crimson-eyed dark elegance, commanding charm |
-| **Vita (维塔)** | Female | Sporty Short-Hair | Bright, upbeat, full of morning energy |
-| **Vivi (薇薇)** | Female | Cyber Streetwear | Stylish techwear edge, playful & bold |
-| **Shibu (千駄谷涩)** | Male | Gentle Boy-Next-Door | Crisp white outfit, warm & dependable |
-| **Darkness Shibu (暗夜涩)** | Male | Brooding Cool Guy | Dark mysterious style, reserved yet fiercely protective |
-| **Shino (千駄谷筱)** | Male | Healing Junior | Soft, attentive, soothing everyday presence |
-| **Ren (凛)** | Male | Streetwear Cool | Laid-back, effortless, relaxed vibe |
+| **Chinatsu (千夏)** | Female | Streetwear Sweet-Cool | Purple-teal streaked hair, clips & choker, lively & expressive |
+| **Hoshiri (星璃)** | Female | Warm Short-Hair | Cozy knit cardigan with ribbons, gentle & comforting |
+| **Shino (千駄谷筱)** | Female | Long-Hair Senior | Long navy-black hair & blue ribbon, calm academy elegance |
+| **Victoria (维多利亚)** | Female | Blonde Princess | Golden hair with mint ribbon accents, poised & refined |
+| **Vita (维塔)** | Female | Cyber Heterochromia | Silver short hair, amber & cyan eyes, futuristic energy |
+| **Vivi (薇薇)** | Female | Soft Woodland | Warm brown bob & cyan eyes, sweet & soothing |
+| **Shibu (千駄谷涩)** | Female | Academy Short-Hair | Crisp short navy hair & orange bow, bright & upbeat |
+| **Darkness Shibu (暗夜涩)** | Female | Gothic Queen | Crimson short hair & dark lace, cool & fiercely protective |
+| **Ren (凛)** | Male | Cool Streetwear | Dark hair, crimson eyes & techwear collar, relaxed & dependable |
+| **Fumiriya (樱田芙米)** | Male | Sunny Campus Senior | Warm brown hair & orange tie, approachable & reliable |
 
-Plus 4 instant zero-download built-in avatars (*Anime Girl*, *Puppy*, *Kitten*, *Star Orb*) and **zero-code drop-in avatar packs** (`avatars/<pack>/avatar.json`).
+Plus **8 built-in sculpted 3D dog & cat breeds** (*Golden Retriever*, *Labrador*, *Shiba Inu*, *Corgi*, *Dual-Cat Abyssinian & Cream BSH*, *Abyssinian*, *Cream BSH*, *Ragdoll*), **5 base companion forms** (*Anime Girl*, *Star Prince*, *Puppy*, *Kitten*, *Star Orb*), **5 real 3D accessories** (*Crown*, *Goggles*, *Beret*, *Monocle*, *Headphones*), and **zero-code drop-in avatar packs** (`avatars/<pack>/avatar.json`).
 
 ---
 
@@ -190,28 +190,31 @@ To customize 3D camera framing or provide per-emotion 2D sprites, add an optiona
 
 ## Quick Start (macOS)
 
-### Prerequisites
+### Option 1: Download Pre-Built Installer (Recommended · Zero Setup)
+1. Download **`Orrery_0.1.0_aarch64.dmg`** from [**GitHub Releases**](https://github.com/dongZheX/Orrery/releases/latest).
+2. Drag **`Orrery.app`** into `/Applications` and launch (search `Orrery` in Spotlight or Alfred).
+3. All **10 3D male/female models** and **8 3D dog & cat breeds** are bundled inside — ready to switch immediately with zero downloads.
+
+> *Note: Since Orrery is open-source and ad-hoc signed, on first launch macOS may ask to confirm opening an app from the internet — right-click `Orrery.app` → **Open**, or run `xattr -cr /Applications/Orrery.app`.*
+
+### Option 2: Build from Source
 - **macOS 13+** (Apple Silicon or Intel)
 - **Rust** (stable) · **Node.js 20+** · **pnpm**
 - *(Optional)* Chrome / Edge / Brave for PDF slide export; macOS Accessibility & Screen Recording permissions for Computer Use
 
-### Build & Run Standalone (Recommended for Daily Use)
-
 ```bash
 git clone https://github.com/dongZheX/Orrery.git
-cd Orrery/apps/desktop
-pnpm install
-pnpm build
-cd ../..
-cargo build -p claude-rust-desktop --features tauri/custom-protocol
-./target/debug/claude-rust-desktop
+cd Orrery
+./scripts/build-standalone.sh
+open /Applications/Orrery.app
 ```
 
-### Build macOS App Bundle (`.app` / `.dmg`)
+### Build macOS Installer (`.app` / `.dmg`)
 
 ```bash
 cd apps/desktop
-pnpm tauri build
+pnpm install
+pnpm tauri build --bundles dmg,app
 ```
 
 ---
