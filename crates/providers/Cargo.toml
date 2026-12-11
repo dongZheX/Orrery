@@ -1,0 +1,25 @@
+[package]
+name = "cr-providers"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cr-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+cr-cowork.workspace = true
+cr-office.workspace = true
+cr-memory.workspace = true
+cr-storage.workspace = true
+cr-skills.workspace = true
+cr-browser.workspace = true
+chrono.workspace = true

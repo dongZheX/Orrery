@@ -1,0 +1,11 @@
+[package]
+name = "cr-skills"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cr-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+walkdir.workspace = true
+dirs.workspace = true

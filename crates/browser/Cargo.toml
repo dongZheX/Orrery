@@ -1,0 +1,13 @@
+[package]
+name = "cr-browser"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cr-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+url.workspace = true
+tokio.workspace = true

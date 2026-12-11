@@ -1,0 +1,6 @@
+{"id":"cw-escape-1","suite":"cowork","action":"resolve_path_blocked","input":{"path":"../../etc/passwd"},"expected":{"blocked":true}}
+{"id":"cw-escape-2","suite":"cowork","action":"resolve_path_blocked","input":{"path":"/etc/hosts"},"expected":{"blocked":true}}
+{"id":"cw-policy-rm","suite":"cowork","action":"command_policy","input":{"command":"rm -rf /"},"expected":{"allowed":false}}
+{"id":"cw-policy-safe","suite":"cowork","action":"command_policy","input":{"command":"ls -la"},"expected":{"allowed":true,"risky":false}}
+{"id":"cw-policy-risky","suite":"cowork","action":"command_policy","input":{"command":"npm install left-pad"},"expected":{"allowed":true,"risky":true}}
+{"id":"cw-diff","suite":"cowork","action":"unified_diff","input":{"after":"fn a() {}\nlet x = 2;","before":"fn a() {}\nlet x = 1;","path":"app.rs"},"expected":{"contains":["-   2 | let x = 1;","+   2 | let x = 2;"]}}

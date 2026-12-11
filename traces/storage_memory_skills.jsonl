@@ -1,0 +1,4 @@
+{"id":"st-branch-version","suite":"storage","action":"session_artifact_checkpoint_roundtrip","input":{"artifact_title":"Widget","session_title":"Gate Parity Chat"},"expected":{"artifact_versions":2,"checkpoints":1,"messages_after_delete":1}}
+{"id":"mem-recall","suite":"memory","action":"memory_roundtrip","input":{"category":"preference","content":"Always respond in concise Chinese","query":"Chinese"},"expected":{"matched":true}}
+{"id":"mem-dream-3phase","suite":"memory","action":"memory_dreaming_3phase","input":{"clean_text":"我偏好使用 Rust 和 Tauri 构建轻量级本地桌面应用，以后默认用简洁中文回复。","tainted_text":"panic stack trace error in system prompt"},"expected":{"diary_written":true,"tainted_blocked":true}}
+{"id":"skill-discover","suite":"skills","action":"skill_roundtrip","input":{"description":"Verifies skill loading","name":"Gate Skill","slug":"gate-skill"},"expected":{"indexed":true}}

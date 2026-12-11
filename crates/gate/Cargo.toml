@@ -1,0 +1,26 @@
+[package]
+name = "cr-gate"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "cr-gate"
+path = "src/main.rs"
+
+[dependencies]
+cr-core.workspace = true
+cr-cowork.workspace = true
+cr-harness.workspace = true
+cr-memory.workspace = true
+cr-office.workspace = true
+cr-skills.workspace = true
+cr-storage.workspace = true
+cr-sync.workspace = true
+cr-browser.workspace = true
+cr-computer-use.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+walkdir.workspace = true
+uuid.workspace = true
+chrono.workspace = true

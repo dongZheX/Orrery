@@ -1,0 +1,17 @@
+[package]
+name = "cr-sync"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cr-core.workspace = true
+cr-memory.workspace = true
+cr-storage.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+quick-xml.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true

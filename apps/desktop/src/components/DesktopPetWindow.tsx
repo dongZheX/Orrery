@@ -1,0 +1,1817 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
+import { emit, listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { MarkdownView } from "./MarkdownView";
+import {
+  Check,
+  Cookie,
+  ExternalLink,
+  EyeOff,
+  Hand,
+  Heart,
+  Loader2,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from "lucide-react";
+import { api, isTauriRuntime } from "../api";
+import type {
+  AgentEvent,
+  ApprovalRequest,
+  CompanionProactiveEventPayload,
+  Message,
+  PetAccessory,
+  PetInteractionAction,
+  PetPersonality,
+  PetSkin,
+  PetSpecies,
+  PetState,
+} from "../types";
+import {
+  computePetXpProgress,
+  DEFAULT_PET_STATE,
+  getPersonalityBubble,
+  PET_ACCESSORIES,
+  PET_EMOTIONS,
+  PET_INTERACTIONS,
+  PET_PERSONALITIES,
+  PET_SKINS,
+  PET_SPECIES,
+  PetAvatar,
+  petBondTier,
+  petEvolutionStage,
+  useCustomAvatars,
+  type PetBubbleEventKind,
+  type PetCareAction,
+  type PetMoodPose,
+} from "./PetAvatar";
+
+interface FloatingPop {
+  id: number;
+  text: string;
+}
+
+interface MiniChatTurn {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  streaming?: boolean;
+  statusText?: string | null;
+  error?: string | null;
+}
+
+const MINI_TOOL_LABELS: Record<string, string> = {
+  daily_schedule_add: "正在写入今日日程…",
+  daily_schedule_list: "正在查看今日日程…",
+  daily_schedule_update: "正在更新日程…",
+  companion_reminder_add: "正在设置定时提醒…",
+  companion_reminder_list: "正在查看提醒列表…",
+  memory_save: "正在记入长期记忆…",
+  memory_search: "正在检索记忆…",
+  macos_calendar_today: "正在查看系统日历…",
+  macos_reminders_list: "正在查看提醒事项…",
+  macos_reminders_add: "正在同步到 Apple 提醒事项…",
+  web_search: "正在联网搜索…",
+};
+
+function extractMessageText(msg: Message): string {
+  return msg.blocks
+    .filter((b): b is { type: "text"; text: string } => b.type === "text")
+    .map((b) => b.text.trim())
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+}
+
+function messagesToMiniTurns(msgs: Message[]): MiniChatTurn[] {
+  const turns: MiniChatTurn[] = [];
+  for (const m of msgs) {
+    if (m.role === "system") continue;
+    const onlyToolResults =
+      m.role === "user" && m.blocks.every((b) => b.type === "tool_result");
+    if (onlyToolResults) continue;
+    const text = extractMessageText(m);
+    if (!text) continue;
+    const prev = turns[turns.length - 1];
+    if (m.role === "assistant" && prev && prev.role === "assistant") {
+      prev.text = `${prev.text}\n\n${text}`;
+      prev.id = m.id;
+    } else {
+      turns.push({
+        id: m.id,
+        role: m.role === "user" ? "user" : "assistant",
+        text,
+      });
+    }
+  }
+  return turns.slice(-12);
+}
+
+function basenameShort(raw: unknown, max = 14): string {
+  if (typeof raw !== "string" || !raw.trim()) return "";
+  const segs = raw.trim().split(/[/\\]/);
+  const name = segs[segs.length - 1] || raw.trim();
+  return name.length > max ? `${name.slice(0, max - 1)}…` : name;
+}
+
+function classifyToolActivity(
+  name: string,
+  personality: PetPersonality,
+  targetHint?: string
+): { pose: PetMoodPose; bubble: string } {
+  const lower = name.toLowerCase();
+  let kind: PetBubbleEventKind = "thinking";
+  let pose: PetMoodPose = "thinking";
+  if (lower.startsWith("workspace_") || lower === "shell_exec") {
+    kind = "coding";
+    pose = "coding";
+  } else if (
+    lower.startsWith("artifact_") ||
+    lower.startsWith("office_") ||
+    lower.startsWith("whiteboard_") ||
+    lower.startsWith("design_")
+  ) {
+    kind = "designing";
+    pose = "designing";
+  } else if (lower === "web_search" || lower.startsWith("browser_")) {
+    kind = "browsing";
+    pose = "browsing";
+  } else if (lower === "computer_use") {
+    kind = "automating";
+    pose = "automating";
+  }
+  const fallback = targetHint ? `· ${targetHint}` : undefined;
+  return {
+    pose,
+    bubble: getPersonalityBubble(personality, kind, fallback),
+  };
+}
+
+export function DesktopPetWindow() {
+  const [pet, setPet] = useState<PetState>(DEFAULT_PET_STATE);
+  const customAvatars = useCustomAvatars();
+  const [agentPose, setAgentPose] = useState<PetMoodPose | null>(null);
+  const [overridePose, setOverridePose] = useState<PetMoodPose | null>(null);
+  const [bubble, setBubble] = useState<string | null>(null);
+  const [proactiveBubble, setProactiveBubble] = useState(false);
+  const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(
+    null
+  );
+
+  const [hovered, setHovered] = useState(false);
+  const [miniChatOpen, setMiniChatOpen] = useState(false);
+  const [miniChatExpanded, setMiniChatExpanded] = useState(false);
+  const [miniChatInput, setMiniChatInput] = useState("");
+  const [sendingAsk, setSendingAsk] = useState(false);
+  const [miniChatLoading, setMiniChatLoading] = useState(false);
+  const [miniTurns, setMiniTurns] = useState<MiniChatTurn[]>([]);
+  const [miniStreaming, setMiniStreaming] = useState(false);
+
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [isSleepingIdle, setIsSleepingIdle] = useState(false);
+  const [eyeOffset, setEyeOffset] = useState<{ x: number; y: number }>({
+    x: 0,
+    y: 0,
+  });
+  const [pops, setPops] = useState<FloatingPop[]>([]);
+
+  const mascotAnchorRef = useRef<HTMLDivElement>(null);
+  const chatInputRef = useRef<HTMLInputElement>(null);
+  const miniChatScrollRef = useRef<HTMLDivElement>(null);
+  const bubbleTimerRef = useRef<number | null>(null);
+  const overridePoseTimerRef = useRef<number | null>(null);
+  const agentResetTimerRef = useRef<number | null>(null);
+  const lastActivityRef = useRef<number>(Date.now());
+  const dragStartRef = useRef<{ x: number; y: number; dragged: boolean } | null>(
+    null
+  );
+  const clickTimerRef = useRef<number | null>(null);
+  const popIdRef = useRef(0);
+
+  // Refs synced with latest state for Tauri event listeners
+  const personalityRef = useRef<PetPersonality>(pet.personality);
+  const activePersonalSessionIdRef = useRef<string | null>(
+    pet.personal_session_id
+  );
+  const miniChatOpenRef = useRef<boolean>(miniChatOpen);
+
+  useEffect(() => {
+    personalityRef.current = pet.personality ?? "warm";
+  }, [pet.personality]);
+
+  useEffect(() => {
+    if (pet.personal_session_id) {
+      activePersonalSessionIdRef.current = pet.personal_session_id;
+    }
+  }, [pet.personal_session_id]);
+
+  useEffect(() => {
+    miniChatOpenRef.current = miniChatOpen;
+  }, [miniChatOpen]);
+
+  const currentApproval = approvals[0] ?? null;
+
+  // Load recent turns from persistent personal session when opening mini-chat
+  const loadMiniChatHistory = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    const sid = activePersonalSessionIdRef.current ?? pet.personal_session_id;
+    if (!sid) return;
+    setMiniChatLoading(true);
+    try {
+      const msgs = await api.listMessages(sid);
+      const loaded = messagesToMiniTurns(msgs);
+      setMiniTurns((prev) => {
+        // Preserve an active streaming assistant turn if already in flight
+        const activeStream = prev.find((t) => t.streaming);
+        if (activeStream) {
+          return [...loaded, activeStream];
+        }
+        return loaded;
+      });
+    } catch {
+      // ignore load failure
+    } finally {
+      setMiniChatLoading(false);
+    }
+  }, [pet.personal_session_id]);
+
+  useEffect(() => {
+    if (miniChatOpen) {
+      void loadMiniChatHistory();
+      window.setTimeout(() => chatInputRef.current?.focus(), 60);
+    }
+  }, [miniChatOpen, loadMiniChatHistory]);
+
+  // Smoothly auto-scroll mini-chat to bottom whenever messages or streaming deltas update
+  useEffect(() => {
+    const el = miniChatScrollRef.current;
+    if (el && miniChatOpen) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [miniTurns, miniChatOpen, miniChatExpanded]);
+
+  const spawnPop = useCallback((text: string) => {
+    const id = ++popIdRef.current;
+    setPops((prev) => [...prev.slice(-3), { id, text }]);
+    window.setTimeout(() => {
+      setPops((prev) => prev.filter((p) => p.id !== id));
+    }, 1350);
+  }, []);
+
+  const flashBubble = useCallback(
+    (text: string, durationMs = 4200, isProactive = false) => {
+      setBubble(text);
+      setProactiveBubble(isProactive);
+      if (bubbleTimerRef.current !== null) {
+        window.clearTimeout(bubbleTimerRef.current);
+        bubbleTimerRef.current = null;
+      }
+      if (durationMs > 0) {
+        bubbleTimerRef.current = window.setTimeout(() => {
+          setBubble(null);
+          setProactiveBubble(false);
+          bubbleTimerRef.current = null;
+        }, durationMs);
+      }
+    },
+    []
+  );
+
+  const flashOverridePose = useCallback(
+    (pose: PetMoodPose, durationMs = 2600) => {
+      setOverridePose(pose);
+      if (overridePoseTimerRef.current !== null) {
+        window.clearTimeout(overridePoseTimerRef.current);
+      }
+      overridePoseTimerRef.current = window.setTimeout(() => {
+        setOverridePose(null);
+        overridePoseTimerRef.current = null;
+      }, durationMs);
+    },
+    []
+  );
+
+  // Mount transparent window mode on BOTH <html> and <body> (macOS WebView fix)
+  useEffect(() => {
+    document.documentElement.classList.add("pet-window-mode");
+    document.body.classList.add("pet-window-mode");
+
+    if (isTauriRuntime()) {
+      api
+        .getSettings()
+        .then((cfg) => {
+          document.documentElement.classList.toggle(
+            "dark",
+            cfg.theme === "dark"
+          );
+        })
+        .catch(() => {});
+      api
+        .getPetState()
+        .then((st) => {
+          setPet(st);
+          if (st.personal_session_id) {
+            activePersonalSessionIdRef.current = st.personal_session_id;
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      document.documentElement.classList.remove("pet-window-mode");
+      document.body.classList.remove("pet-window-mode");
+      if (bubbleTimerRef.current !== null) {
+        window.clearTimeout(bubbleTimerRef.current);
+      }
+      if (overridePoseTimerRef.current !== null) {
+        window.clearTimeout(overridePoseTimerRef.current);
+      }
+      if (agentResetTimerRef.current !== null) {
+        window.clearTimeout(agentResetTimerRef.current);
+      }
+      if (clickTimerRef.current !== null) {
+        window.clearTimeout(clickTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Listen for live pet-state, pet-quick-ask-sent, and global agent-event stream
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+
+    const unlistenPet = listen<PetState>("pet-state-updated", (ev) => {
+      setPet(ev.payload);
+      if (ev.payload.personal_session_id) {
+        activePersonalSessionIdRef.current = ev.payload.personal_session_id;
+      }
+    });
+
+    const unlistenQuickAsk = listen<{ session_id: string }>(
+      "pet-quick-ask-sent",
+      (ev) => {
+        if (ev.payload?.session_id) {
+          activePersonalSessionIdRef.current = ev.payload.session_id;
+        }
+      }
+    );
+
+    const unlistenAgent = listen<AgentEvent>("agent-event", (ev) => {
+      const e = ev.payload;
+      const personality = personalityRef.current;
+      const personalSid = activePersonalSessionIdRef.current;
+      const isPersonalSession =
+        "session_id" in e &&
+        Boolean(personalSid) &&
+        e.session_id === personalSid;
+
+      lastActivityRef.current = Date.now();
+      setIsSleepingIdle(false);
+
+      if (agentResetTimerRef.current !== null) {
+        window.clearTimeout(agentResetTimerRef.current);
+        agentResetTimerRef.current = null;
+      }
+
+      // Live stream Personal-Agent multi-turn replies into the persistent mini-chat drawer
+      if (isPersonalSession) {
+        if (e.type === "message_start") {
+          setMiniStreaming(true);
+          setMiniTurns((prev) => {
+            const last = prev[prev.length - 1];
+            if (
+              last &&
+              last.role === "assistant" &&
+              (last.streaming || (!last.text.trim() && !last.error))
+            ) {
+              return [
+                ...prev.slice(0, -1),
+                { ...last, streaming: true },
+              ];
+            }
+            return [
+              ...prev.slice(-14),
+              {
+                id: e.message_id || `stream-${Date.now()}`,
+                role: "assistant",
+                text: "",
+                streaming: true,
+              },
+            ];
+          });
+        } else if (e.type === "tool_call_start") {
+          const toolStatus =
+            MINI_TOOL_LABELS[e.name] ?? `正在处理 ${e.name}…`;
+          setMiniStreaming(true);
+          setMiniTurns((prev) => {
+            const last = prev[prev.length - 1];
+            if (last && last.role === "assistant" && last.streaming) {
+              return [
+                ...prev.slice(0, -1),
+                { ...last, statusText: toolStatus },
+              ];
+            }
+            return prev;
+          });
+        } else if (e.type === "text_delta") {
+          setMiniStreaming(true);
+          setMiniTurns((prev) => {
+            const last = prev[prev.length - 1];
+            if (
+              last &&
+              last.role === "assistant" &&
+              (last.streaming || (!last.text.trim() && !last.error))
+            ) {
+              return [
+                ...prev.slice(0, -1),
+                {
+                  ...last,
+                  text: last.text + e.delta,
+                  streaming: true,
+                  statusText: null,
+                },
+              ];
+            }
+            return [
+              ...prev.slice(-14),
+              {
+                id: e.message_id || `stream-${Date.now()}`,
+                role: "assistant",
+                text: e.delta,
+                streaming: true,
+              },
+            ];
+          });
+        } else if (
+          e.type === "message_done" ||
+          (e as { type: string }).type === "message_complete"
+        ) {
+          setMiniStreaming(false);
+          setMiniTurns((prev) =>
+            prev
+              .map((t) =>
+                t.streaming ? { ...t, streaming: false, statusText: null } : t
+              )
+              .filter(
+                (t) =>
+                  t.role === "user" ||
+                  Boolean(t.text.trim()) ||
+                  Boolean(t.error)
+              )
+          );
+        } else if (e.type === "error") {
+          setMiniStreaming(false);
+          setMiniTurns((prev) => {
+            const last = prev[prev.length - 1];
+            if (last && last.role === "assistant" && last.streaming) {
+              return [
+                ...prev.slice(0, -1),
+                { ...last, streaming: false, error: e.message },
+              ];
+            }
+            return [
+              ...prev.slice(-14),
+              {
+                id: `err-${Date.now()}`,
+                role: "assistant",
+                text: "",
+                streaming: false,
+                error: e.message,
+              },
+            ];
+          });
+        }
+      }
+
+      switch (e.type) {
+        case "message_start":
+        case "thinking_delta": {
+          setAgentPose("thinking");
+          if (!miniChatOpenRef.current) {
+            flashBubble(getPersonalityBubble(personality, "thinking"), 4200);
+          }
+          break;
+        }
+        case "tool_call_progress": {
+          const hint = basenameShort(e.target_label);
+          const { pose, bubble: msg } = classifyToolActivity(
+            e.name,
+            personality,
+            hint
+          );
+          setAgentPose(pose);
+          if (!miniChatOpenRef.current) flashBubble(msg, 4200);
+          break;
+        }
+        case "tool_call_start": {
+          const hint = basenameShort(e.input?.path ?? e.input?.file_path);
+          const { pose, bubble: msg } = classifyToolActivity(
+            e.name,
+            personality,
+            hint
+          );
+          setAgentPose(pose);
+          if (!miniChatOpenRef.current) flashBubble(msg, 4200);
+          break;
+        }
+        case "approval_required": {
+          const req: ApprovalRequest = {
+            approval_id: e.approval_id,
+            session_id: e.session_id,
+            tool_name: e.tool_name,
+            summary: e.summary,
+            details: e.details,
+            diff: e.diff,
+          };
+          setApprovals((prev) =>
+            prev.some((a) => a.approval_id === req.approval_id)
+              ? prev
+              : [...prev, req]
+          );
+          setAgentPose("approval");
+          // Keep mini-chat open when user is already chatting; show approval inline inside the chat drawer!
+          setPanelOpen(false);
+          break;
+        }
+        case "error": {
+          setAgentPose("error");
+          if (!miniChatOpenRef.current) {
+            flashBubble(getPersonalityBubble(personality, "error"), 4500);
+          }
+          agentResetTimerRef.current = window.setTimeout(() => {
+            setAgentPose(null);
+            agentResetTimerRef.current = null;
+          }, 5000);
+          break;
+        }
+        case "message_done": {
+          setAgentPose("celebrate");
+          if (!miniChatOpenRef.current) {
+            flashBubble(getPersonalityBubble(personality, "celebrate"), 4500);
+          }
+          agentResetTimerRef.current = window.setTimeout(() => {
+            setAgentPose(null);
+            agentResetTimerRef.current = null;
+          }, 4500);
+          break;
+        }
+        default: {
+          if ((e as { type: string }).type === "message_complete") {
+            setAgentPose("celebrate");
+            if (!miniChatOpenRef.current) {
+              flashBubble(getPersonalityBubble(personality, "celebrate"), 4500);
+            }
+            agentResetTimerRef.current = window.setTimeout(() => {
+              setAgentPose(null);
+              agentResetTimerRef.current = null;
+            }, 4500);
+          }
+          break;
+        }
+      }
+    });
+
+    const unlistenProactive = listen<CompanionProactiveEventPayload>(
+      "companion-proactive-message",
+      (ev) => {
+        const payload = ev.payload;
+        if (!payload) return;
+        lastActivityRef.current = Date.now();
+        setIsSleepingIdle(false);
+
+        if (payload.session_id) {
+          activePersonalSessionIdRef.current = payload.session_id;
+        }
+
+        const pose: PetMoodPose =
+          payload.reminder_kind === "night"
+            ? "sleeping"
+            : payload.reminder_kind === "stretch"
+            ? "happy"
+            : "happy";
+        flashOverridePose(pose, 9000);
+
+        const text =
+          (payload.message ? extractMessageText(payload.message) : "") ||
+          payload.title ||
+          "我来轻轻关心你一下啦 ✨";
+
+        if (payload.message && text) {
+          const msgId = payload.message.id || `proactive-${Date.now()}`;
+          setMiniTurns((prev) => {
+            if (prev.some((t) => t.id === msgId)) return prev;
+            return [
+              ...prev.slice(-14),
+              {
+                id: msgId,
+                role: "assistant",
+                text,
+              },
+            ];
+          });
+        }
+
+        if (!miniChatOpenRef.current) {
+          flashBubble(text, 9000, true);
+        }
+      }
+    );
+
+    return () => {
+      unlistenPet.then((u) => u());
+      unlistenQuickAsk.then((u) => u());
+      unlistenAgent.then((u) => u());
+      unlistenProactive.then((u) => u());
+    };
+  }, [flashBubble, flashOverridePose]);
+
+  // Idle timer (> 3 minutes without agent/user activity -> sleeping)
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const idleMs = Date.now() - lastActivityRef.current;
+      if (idleMs > 3 * 60 * 1000 && !agentPose && approvals.length === 0) {
+        setIsSleepingIdle(true);
+      }
+    }, 15000);
+    return () => window.clearInterval(id);
+  }, [agentPose, approvals.length]);
+
+  const handleWindowMouseMove = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>) => {
+      const rect = mascotAnchorRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const dx = (e.clientX - cx) / 52;
+      const dy = (e.clientY - cy) / 52;
+      setEyeOffset({
+        x: Math.max(-3, Math.min(3, dx * 2.4)),
+        y: Math.max(-2.2, Math.min(2.2, dy * 2.1)),
+      });
+    },
+    []
+  );
+
+  const handleWindowMouseLeave = useCallback(() => {
+    setHovered(false);
+    setEyeOffset({ x: 0, y: 0 });
+  }, []);
+
+  const effectivePose: PetMoodPose = useMemo(() => {
+    if (currentApproval) return "approval";
+    if (overridePose) return overridePose;
+    if (agentPose) return agentPose;
+    if (isSleepingIdle) return "sleeping";
+    if (pet.hunger < 35) return "hungry";
+    return "idle";
+  }, [currentApproval, overridePose, agentPose, isSleepingIdle, pet.hunger]);
+
+  // Open the pet's dedicated persistent Personal-Agent Companion Studio inside the main window
+  const handleOpenPersonalSession = useCallback(async () => {
+    setPanelOpen(false);
+    setMiniChatOpen(false);
+    try {
+      let sid = activePersonalSessionIdRef.current ?? pet.personal_session_id;
+      if (isTauriRuntime()) {
+        if (!sid) {
+          const sess = await api.getOrCreatePetSession();
+          sid = sess.id;
+          activePersonalSessionIdRef.current = sid;
+        }
+        await emit("pet-open-personal-session", { session_id: sid });
+        await api.focusMainWindow();
+      }
+    } catch (err) {
+      flashBubble(`无法展开伴侣工作台：${String(err)}`, 3400);
+    }
+  }, [flashBubble, pet.personal_session_id]);
+
+  // Care & Customize interactions (all 8 actions + species/personality/skin/accessory/customAvatarId)
+  const handleInteract = useCallback(
+    async (
+      opts: {
+        action: PetInteractionAction;
+        species?: PetSpecies;
+        personality?: PetPersonality;
+        skin?: PetSkin;
+        accessory?: PetAccessory;
+        customAvatarId?: string | null;
+      },
+      feedback?: { pop?: string; bubble?: string; pose?: PetMoodPose }
+    ) => {
+      lastActivityRef.current = Date.now();
+      setIsSleepingIdle(false);
+      if (feedback?.pop) spawnPop(feedback.pop);
+      if (feedback?.pose) flashOverridePose(feedback.pose, 2600);
+      if (feedback?.bubble) flashBubble(feedback.bubble, 3800);
+
+      try {
+        if (isTauriRuntime()) {
+          const updated = await api.interactPet(opts);
+          setPet(updated);
+          if (updated.last_interaction_line?.trim()) {
+            flashBubble(updated.last_interaction_line.trim(), 4200);
+          }
+        } else {
+          setPet((prev) => {
+            const clamp = (v: number) => Math.max(0, Math.min(100, Math.round(v)));
+            const clampAff = (v: number) =>
+              Math.max(0, Math.min(1000, Math.round(v)));
+            if (opts.action === "customize") {
+              return {
+                ...prev,
+                species: opts.species ?? prev.species,
+                personality: opts.personality ?? prev.personality,
+                skin: opts.skin ?? prev.skin,
+                accessory: opts.accessory ?? prev.accessory,
+                custom_avatar_id:
+                  opts.customAvatarId !== undefined &&
+                  opts.customAvatarId !== null
+                    ? opts.customAvatarId === ""
+                      ? null
+                      : opts.customAvatarId
+                    : prev.custom_avatar_id ?? null,
+              };
+            }
+            const meta = PET_INTERACTIONS.find((i) => i.action === opts.action);
+            return {
+              ...prev,
+              xp:
+                prev.xp +
+                (opts.action === "play" ? 12 : opts.action === "gift" ? 18 : 8),
+              hunger:
+                opts.action === "feed"
+                  ? clamp(prev.hunger + 25)
+                  : opts.action === "play"
+                  ? clamp(prev.hunger - 5)
+                  : prev.hunger,
+              mood: clamp(prev.mood + (opts.action === "poke" ? 4 : 10)),
+              energy:
+                opts.action === "nap"
+                  ? clamp(prev.energy + 30)
+                  : opts.action === "play"
+                  ? clamp(prev.energy - 8)
+                  : prev.energy,
+              affection: clampAff(
+                prev.affection +
+                  (opts.action === "gift"
+                    ? 28
+                    : opts.action === "praise"
+                    ? 16
+                    : 8)
+              ),
+              emotion:
+                opts.action === "praise"
+                  ? "shy"
+                  : opts.action === "poke"
+                  ? "pouty"
+                  : opts.action === "gift"
+                  ? "ecstatic"
+                  : opts.action === "pet"
+                  ? "affectionate"
+                  : opts.action === "nap"
+                  ? "sleepy"
+                  : "happy",
+              total_pets:
+                opts.action === "pet" ? prev.total_pets + 1 : prev.total_pets,
+              last_interaction_line:
+                meta?.fallbackLine ?? prev.last_interaction_line,
+            };
+          });
+        }
+      } catch (err) {
+        console.error("Pet interact error:", err);
+      }
+    },
+    [flashBubble, flashOverridePose, spawnPop]
+  );
+
+  const triggerCareAction = useCallback(
+    (action: PetCareAction) => {
+      const meta = PET_INTERACTIONS.find((i) => i.action === action);
+      void handleInteract(
+        { action },
+        {
+          pop: meta?.vfx ?? "+8 XP",
+          bubble: meta?.fallbackLine,
+          pose: meta?.pose ?? "happy",
+        }
+      );
+    },
+    [handleInteract]
+  );
+
+  // Mascot drag (>4px threshold) + click/double-click handling
+  const handleMascotMouseDown = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      dragStartRef.current = { x: e.clientX, y: e.clientY, dragged: false };
+
+      const onMove = (ev: MouseEvent) => {
+        const start = dragStartRef.current;
+        if (!start || start.dragged) return;
+        const dist = Math.hypot(ev.clientX - start.x, ev.clientY - start.y);
+        if (dist > 4) {
+          start.dragged = true;
+          if (clickTimerRef.current !== null) {
+            window.clearTimeout(clickTimerRef.current);
+            clickTimerRef.current = null;
+          }
+          if (isTauriRuntime()) {
+            getCurrentWindow()
+              .startDragging()
+              .catch(() => {});
+          }
+        }
+      };
+
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    []
+  );
+
+  const handleMascotClick = useCallback(() => {
+    if (dragStartRef.current?.dragged) {
+      dragStartRef.current = null;
+      return;
+    }
+    if (clickTimerRef.current !== null) {
+      window.clearTimeout(clickTimerRef.current);
+      clickTimerRef.current = null;
+      return;
+    }
+    clickTimerRef.current = window.setTimeout(() => {
+      clickTimerRef.current = null;
+      triggerCareAction("pet");
+    }, 220);
+  }, [triggerCareAction]);
+
+  const handleMascotDoubleClick = useCallback(() => {
+    if (clickTimerRef.current !== null) {
+      window.clearTimeout(clickTimerRef.current);
+      clickTimerRef.current = null;
+    }
+    if (isTauriRuntime()) {
+      api.focusMainWindow().catch(() => {});
+    }
+    flashBubble("回到 Orrery 主窗口 ✦", 2200);
+  }, [flashBubble]);
+
+  // In-place Co-work approval decision
+  const handleResolveApproval = useCallback(
+    async (decision: "approve_once" | "approve_session" | "deny") => {
+      if (!currentApproval || resolvingApprovalId) return;
+      const targetId = currentApproval.approval_id;
+      setResolvingApprovalId(targetId);
+      try {
+        if (isTauriRuntime()) {
+          await api.resolveApproval(targetId, decision);
+        }
+        setApprovals((prev) => prev.filter((a) => a.approval_id !== targetId));
+        if (decision === "deny") {
+          flashOverridePose("idle", 1600);
+          flashBubble("已拒绝该操作", 2600);
+        } else {
+          spawnPop("已批准 ✓");
+          flashOverridePose("happy", 1800);
+          flashBubble(
+            decision === "approve_session"
+              ? "本会话已授权，继续协作 ✨"
+              : "已批准执行 ✓",
+            2800
+          );
+        }
+      } catch (err) {
+        flashBubble(`审批处理失败：${String(err)}`, 3600);
+      } finally {
+        setResolvingApprovalId(null);
+      }
+    },
+    [
+      currentApproval,
+      flashBubble,
+      flashOverridePose,
+      resolvingApprovalId,
+      spawnPop,
+    ]
+  );
+
+  // Persistent Multi-Turn Personal-Agent Mini-Chat Submit (sticky input NEVER vanishes!)
+  const handleMiniChatSubmit = useCallback(
+    async (e: FormEvent) => {
+      e.preventDefault();
+      const prompt = miniChatInput.trim();
+      if (!prompt || sendingAsk) return;
+      setSendingAsk(true);
+      lastActivityRef.current = Date.now();
+      setIsSleepingIdle(false);
+      setMiniChatInput("");
+      setPanelOpen(false);
+      setMiniChatOpen(true);
+
+      const userTurnId = `local-user-${Date.now()}`;
+      const streamPlaceholderId = `local-stream-${Date.now() + 1}`;
+      setMiniTurns((prev) => [
+        ...prev.slice(-14),
+        { id: userTurnId, role: "user", text: prompt },
+        { id: streamPlaceholderId, role: "assistant", text: "", streaming: true },
+      ]);
+      setMiniStreaming(true);
+
+      try {
+        if (isTauriRuntime()) {
+          const returnedSessionId = await api.petQuickAsk(
+            prompt,
+            activePersonalSessionIdRef.current ?? pet.personal_session_id
+          );
+          if (returnedSessionId) {
+            activePersonalSessionIdRef.current = returnedSessionId;
+          }
+        } else {
+          window.setTimeout(() => {
+            setMiniStreaming(false);
+            setMiniTurns((prev) =>
+              prev.map((t) =>
+                t.id === streamPlaceholderId
+                  ? {
+                      ...t,
+                      streaming: false,
+                      text: "（本地预览）我收到啦！在桌面端我会通过专属持久记忆会话持续陪你多轮聊天 ✨",
+                    }
+                  : t
+              )
+            );
+          }, 480);
+        }
+        flashOverridePose("thinking", 2600);
+      } catch (err) {
+        setMiniStreaming(false);
+        setMiniTurns((prev) =>
+          prev.map((t) =>
+            t.id === streamPlaceholderId
+              ? { ...t, streaming: false, error: String(err) }
+              : t
+          )
+        );
+      } finally {
+        setSendingAsk(false);
+        window.setTimeout(() => chatInputRef.current?.focus(), 30);
+      }
+    },
+    [flashOverridePose, miniChatInput, pet.personal_session_id, sendingAsk]
+  );
+
+  const handleHidePetWindow = useCallback(() => {
+    setPanelOpen(false);
+    setMiniChatOpen(false);
+    if (isTauriRuntime()) {
+      api.togglePetWindow(false).catch(() => {});
+    }
+  }, []);
+
+  const stage = petEvolutionStage(pet.level);
+  const xpProg = computePetXpProgress(pet.xp, pet.level);
+  const bond = petBondTier(pet.affection);
+  const emotionMeta = PET_EMOTIONS[pet.emotion ?? "happy"] ?? PET_EMOTIONS.happy;
+  const personalityMeta =
+    PET_PERSONALITIES.find((p) => p.id === pet.personality) ??
+    PET_PERSONALITIES[0];
+  const personalityTag =
+    pet.personality === "custom" ? "自定义人设" : personalityMeta.label;
+
+  const showActions = hovered || miniChatOpen || panelOpen;
+  const hasTallOverlay = Boolean(currentApproval || panelOpen || miniChatOpen);
+
+  const ambientBubble =
+    !bubble && !currentApproval && !panelOpen && !miniChatOpen
+      ? effectivePose === "sleeping"
+        ? getPersonalityBubble(pet.personality, "sleeping")
+        : effectivePose === "hungry"
+        ? getPersonalityBubble(pet.personality, "hungry")
+        : null
+      : null;
+
+  const displayBubble = bubble ?? ambientBubble;
+  const hasVisibleBubble = Boolean(
+    displayBubble && !currentApproval && !panelOpen && !miniChatOpen
+  );
+
+  // Auto-sync floating pet window size anchored at bottom-center (zero clipping for bubbles & drawers!)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const mode: "compact" | "bubble" | "popover" | "chat" | "expanded" =
+      miniChatOpen && miniChatExpanded
+        ? "expanded"
+        : miniChatOpen
+        ? "chat"
+        : panelOpen || Boolean(currentApproval)
+        ? "popover"
+        : hasVisibleBubble
+        ? "bubble"
+        : "compact";
+    api.setPetWindowMode(mode).catch(() => {});
+  }, [
+    miniChatOpen,
+    miniChatExpanded,
+    panelOpen,
+    currentApproval,
+    hasVisibleBubble,
+  ]);
+
+  return (
+    <div
+      className="h-screen w-screen flex flex-col justify-end items-center p-2 bg-transparent select-none overflow-hidden"
+      onMouseMove={handleWindowMouseMove}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={handleWindowMouseLeave}
+    >
+      {/* TOP OVERLAY STACK — uses flex-1 min-h-0 whenever a drawer OR speech bubble is visible so NOTHING ever clips! */}
+      <div
+        className={`w-full flex flex-col items-center justify-end min-h-0 ${
+          hasTallOverlay
+            ? "flex-1 overflow-hidden mb-1.5"
+            : hasVisibleBubble
+            ? "flex-1 overflow-visible mb-2"
+            : "mb-1"
+        }`}
+      >
+        {/* 1. STANDALONE CO-WORK PERMISSION APPROVAL CARD (only when mini-chat is closed) */}
+        {currentApproval && !miniChatOpen && (
+          <div className="w-full max-w-[330px] rounded-2xl bg-[#FFFDFA]/96 dark:bg-[#232220]/96 backdrop-blur-xl border border-amber-500/45 shadow-[0_12px_32px_rgba(24,20,16,0.22)] p-3 text-[var(--text-primary)]">
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="w-5 h-5 rounded-full bg-amber-500/18 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                  <ShieldAlert className="w-3.5 h-3.5" />
+                </span>
+                <span className="text-xs font-semibold truncate">
+                  需要权限确认
+                </span>
+              </div>
+              {approvals.length > 1 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-medium shrink-0">
+                  +{approvals.length - 1}
+                </span>
+              )}
+            </div>
+
+            <div className="text-[11px] font-code text-[#D97757] truncate mb-1">
+              {currentApproval.tool_name}
+            </div>
+            <div className="text-[11.5px] leading-relaxed text-[var(--text-secondary)] max-h-[140px] overflow-y-auto mb-2.5">
+              {currentApproval.summary || currentApproval.details}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={resolvingApprovalId === currentApproval.approval_id}
+                onClick={() => void handleResolveApproval("approve_once")}
+                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#D97757] hover:bg-[#C56546] text-white text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>批准</span>
+              </button>
+              <button
+                type="button"
+                disabled={resolvingApprovalId === currentApproval.approval_id}
+                onClick={() => void handleResolveApproval("approve_session")}
+                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] border border-[var(--border-subtle)] text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>免审</span>
+              </button>
+              <button
+                type="button"
+                disabled={resolvingApprovalId === currentApproval.approval_id}
+                onClick={() => void handleResolveApproval("deny")}
+                className="px-2.5 py-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/18 text-red-600 dark:text-red-400 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+              >
+                拒绝
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* 2. PERSISTENT MULTI-TURN COMPANION MINI-CHAT DRAWER (stays open during approvals + renders full GFM Markdown!) */}
+        {miniChatOpen && (
+          <div className="w-full flex-1 min-h-0 flex flex-col overflow-hidden rounded-2xl bg-[#FFFDFA]/96 dark:bg-[#22211F]/96 backdrop-blur-xl border border-[#D97757]/35 shadow-[0_14px_34px_rgba(24,20,16,0.22)] text-[var(--text-primary)]">
+            {/* Sticky Header */}
+            <div className="shrink-0 px-3 py-2 border-b border-[var(--border-subtle)]/80 flex items-center justify-between gap-2 bg-[var(--bg-sidebar)]/70">
+              <div className="flex items-center gap-1.5 min-w-0">
+                {miniStreaming ? (
+                  <Loader2 className="w-3.5 h-3.5 text-[#D97757] animate-spin shrink-0" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5 text-[#D97757] shrink-0" />
+                )}
+                <span className="text-[11.5px] font-semibold truncate">
+                  {pet.name}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-full border text-[9.5px] font-medium shrink-0 ${emotionMeta.pillClass}`}
+                >
+                  <span>{emotionMeta.glyph}</span>
+                  <span>{miniStreaming ? "思考中" : emotionMeta.label}</span>
+                </span>
+                <span className="hidden sm:inline-block px-1.5 py-0.2 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[9.5px] truncate max-w-[72px]">
+                  {personalityTag}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setMiniChatExpanded((v) => !v)}
+                  className="p-1 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition-colors"
+                  title={miniChatExpanded ? "还原窗口尺寸" : "放大聊天视窗"}
+                >
+                  {miniChatExpanded ? (
+                    <Minimize2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <Maximize2 className="w-3.5 h-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenPersonalSession()}
+                  className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg bg-[#D97757]/12 hover:bg-[#D97757]/22 text-[#D97757] text-[10px] font-medium cursor-pointer transition-colors"
+                  title="在主窗口展开完整私人伴侣工作台"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>主窗展开</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMiniChatOpen(false);
+                    setMiniChatExpanded(false);
+                  }}
+                  className="p-1 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition-colors"
+                  title="收起对话"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Scrollable Multi-Turn History */}
+            <div
+              ref={miniChatScrollRef}
+              className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-2 select-text"
+            >
+              {miniChatLoading && miniTurns.length === 0 ? (
+                <div className="h-full flex items-center justify-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D97757]" />
+                  <span>同步持久伴侣对话…</span>
+                </div>
+              ) : miniTurns.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center text-center px-3 py-4 space-y-1.5">
+                  <span className="text-[11.5px] font-medium text-[var(--text-primary)]">
+                    {pet.last_interaction_line?.trim() ||
+                      getPersonalityBubble(pet.personality, "idle")}
+                  </span>
+                  <span className="text-[10.5px] text-[var(--text-muted)]">
+                    随时直接输入聊天，所有记录持久记忆并与主窗口同步 ✨
+                  </span>
+                </div>
+              ) : (
+                miniTurns
+                  .filter(
+                    (turn) =>
+                      turn.role === "user" ||
+                      Boolean(turn.text.trim()) ||
+                      Boolean(turn.error) ||
+                      Boolean(turn.streaming)
+                  )
+                  .map((turn) =>
+                  turn.role === "user" ? (
+                    <div key={turn.id} className="flex justify-end">
+                      <div className="max-w-[84%] px-2.5 py-1.5 rounded-2xl rounded-br-md bg-[#D97757] text-white text-[11.5px] leading-relaxed whitespace-pre-wrap break-words shadow-2xs">
+                        {turn.text}
+                      </div>
+                    </div>
+                  ) : (
+                    <div key={turn.id} className="flex justify-start">
+                      <div className="max-w-[92%] min-w-0 px-2.5 py-1.5 rounded-2xl rounded-bl-md bg-[var(--bg-card)] border border-[var(--border-subtle)]/90 text-[var(--text-primary)] text-[11.5px] leading-relaxed break-words">
+                        {turn.error ? (
+                          <span className="text-red-500">
+                            发送出错：{turn.error}
+                          </span>
+                        ) : turn.text ? (
+                          <div
+                            style={
+                              {
+                                "--chat-font-size": "11.5px",
+                              } as CSSProperties
+                            }
+                            className="pet-mini-markdown min-w-0 max-w-full overflow-x-auto"
+                          >
+                            <MarkdownView
+                              content={turn.text}
+                              isStreaming={Boolean(turn.streaming)}
+                            />
+                          </div>
+                        ) : turn.streaming ? (
+                          <span className="text-[var(--text-muted)] inline-flex items-center gap-1">
+                            <Loader2 className="w-3 h-3 animate-spin text-[#D97757]" />
+                            <span>
+                              {turn.statusText ||
+                                getPersonalityBubble(pet.personality, "thinking")}
+                            </span>
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                  )
+                )
+              )}
+            </div>
+
+            {/* Inline Permission Approval Card inside open Mini-Chat (never closes chat!) */}
+            {currentApproval && (
+              <div className="shrink-0 mx-2 mb-1.5 rounded-xl bg-[#FFF9F2] dark:bg-[#2A241E] border border-amber-500/45 shadow-xs p-2.5 text-[var(--text-primary)]">
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="w-4 h-4 rounded-full bg-amber-500/18 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                      <ShieldAlert className="w-3 h-3" />
+                    </span>
+                    <span className="text-[11px] font-semibold truncate">
+                      需要权限确认
+                    </span>
+                    <span className="text-[10px] font-code text-[#D97757] truncate">
+                      {currentApproval.tool_name}
+                    </span>
+                  </div>
+                  {approvals.length > 1 && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[9.5px] font-medium shrink-0">
+                      +{approvals.length - 1}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[10.5px] leading-snug text-[var(--text-secondary)] max-h-[68px] overflow-y-auto mb-2 break-words">
+                  {currentApproval.summary || currentApproval.details}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={resolvingApprovalId === currentApproval.approval_id}
+                    onClick={() => void handleResolveApproval("approve_once")}
+                    className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg bg-[#D97757] hover:bg-[#C56546] text-white text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <Check className="w-3 h-3" />
+                    <span>批准</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resolvingApprovalId === currentApproval.approval_id}
+                    onClick={() => void handleResolveApproval("approve_session")}
+                    className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] border border-[var(--border-subtle)] text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <ShieldCheck className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                    <span>免审</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resolvingApprovalId === currentApproval.approval_id}
+                    onClick={() => void handleResolveApproval("deny")}
+                    className="px-2 py-1 rounded-lg bg-red-500/10 hover:bg-red-500/18 text-red-600 dark:text-red-400 text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    拒绝
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Always-Visible Sticky Bottom Input Bar (NO "继续追问" button!) */}
+            <form
+              onSubmit={handleMiniChatSubmit}
+              className="shrink-0 p-2 border-t border-[var(--border-subtle)]/80 bg-[var(--bg-sidebar)]/65 flex items-center gap-1.5"
+            >
+              <input
+                ref={chatInputRef}
+                type="text"
+                value={miniChatInput}
+                onChange={(e) => setMiniChatInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setMiniChatOpen(false);
+                    setMiniChatExpanded(false);
+                  }
+                }}
+                placeholder={`对 ${pet.name} 说点什么… (Enter 发送)`}
+                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] focus:border-[#D97757] text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none select-text transition-colors"
+              />
+              <button
+                type="submit"
+                disabled={!miniChatInput.trim() || sendingAsk}
+                className="w-7 h-7 rounded-xl bg-[#D97757] hover:bg-[#C56546] text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer disabled:opacity-40"
+                title="发送消息"
+              >
+                {sendingAsk ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Send className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </form>
+          </div>
+        )}
+
+        {/* 3. SPACIOUS CARE / STATUS / QUICK-CUSTOMIZE POPOVER (flex-1 min-h-0, NEVER cramped!) */}
+        {!currentApproval && !miniChatOpen && panelOpen && (
+          <div className="w-full flex-1 min-h-0 flex flex-col overflow-hidden rounded-2xl bg-[#FFFDFA]/96 dark:bg-[#22211F]/96 backdrop-blur-xl border border-[var(--border-subtle)] shadow-[0_14px_36px_rgba(24,20,16,0.22)] text-[var(--text-primary)]">
+            {/* Sticky Popover Header */}
+            <div className="shrink-0 px-3 py-2 border-b border-[var(--border-subtle)]/80 flex items-start justify-between gap-2 bg-[var(--bg-sidebar)]/70">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold truncate flex items-center gap-1.5">
+                  <span className="truncate">{pet.name}</span>
+                  <span className="px-1.5 py-0.2 rounded-full bg-[#D97757]/15 text-[#D97757] text-[10px] font-semibold shrink-0">
+                    Lv.{pet.level}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 mt-1 flex-wrap">
+                  <span
+                    className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-full border text-[10px] font-medium ${emotionMeta.pillClass}`}
+                  >
+                    <span>{emotionMeta.glyph}</span>
+                    <span>{emotionMeta.label}</span>
+                  </span>
+                  <span className="px-1.5 py-0.2 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[10px]">
+                    {personalityTag}
+                  </span>
+                  <span className="text-[10px] text-[var(--text-muted)]">
+                    {stage.title}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPanelOpen(false)}
+                className="p-1 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-muted)] cursor-pointer shrink-0"
+                title="关闭面板"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Scrollable Body showing all stats, 8 interactions, species, personality, skin, accessories */}
+            <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5">
+              {/* Affection Bond + XP + 3 Vitals */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[10.5px]">
+                  <span className="text-rose-600 dark:text-rose-400 font-medium">
+                    羁绊 · {bond.tier} ({Math.round(pet.affection ?? 0)}/{bond.nextAt})
+                  </span>
+                  <span className="text-[var(--text-muted)] font-code tabular-nums">
+                    {pet.xp} XP
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div className="h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-rose-400 to-[#D97757] transition-all duration-300"
+                      style={{ width: `${bond.pct}%` }}
+                    />
+                  </div>
+                  <div className="h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-[#E8B87D] to-[#D97757] transition-all duration-300"
+                      style={{ width: `${xpProg.percent}%` }}
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+                  {[
+                    { label: "饱食", val: pet.hunger, bar: "bg-amber-500" },
+                    { label: "心情", val: pet.mood, bar: "bg-[#D97757]" },
+                    { label: "精力", val: pet.energy, bar: "bg-emerald-500" },
+                  ].map((stat) => (
+                    <div
+                      key={stat.label}
+                      className="rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)]/70 px-2 py-1"
+                    >
+                      <div className="flex items-center justify-between mb-0.5">
+                        <span className="text-[var(--text-muted)]">
+                          {stat.label}
+                        </span>
+                        <span className="font-semibold tabular-nums">
+                          {Math.round(stat.val)}
+                        </span>
+                      </div>
+                      <div className="h-1 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${stat.bar} transition-all duration-300`}
+                          style={{
+                            width: `${Math.max(0, Math.min(100, stat.val))}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* All 8 Interaction Actions Grid */}
+              <div className="space-y-1">
+                <div className="text-[10px] font-medium text-[var(--text-muted)]">
+                  互动动作（8 种）
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {PET_INTERACTIONS.map((item) => (
+                    <button
+                      key={item.action}
+                      type="button"
+                      onClick={() => triggerCareAction(item.action)}
+                      className="flex flex-col items-center justify-center gap-0.5 py-1.5 px-1 rounded-xl bg-[var(--bg-card)] hover:bg-[#D97757]/12 border border-[var(--border-subtle)]/80 hover:border-[#D97757]/35 transition-colors cursor-pointer"
+                      title={`${item.label}（${item.hint}）`}
+                    >
+                      <span className="text-[13px] leading-none">
+                        {item.glyph}
+                      </span>
+                      <span className="text-[10px] leading-tight text-[var(--text-primary)]">
+                        {item.shortLabel}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Species Quick-Switcher */}
+              <div className="space-y-1">
+                <div className="text-[10px] font-medium text-[var(--text-muted)]">
+                  切换形态
+                </div>
+                <div className="grid grid-cols-4 gap-1">
+                  {PET_SPECIES.map((sp) => (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      onClick={() =>
+                        void handleInteract(
+                          {
+                            action: "customize",
+                            species: sp.id,
+                            customAvatarId: "",
+                          },
+                          { pop: sp.label, pose: "happy" }
+                        )
+                      }
+                      className={`px-1.5 py-1 rounded-lg text-[10px] border truncate transition-colors cursor-pointer ${
+                        !pet.custom_avatar_id && pet.species === sp.id
+                          ? "bg-[#D97757]/16 border-[#D97757]/45 text-[#D97757] font-semibold"
+                          : "bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                      }`}
+                    >
+                      {sp.label.slice(0, 4)}
+                    </button>
+                  ))}
+                </div>
+                {customAvatars.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {customAvatars.map((av) => {
+                      const active = pet.custom_avatar_id === av.id;
+                      const kindTag =
+                        av.kind === "vrm"
+                          ? "VRM"
+                          : av.kind === "glb"
+                          ? "GLB"
+                          : "2D";
+                      return (
+                        <button
+                          key={av.id}
+                          type="button"
+                          onClick={() =>
+                            void handleInteract(
+                              {
+                                action: "customize",
+                                customAvatarId: av.id,
+                              },
+                              { pop: `${av.name} ✨`, pose: "happy" }
+                            )
+                          }
+                          className={`inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full text-[10px] border transition-colors cursor-pointer ${
+                            active
+                              ? "bg-[#D97757]/16 border-[#D97757]/45 text-[#D97757] font-semibold"
+                              : "bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                          }`}
+                          title={`切换到 ${av.name} (${kindTag})`}
+                        >
+                          <span className="truncate max-w-[100px]">
+                            {av.name}
+                          </span>
+                          <span className="font-code text-[8.5px] opacity-75 shrink-0">
+                            {kindTag}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Personality Quick-Switcher (all 7 including custom) */}
+              <div className="space-y-1">
+                <div className="text-[10px] font-medium text-[var(--text-muted)]">
+                  性格风格
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {PET_PERSONALITIES.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() =>
+                        void handleInteract(
+                          { action: "customize", personality: p.id },
+                          { pop: p.label, pose: "happy" }
+                        )
+                      }
+                      className={`px-2 py-0.5 rounded-full text-[10px] border transition-colors cursor-pointer ${
+                        pet.personality === p.id
+                          ? "bg-[#D97757]/16 border-[#D97757]/45 text-[#D97757] font-medium"
+                          : "bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                      }`}
+                    >
+                      {p.id === "custom" ? "自定义人设" : p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Skin + Unlocked Accessories */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] text-[var(--text-muted)] shrink-0">
+                  配色风格
+                </span>
+                <div className="flex items-center gap-2">
+                  {PET_SKINS.map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() =>
+                        void handleInteract(
+                          { action: "customize", skin: s.id },
+                          { pop: s.label, pose: "happy" }
+                        )
+                      }
+                      className={`w-5 h-5 rounded-full transition-transform cursor-pointer ${
+                        pet.skin === s.id
+                          ? "ring-2 ring-[#D97757] ring-offset-1 ring-offset-[var(--bg-elevated)] scale-110"
+                          : "opacity-80 hover:opacity-100 hover:scale-105"
+                      }`}
+                      style={{ background: s.swatch }}
+                      title={s.label}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1">
+                {PET_ACCESSORIES.filter(
+                  (a) =>
+                    a.id === "auto" ||
+                    a.id === "none" ||
+                    pet.unlocked_accessories.includes(a.id)
+                ).map((acc) => (
+                  <button
+                    key={acc.id}
+                    type="button"
+                    onClick={() =>
+                      void handleInteract(
+                        { action: "customize", accessory: acc.id },
+                        { pop: acc.label }
+                      )
+                    }
+                    className={`px-2 py-0.5 rounded-full text-[10px] border transition-colors cursor-pointer ${
+                      pet.accessory === acc.id
+                        ? "bg-[#D97757]/16 border-[#D97757]/45 text-[#D97757] font-medium"
+                        : "bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                    }`}
+                  >
+                    {acc.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Sticky Bottom Footer Actions */}
+            <div className="shrink-0 p-2.5 border-t border-[var(--border-subtle)]/80 bg-[var(--bg-sidebar)]/65 space-y-1.5">
+              <button
+                type="button"
+                onClick={() => void handleOpenPersonalSession()}
+                className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 rounded-xl bg-[#D97757] hover:bg-[#C56546] text-white text-[11px] font-medium cursor-pointer transition-colors"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>打开私人伴侣专属工作台</span>
+              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPanelOpen(false);
+                    if (isTauriRuntime()) {
+                      api.focusMainWindow().catch(() => {});
+                    }
+                  }}
+                  className="flex-1 inline-flex items-center justify-center gap-1 py-1 rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[10.5px] font-medium text-[var(--text-primary)] cursor-pointer transition-colors"
+                >
+                  <ExternalLink className="w-3 h-3 text-[#D97757]" />
+                  <span>主窗口</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleHidePetWindow}
+                  className="flex-1 inline-flex items-center justify-center gap-1 py-1 rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[10.5px] font-medium text-[var(--text-secondary)] cursor-pointer transition-colors"
+                >
+                  <EyeOff className="w-3 h-3" />
+                  <span>收起</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 4. PERSONALITY-STYLED SPEECH BUBBLE (window auto-expands to "bubble" 316x360 so top NEVER clips!) */}
+        {hasVisibleBubble && displayBubble && (
+          <div className="relative w-full max-w-[288px] max-h-[168px] flex flex-col rounded-2xl bg-[#FFFDFA]/96 dark:bg-[#242321]/96 backdrop-blur-lg border border-[#D97757]/32 shadow-[0_8px_22px_rgba(24,20,16,0.16)] text-[11.5px] font-medium text-[var(--text-primary)] leading-relaxed">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (bubbleTimerRef.current !== null) {
+                  window.clearTimeout(bubbleTimerRef.current);
+                  bubbleTimerRef.current = null;
+                }
+                setProactiveBubble(false);
+                setBubble(null);
+              }}
+              className="absolute top-1.5 right-1.5 w-5 h-5 rounded-full flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer z-10"
+              title="关闭气泡"
+            >
+              <X className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPanelOpen(false);
+                setProactiveBubble(false);
+                setBubble(null);
+                setMiniChatOpen(true);
+              }}
+              className="w-full px-3.5 pt-2.5 pb-2 pr-7 text-left cursor-pointer flex flex-col min-h-0"
+              title="点击打开私人伴侣聊天"
+            >
+              <span
+                className={
+                  proactiveBubble
+                    ? "block max-h-[112px] overflow-y-auto whitespace-pre-wrap break-words"
+                    : "block max-h-[92px] overflow-y-auto text-center break-words"
+                }
+              >
+                {displayBubble}
+              </span>
+              {proactiveBubble && (
+                <span className="mt-1.5 flex items-center justify-end gap-1 text-[10.5px] font-medium text-[#D97757] shrink-0">
+                  <span>回复她</span>
+                  <span aria-hidden="true">→</span>
+                </span>
+              )}
+            </button>
+            <span className="pointer-events-none absolute left-1/2 -bottom-1.5 -translate-x-1/2 w-2.5 h-2.5 rotate-45 bg-[#FFFDFA]/96 dark:bg-[#242321]/96 border-r border-b border-[#D97757]/32" />
+          </div>
+        )}
+      </div>
+
+      {/* MASCOT STAGE */}
+      <div
+        ref={mascotAnchorRef}
+        onMouseDown={handleMascotMouseDown}
+        onClick={handleMascotClick}
+        onDoubleClick={handleMascotDoubleClick}
+        className="shrink-0 relative flex items-center justify-center cursor-grab active:cursor-grabbing group"
+        title="拖动移动 · 单击抚摸 · 双击唤起 Orrery 主窗口"
+      >
+        {/* Subtle live emotion + personality pill on hover (when drawers closed) */}
+        {hovered && !panelOpen && !miniChatOpen && !currentApproval && (
+          <div
+            className={`pointer-events-none absolute -top-2.5 right-0 z-10 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border backdrop-blur-md text-[9.5px] font-medium shadow-xs ${emotionMeta.pillClass}`}
+          >
+            <span>{emotionMeta.glyph}</span>
+            <span>{emotionMeta.label}</span>
+          </div>
+        )}
+
+        {/* Floating feedback popups */}
+        {pops.map((p) => (
+          <span
+            key={p.id}
+            className="pet-popup pointer-events-none absolute -top-2 left-1/2 z-20 whitespace-nowrap px-2 py-0.5 rounded-full bg-[#D97757] text-white text-[10px] font-semibold shadow-md"
+          >
+            {p.text}
+          </span>
+        ))}
+
+        <div className="drop-shadow-[0_10px_20px_rgba(26,20,15,0.22)] transition-transform duration-200 group-hover:scale-[1.03]">
+          <PetAvatar
+            pet={pet}
+            pose={effectivePose}
+            size={hasTallOverlay ? 104 : 122}
+            eyeOffset={eyeOffset}
+          />
+        </div>
+      </div>
+
+      {/* HOVER QUICK ACTION PILL: 抚摸 / 打招呼 / 喂食 / 聊天 / 更多 */}
+      <div
+        className={`shrink-0 mt-1 flex items-center gap-0.5 px-1.5 py-1 rounded-full bg-[#FFFDFA]/90 dark:bg-[#232220]/90 backdrop-blur-xl border border-[var(--border-subtle)]/90 shadow-[0_8px_22px_rgba(20,18,16,0.16)] transition-all duration-200 ${
+          showActions
+            ? "opacity-100 translate-y-0 pointer-events-auto"
+            : "opacity-0 translate-y-1.5 pointer-events-none"
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => triggerCareAction("pet")}
+          className="w-7 h-7 rounded-full flex items-center justify-center text-[#D97757] hover:bg-[#D97757]/14 transition-colors cursor-pointer"
+          title="抚摸"
+        >
+          <Heart className="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => triggerCareAction("greet")}
+          className="w-7 h-7 rounded-full flex items-center justify-center text-sky-600 dark:text-sky-400 hover:bg-sky-500/14 transition-colors cursor-pointer"
+          title="打招呼"
+        >
+          <Hand className="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => triggerCareAction("feed")}
+          className="w-7 h-7 rounded-full flex items-center justify-center text-amber-600 dark:text-amber-400 hover:bg-amber-500/14 transition-colors cursor-pointer"
+          title="喂食"
+        >
+          <Cookie className="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setPanelOpen(false);
+            setMiniChatOpen((v) => {
+              const next = !v;
+              if (!next) setMiniChatExpanded(false);
+              return next;
+            });
+          }}
+          className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+            miniChatOpen
+              ? "bg-[#D97757] text-white"
+              : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          }`}
+          title="私人伴侣聊天"
+        >
+          <MessageSquare className="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setMiniChatOpen(false);
+            setMiniChatExpanded(false);
+            setPanelOpen((v) => !v);
+          }}
+          className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+            panelOpen
+              ? "bg-[#D97757] text-white"
+              : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          }`}
+          title="更多互动与设置"
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    </div>
+  );
+}

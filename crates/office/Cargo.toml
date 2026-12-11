@@ -1,0 +1,16 @@
+[package]
+name = "cr-office"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cr-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+calamine.workspace = true
+rust_xlsxwriter.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
