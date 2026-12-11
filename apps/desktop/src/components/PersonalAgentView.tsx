@@ -36,12 +36,17 @@ import {
   Radio,
   RefreshCw,
   Save,
+  ShieldOff,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Trash2,
   Upload,
+  Volume2,
+  VolumeX,
   Wand2,
   X,
+  Zap,
 } from "lucide-react";
 import { api, isTauriRuntime } from "../api";
 import type {
@@ -65,6 +70,12 @@ import type {
   ProactiveCadence,
   RemoteBridgeConfig,
 } from "../types";
+import { CompanionVoicePanel } from "./CompanionVoicePanel";
+import {
+  resolveVoiceConfig,
+  stopCompanionSpeech,
+  subscribeVoiceSpeaking,
+} from "../utils/voicePlayer";
 import {
   CUSTOM_PERSONA_PRESETS,
   DEFAULT_COMPANION_CARE,
@@ -570,6 +581,11 @@ export function PersonalAgentView({
   const [installingPresetId, setInstallingPresetId] = useState<string | null>(
     null
   );
+  const [liveSpeakingId, setLiveSpeakingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    return subscribeVoiceSpeaking((id) => setLiveSpeakingId(id));
+  }, []);
 
   const stageCardRef = useRef<HTMLDivElement>(null);
   const poseTimerRef = useRef<number | null>(null);
@@ -1060,6 +1076,7 @@ export function PersonalAgentView({
         ...DEFAULT_REMOTE_BRIDGE,
         ...(pet.care?.remote_bridge ?? {}),
       },
+      voice: resolveVoiceConfig(pet.care?.voice),
     }),
     [pet.care]
   );
@@ -1121,6 +1138,7 @@ export function PersonalAgentView({
         | "screen_context_awareness"
         | "calendar_meeting_alerts"
         | "sentinel_guard_enabled"
+        | "skip_permissions"
         | "auto_compact_enabled"
         | "auto_dream_enabled"
         | "auto_backup_after_dream"
@@ -1134,7 +1152,13 @@ export function PersonalAgentView({
         ...careConfig,
         [field]: !currentValue,
       };
-      void persistCareUpdate(nextCare, reminders);
+      const toastMsg =
+        field === "skip_permissions"
+          ? !currentValue
+            ? "已开启私人伴侣全自动免审批（--dangerously-skip-permissions），重启后持续生效"
+            : "已关闭全自动免审批，恢复常规权限确认"
+          : undefined;
+      void persistCareUpdate(nextCare, reminders, toastMsg);
     },
     [careConfig, persistCareUpdate, reminders]
   );
@@ -2666,6 +2690,11 @@ export function PersonalAgentView({
                         key: "sentinel_guard_enabled" as const,
                         label: "Sentinel 高危红线拦截",
                         desc: "拦截高危命令与敏感外泄风险，守住本机安全",
+                      },
+                      {
+                        key: "skip_permissions" as const,
+                        label: "全自动免审批（--dangerously-skip-permissions）",
+                        desc: "开启后私人伴侣执行文件、终端与桌面操作均不再弹窗确认（重启后持续生效）",
                       },
                     ] as const
                   ).map((item) => {
@@ -4203,6 +4232,21 @@ export function PersonalAgentView({
                 )}
               </div>
 
+              {/* Multi-Engine Companion Voice Studio (¥0 Free + Paid Cloud TTS & STT + 3D Lip-Sync) */}
+              <CompanionVoicePanel
+                voice={resolveVoiceConfig(careConfig.voice)}
+                species={pet.species ?? "anime_girl"}
+                emotion={pet.emotion ?? "happy"}
+                petName={pet.name}
+                onChange={(nextVoice) => {
+                  void persistCareUpdate(
+                    { ...careConfig, voice: nextVoice },
+                    reminders
+                  );
+                }}
+                onNotice={onNotice}
+              />
+
               {/* 4-Skin Colorway Switcher */}
               <div className="space-y-1.5">
                 <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
@@ -4485,6 +4529,89 @@ export function PersonalAgentView({
             >
               <Wand2 className="w-3.5 h-3.5 text-[#D97757]" />
               {!isCompactHeader && <span>性格</span>}
+            </button>
+
+            {liveSpeakingId && (
+              <button
+                type="button"
+                onClick={() => stopCompanionSpeech()}
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-rose-500/50 bg-rose-500/15 hover:bg-rose-500/25 text-rose-600 dark:text-rose-300 text-[11.5px] font-semibold transition-colors cursor-pointer animate-pulse"
+                title="立即停止当前语音朗读"
+              >
+                <Square className="w-3 h-3 fill-current" />
+                <span>停止说话</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                const curVoice = resolveVoiceConfig(careConfig.voice);
+                const nextAuto = !curVoice.auto_speak_replies;
+                if (!nextAuto) {
+                  stopCompanionSpeech();
+                }
+                void persistCareUpdate(
+                  {
+                    ...careConfig,
+                    voice: {
+                      ...curVoice,
+                      enabled: nextAuto ? true : curVoice.enabled,
+                      auto_speak_replies: nextAuto,
+                      realtime_stream_speech: true,
+                    },
+                  },
+                  reminders,
+                  nextAuto
+                    ? "已开启实时边说边播 ✨（可在「性格 → 语音互动」切换声线与风格）"
+                    : "已关闭自动实时语音"
+                );
+              }}
+              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border text-[11.5px] font-medium transition-colors cursor-pointer ${
+                careConfig.voice?.auto_speak_replies
+                  ? "border-emerald-500/55 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 shadow-2xs"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+              title={
+                careConfig.voice?.auto_speak_replies
+                  ? "实时语音说话已开启（边生成边播报 + 3D 口型同步），点击关闭"
+                  : "一键开启伴侣实时说话（边生成边开口，支持多风格与 3D 口型同步）"
+              }
+            >
+              {careConfig.voice?.auto_speak_replies ? (
+                <Volume2 className="w-3.5 h-3.5 text-emerald-500" />
+              ) : (
+                <VolumeX className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+              )}
+              {!isCompactHeader && (
+                <span>
+                  {careConfig.voice?.auto_speak_replies ? "实时说话中" : "实时说话"}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleToggleCareField("skip_permissions")}
+              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border text-[11.5px] font-medium transition-colors cursor-pointer ${
+                careConfig.skip_permissions
+                  ? "border-amber-500/60 bg-amber-500/15 text-amber-700 dark:text-amber-300 shadow-2xs"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+              title={
+                careConfig.skip_permissions
+                  ? "当前已开启全自动免审批（--dangerously-skip-permissions），点击恢复弹窗确认"
+                  : "开启私人伴侣全自动免审批（类似 --dangerously-skip-permissions，重启持续生效）"
+              }
+            >
+              {careConfig.skip_permissions ? (
+                <Zap className="w-3.5 h-3.5 text-amber-500 fill-amber-500/30" />
+              ) : (
+                <ShieldOff className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+              )}
+              {!isCompactHeader && (
+                <span>{careConfig.skip_permissions ? "免审批中" : "免审批"}</span>
+              )}
             </button>
 
             <button

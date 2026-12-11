@@ -162,6 +162,7 @@ export interface Session {
 export type ContentBlock =
   | { type: "text"; text: string }
   | { type: "thinking"; thinking: string; signature?: string | null }
+  | { type: "redacted_thinking"; data: string }
   | {
       type: "image";
       media_type: string;
@@ -173,6 +174,7 @@ export type ContentBlock =
       id: string;
       name: string;
       input: Record<string, unknown>;
+      thought_signature?: string | null;
     }
   | {
       type: "tool_result";
@@ -362,6 +364,13 @@ export interface SyncReport {
   memories_synced?: number;
   diary_synced?: number;
   companion_synced?: boolean;
+  projects_synced?: number;
+  tasks_synced?: number;
+  skills_synced?: number;
+  workspaces_synced?: number;
+  workspaces_uploaded?: number;
+  workspaces_downloaded?: number;
+  avatars_synced?: number;
 }
 
 export interface BrowserPageSnapshot {
@@ -658,6 +667,82 @@ export interface DailyScheduleItem {
   created_at: string;
 }
 
+export type CompanionTtsProvider =
+  | "edge_free"
+  | "macos_native"
+  | "local_server"
+  | "openai_compat"
+  | "minimax"
+  | "fish_audio"
+  | "elevenlabs";
+
+export type CompanionSttProvider =
+  | "web_speech"
+  | "macos_native"
+  | "local_whisper"
+  | "openai_whisper";
+
+export type CompanionVoiceStyle =
+  | "auto"
+  | "sweet_gf"
+  | "tsundere"
+  | "energetic"
+  | "gentle_heal"
+  | "cool_senior"
+  | "playful"
+  | "whisper";
+
+export interface CompanionVoiceConfig {
+  enabled: boolean;
+  auto_speak_replies: boolean;
+  realtime_stream_speech?: boolean;
+  auto_speak_proactive: boolean;
+  lip_sync_enabled: boolean;
+  tts_provider: CompanionTtsProvider;
+  tts_voice: string;
+  tts_style?: CompanionVoiceStyle;
+  tts_rate: number;
+  tts_pitch: number;
+  tts_base_url: string;
+  tts_api_key: string;
+  tts_model: string;
+  tts_extra_id: string;
+  stt_provider: CompanionSttProvider;
+  stt_language: string;
+  stt_base_url: string;
+  stt_api_key: string;
+  stt_model: string;
+  stt_auto_send: boolean;
+}
+
+export interface TtsSynthesizeResult {
+  audio_base64: string;
+  mime_type: string;
+  provider_used: string;
+  voice_used: string;
+  fallback_note?: string | null;
+}
+
+export interface SttTranscribeResult {
+  text: string;
+  provider_used: string;
+}
+
+export interface VoicePresetOption {
+  id: string;
+  label: string;
+  gender: "female" | "male" | "neutral";
+  tag: string;
+  provider: CompanionTtsProvider;
+}
+
+export interface VoiceCapabilities {
+  macos_voices: string[];
+  has_swift_speech: boolean;
+  local_whisper_bin: string | null;
+  presets: VoicePresetOption[];
+}
+
 export interface CompanionCareConfig {
   proactive_enabled: boolean;
   use_llm_generation: boolean;
@@ -681,10 +766,12 @@ export interface CompanionCareConfig {
   screen_context_awareness?: boolean;
   calendar_meeting_alerts?: boolean;
   sentinel_guard_enabled?: boolean;
+  skip_permissions?: boolean;
   daily_plan_prompt_enabled?: boolean;
   daily_plan_prompt_time?: string;
   last_daily_plan_asked_date?: string | null;
   remote_bridge?: RemoteBridgeConfig;
+  voice?: CompanionVoiceConfig;
 }
 
 export interface CompanionMaintenanceReport {

@@ -392,6 +392,10 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
+    /// Anthropic encrypted `redacted_thinking` block preserved verbatim for multi-turn replay.
+    RedactedThinking {
+        data: String,
+    },
     Image {
         media_type: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -403,6 +407,9 @@ pub enum ContentBlock {
         id: String,
         name: String,
         input: serde_json::Value,
+        /// Provider thought signature attached to a function/tool call (e.g. Gemini 2.5/3 `thoughtSignature`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
     },
     ToolResult {
         tool_use_id: String,
@@ -977,6 +984,105 @@ impl Default for RemoteBridgeConfig {
     }
 }
 
+fn default_tts_provider() -> String {
+    "edge_free".into()
+}
+
+fn default_tts_voice() -> String {
+    "zh-CN-XiaoyiNeural".into()
+}
+
+fn default_tts_style() -> String {
+    "auto".into()
+}
+
+fn default_tts_rate() -> f32 {
+    1.0
+}
+
+fn default_stt_provider() -> String {
+    "macos_native".into()
+}
+
+fn default_stt_language() -> String {
+    "zh-CN".into()
+}
+
+fn default_stt_model() -> String {
+    "whisper-1".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CompanionVoiceConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_speak_replies: bool,
+    #[serde(default = "default_true")]
+    pub realtime_stream_speech: bool,
+    #[serde(default)]
+    pub auto_speak_proactive: bool,
+    #[serde(default = "default_true")]
+    pub lip_sync_enabled: bool,
+    #[serde(default = "default_tts_provider")]
+    pub tts_provider: String,
+    #[serde(default = "default_tts_voice")]
+    pub tts_voice: String,
+    #[serde(default = "default_tts_style")]
+    pub tts_style: String,
+    #[serde(default = "default_tts_rate")]
+    pub tts_rate: f32,
+    #[serde(default)]
+    pub tts_pitch: f32,
+    #[serde(default)]
+    pub tts_base_url: String,
+    #[serde(default)]
+    pub tts_api_key: String,
+    #[serde(default)]
+    pub tts_model: String,
+    #[serde(default)]
+    pub tts_extra_id: String,
+    #[serde(default = "default_stt_provider")]
+    pub stt_provider: String,
+    #[serde(default = "default_stt_language")]
+    pub stt_language: String,
+    #[serde(default)]
+    pub stt_base_url: String,
+    #[serde(default)]
+    pub stt_api_key: String,
+    #[serde(default = "default_stt_model")]
+    pub stt_model: String,
+    #[serde(default)]
+    pub stt_auto_send: bool,
+}
+
+impl Default for CompanionVoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_speak_replies: false,
+            realtime_stream_speech: true,
+            auto_speak_proactive: false,
+            lip_sync_enabled: true,
+            tts_provider: default_tts_provider(),
+            tts_voice: default_tts_voice(),
+            tts_style: default_tts_style(),
+            tts_rate: default_tts_rate(),
+            tts_pitch: 0.0,
+            tts_base_url: String::new(),
+            tts_api_key: String::new(),
+            tts_model: String::new(),
+            tts_extra_id: String::new(),
+            stt_provider: default_stt_provider(),
+            stt_language: default_stt_language(),
+            stt_base_url: String::new(),
+            stt_api_key: String::new(),
+            stt_model: default_stt_model(),
+            stt_auto_send: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CompanionCareConfig {
     #[serde(default = "default_true")]
@@ -1023,6 +1129,10 @@ pub struct CompanionCareConfig {
     pub calendar_meeting_alerts: bool,
     #[serde(default = "default_true")]
     pub sentinel_guard_enabled: bool,
+    /// Opt-in `--dangerously-skip-permissions` mode for the Personal Companion session:
+    /// auto-approves all tool calls persistently across app restarts.
+    #[serde(default)]
+    pub skip_permissions: bool,
     #[serde(default = "default_true")]
     pub daily_plan_prompt_enabled: bool,
     #[serde(default = "default_daily_plan_prompt_time")]
@@ -1031,6 +1141,8 @@ pub struct CompanionCareConfig {
     pub last_daily_plan_asked_date: Option<String>,
     #[serde(default)]
     pub remote_bridge: RemoteBridgeConfig,
+    #[serde(default)]
+    pub voice: CompanionVoiceConfig,
 }
 
 impl Default for CompanionCareConfig {
@@ -1058,10 +1170,12 @@ impl Default for CompanionCareConfig {
             screen_context_awareness: true,
             calendar_meeting_alerts: true,
             sentinel_guard_enabled: true,
+            skip_permissions: false,
             daily_plan_prompt_enabled: true,
             daily_plan_prompt_time: default_daily_plan_prompt_time(),
             last_daily_plan_asked_date: None,
             remote_bridge: RemoteBridgeConfig::default(),
+            voice: CompanionVoiceConfig::default(),
         }
     }
 }
@@ -2303,6 +2417,7 @@ mod tests {
                     id: "tu-1".into(),
                     name: "read_file".into(),
                     input: json!({"path": "README.md"}),
+                    thought_signature: None,
                 },
                 ContentBlock::ToolResult {
                     tool_use_id: "tu-1".into(),

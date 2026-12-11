@@ -705,6 +705,7 @@ fn replay_single(case: &TraceCase) -> Result<(), String> {
                         id: "t1".into(),
                         name: "workspace_read_file".into(),
                         input: json!({"path": "a.rs"}),
+                        thought_signature: None,
                     }],
                 ),
                 Message::new(

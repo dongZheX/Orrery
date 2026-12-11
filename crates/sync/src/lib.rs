@@ -1,15 +1,42 @@
 use chrono::{DateTime, Utc};
-use cr_core::{CoreError, PetState, Result, WebDavSyncConfig};
+use cr_core::{CoreError, PetState, Project, Result, ScheduledTask, WebDavSyncConfig};
 use cr_memory::{MemoryBackupSnapshot, MemoryStore};
 use cr_storage::{SessionSnapshot, Storage};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::{Cursor, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use tracing::{info, warn};
 use url::Url;
+use walkdir::WalkDir;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const MAX_SYNC_FILE_BYTES: u64 = 15 * 1024 * 1024; // 15 MiB per file
+const MAX_SYNC_ARCHIVE_BYTES: u64 = 30 * 1024 * 1024; // 30 MiB raw payload per workspace/avatar pack
+const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024; // 256 KiB per skill text file
+const IGNORED_WORKSPACE_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    "dist",
+    "build",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".cache",
+    ".parcel-cache",
+    ".turbo",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncReport {
@@ -25,6 +52,50 @@ pub struct SyncReport {
     pub diary_synced: usize,
     #[serde(default)]
     pub companion_synced: bool,
+    #[serde(default)]
+    pub projects_synced: usize,
+    #[serde(default)]
+    pub tasks_synced: usize,
+    #[serde(default)]
+    pub skills_synced: usize,
+    #[serde(default)]
+    pub workspaces_synced: usize,
+    #[serde(default)]
+    pub workspaces_uploaded: usize,
+    #[serde(default)]
+    pub workspaces_downloaded: usize,
+    #[serde(default)]
+    pub avatars_synced: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct DirPackManifest {
+    #[serde(default)]
+    entries: BTreeMap<String, DirPackEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DirPackEntry {
+    sha256: String,
+    updated_at: DateTime<Utc>,
+    file_count: usize,
+    total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct SkillsBackupSnapshot {
+    #[serde(default)]
+    disabled_skills: Vec<String>,
+    #[serde(default)]
+    skills: BTreeMap<String, SkillPackSnapshot>,
+    #[serde(default = "Utc::now")]
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SkillPackSnapshot {
+    updated_at: DateTime<Utc>,
+    files: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +178,18 @@ impl WebDavSyncEngine {
         Self::append_segments(&self.base_url(), &["inbox"])
     }
 
+    fn meta_url(&self) -> String {
+        Self::append_segments(&self.base_url(), &["meta"])
+    }
+
+    fn workspaces_url(&self) -> String {
+        Self::append_segments(&self.base_url(), &["workspaces"])
+    }
+
+    fn avatars_url(&self) -> String {
+        Self::append_segments(&self.base_url(), &["avatars"])
+    }
+
     fn memory_vault_url(&self) -> String {
         Self::append_segments(&self.memory_url(), &["memory_vault.json"])
     }
@@ -117,6 +200,36 @@ impl WebDavSyncEngine {
 
     fn mobile_inbox_url(&self) -> String {
         Self::append_segments(&self.inbox_url(), &["mobile_commands.json"])
+    }
+
+    fn projects_url(&self) -> String {
+        Self::append_segments(&self.meta_url(), &["projects.json"])
+    }
+
+    fn scheduled_tasks_url(&self) -> String {
+        Self::append_segments(&self.meta_url(), &["scheduled_tasks.json"])
+    }
+
+    fn skills_url(&self) -> String {
+        Self::append_segments(&self.meta_url(), &["skills.json"])
+    }
+
+    fn workspaces_manifest_url(&self) -> String {
+        Self::append_segments(&self.workspaces_url(), &["manifest.json"])
+    }
+
+    fn workspace_zip_url(&self, slug: &str) -> String {
+        let file = format!("{slug}.zip");
+        Self::append_segments(&self.workspaces_url(), &[&file])
+    }
+
+    fn avatars_manifest_url(&self) -> String {
+        Self::append_segments(&self.avatars_url(), &["manifest.json"])
+    }
+
+    fn avatar_zip_url(&self, slug: &str) -> String {
+        let file = format!("{slug}.zip");
+        Self::append_segments(&self.avatars_url(), &[&file])
     }
 
     fn session_file_url(&self, session_id: &str) -> String {
@@ -186,6 +299,9 @@ impl WebDavSyncEngine {
         self.mkcol(&self.memory_url()).await?;
         self.mkcol(&self.companion_url()).await?;
         self.mkcol(&self.inbox_url()).await?;
+        self.mkcol(&self.meta_url()).await?;
+        self.mkcol(&self.workspaces_url()).await?;
+        self.mkcol(&self.avatars_url()).await?;
         Ok(())
     }
 
@@ -325,6 +441,14 @@ impl WebDavSyncEngine {
 
     /// Performs bidirectional incremental sync between local SQLite storage and WebDAV remote.
     pub async fn sync_all(&self, storage: &Storage) -> Result<SyncReport> {
+        self.sync_all_with_workspaces(storage, None).await
+    }
+
+    async fn sync_all_with_workspaces(
+        &self,
+        storage: &Storage,
+        workspaces_root: Option<&Path>,
+    ) -> Result<SyncReport> {
         self.ensure_remote_dirs().await?;
         let mut remote_map = self.list_remote_sessions().await?;
         let local_sessions = storage.list_sessions(true)?;
@@ -380,7 +504,7 @@ impl WebDavSyncEngine {
                 uploaded += 1;
             } else if local_dirty {
                 let local_snap = storage.export_session_snapshot(id)?;
-                let remote_snap = match self.download_snapshot(id).await {
+                let mut remote_snap = match self.download_snapshot(id).await {
                     Ok(snap) => snap,
                     Err(CoreError::Serde(e)) => {
                         warn!("Remote snapshot '{id}' is corrupted JSON ({e}); overwriting with clean local snapshot");
@@ -395,6 +519,9 @@ impl WebDavSyncEngine {
                     }
                     Err(e) => return Err(e),
                 };
+                if let Some(ws_root) = workspaces_root {
+                    remap_snapshot_workspace_paths(&mut remote_snap, ws_root);
+                }
 
                 let remote_has_unseen_items = snapshot_has_unseen_items(&remote_snap, &local_snap);
                 let remote_diverged = remote_snap.session.updated_at > local_session.updated_at
@@ -438,7 +565,7 @@ impl WebDavSyncEngine {
                 }
 
                 // Remote ETag changed or unavailable: download and check if remote has newer data
-                let remote_snap = match self.download_snapshot(id).await {
+                let mut remote_snap = match self.download_snapshot(id).await {
                     Ok(snap) => snap,
                     Err(CoreError::Serde(e)) => {
                         warn!("Skipping corrupted remote snapshot '{id}': {e}");
@@ -448,6 +575,9 @@ impl WebDavSyncEngine {
                     }
                     Err(e) => return Err(e),
                 };
+                if let Some(ws_root) = workspaces_root {
+                    remap_snapshot_workspace_paths(&mut remote_snap, ws_root);
+                }
                 let local_snap = storage.export_session_snapshot(id)?;
                 if remote_snap.session.updated_at > local_session.updated_at
                     || remote_snap.session.sync_version > local_session.sync_version
@@ -476,7 +606,7 @@ impl WebDavSyncEngine {
         // 2. Download remote-only sessions (skipping locally deleted tombstones & corrupted JSON)
         for (id, entry) in &remote_map {
             if !local_map.contains_key(id) && !deleted_ids.contains(id) {
-                let remote_snap = match self.download_snapshot(id).await {
+                let mut remote_snap = match self.download_snapshot(id).await {
                     Ok(snap) => snap,
                     Err(CoreError::Serde(e)) => {
                         warn!("Skipping corrupted remote-only snapshot '{id}': {e}");
@@ -486,6 +616,9 @@ impl WebDavSyncEngine {
                     }
                     Err(e) => return Err(e),
                 };
+                if let Some(ws_root) = workspaces_root {
+                    remap_snapshot_workspace_paths(&mut remote_snap, ws_root);
+                }
                 storage.import_session_snapshot(&remote_snap)?;
                 let effective_ver = storage
                     .get_session(id)?
@@ -519,7 +652,50 @@ impl WebDavSyncEngine {
             memories_synced: 0,
             diary_synced: 0,
             companion_synced: false,
+            projects_synced: 0,
+            tasks_synced: 0,
+            skills_synced: 0,
+            workspaces_synced: 0,
+            workspaces_uploaded: 0,
+            workspaces_downloaded: 0,
+            avatars_synced: 0,
         })
+    }
+
+    async fn download_optional_bytes(&self, url: &str) -> Result<Option<Vec<u8>>> {
+        let resp = self.send_with_retry(|| self.client.get(url)).await?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(CoreError::Sync(format!(
+                "GET {url} failed with HTTP {status}"
+            )));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| CoreError::Sync(format!("read {url} bytes: {e}")))?;
+        Ok(Some(bytes.to_vec()))
+    }
+
+    async fn upload_binary(&self, url: &str, content_type: &str, payload: Vec<u8>) -> Result<()> {
+        let resp = self
+            .send_with_retry(|| {
+                self.client
+                    .put(url)
+                    .header("Content-Type", content_type)
+                    .body(payload.clone())
+            })
+            .await?;
+        if !resp.status().is_success() {
+            return Err(CoreError::Sync(format!(
+                "PUT {url} failed with HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(())
     }
 
     async fn download_optional_text(&self, url: &str) -> Result<Option<String>> {
@@ -559,14 +735,26 @@ impl WebDavSyncEngine {
     }
 
     /// Performs full bidirectional sync across sessions, long-term Memory Vault + Dream Diary,
-    /// and Companion `PetState`.
+    /// Companion `PetState`, Projects, Scheduled Tasks, Custom Skills, and Custom Avatars.
     pub async fn sync_everything(
         &self,
         storage: &Storage,
         memory: &MemoryStore,
     ) -> Result<SyncReport> {
-        // 1. Incremental session sync (also ensures sessions/, memory/, companion/, inbox/)
-        let mut report = self.sync_all(storage).await?;
+        self.sync_everything_with_workspaces(storage, memory, None)
+            .await
+    }
+
+    /// Performs full bidirectional sync including managed workspace artifact directories
+    /// (both Personal Agent `companion/` and per-session `s-*` workspaces under `workspaces_root`).
+    pub async fn sync_everything_with_workspaces(
+        &self,
+        storage: &Storage,
+        memory: &MemoryStore,
+        workspaces_root: Option<&Path>,
+    ) -> Result<SyncReport> {
+        // 1. Incremental session sync (also ensures sessions/, memory/, companion/, inbox/, meta/, workspaces/, avatars/)
+        let mut report = self.sync_all_with_workspaces(storage, workspaces_root).await?;
 
         // 2. Memory Vault bidirectional sync (memory/memory_vault.json)
         let vault_url = self.memory_vault_url();
@@ -591,6 +779,7 @@ impl WebDavSyncEngine {
         report.diary_synced = merged_snap.dream_diary.len();
 
         // 3. Companion PetState bidirectional sync (companion/pet_state.json)
+        // Strip local paid TTS/STT API keys before uploading; preserve local keys during merge.
         let pet_url = self.companion_state_url();
         let remote_text_opt = self.download_optional_text(&pet_url).await?;
         let final_pet = if let Some(remote_text) = remote_text_opt {
@@ -608,18 +797,332 @@ impl WebDavSyncEngine {
         } else {
             storage.load_pet_state()?
         };
-        let pet_payload = serde_json::to_string_pretty(&final_pet)?;
+        let mut cloud_pet = final_pet;
+        cloud_pet.care.voice.tts_api_key.clear();
+        cloud_pet.care.voice.stt_api_key.clear();
+        let pet_payload = serde_json::to_string_pretty(&cloud_pet)?;
         self.upload_json_text(&pet_url, pet_payload).await?;
         report.companion_synced = true;
 
-        // 4. Unified human-readable summary
+        // 4. Projects / Conversation Groups bidirectional sync (meta/projects.json)
+        report.projects_synced = self.sync_projects(storage, workspaces_root).await?;
+
+        // 5. Scheduled Tasks bidirectional sync (meta/scheduled_tasks.json)
+        report.tasks_synced = self.sync_scheduled_tasks(storage, workspaces_root).await?;
+
+        // 6. Custom Skills & Disabled Toggles bidirectional sync (meta/skills.json)
+        report.skills_synced = self.sync_skills(storage.data_dir()).await?;
+
+        // 7. Managed Session & Companion Workspace Artifact Files (workspaces/{slug}.zip)
+        if let Some(ws_root) = workspaces_root {
+            let (ws_total, ws_up, ws_down) = self
+                .sync_dir_packs(
+                    ws_root,
+                    &self.workspaces_manifest_url(),
+                    |slug| self.workspace_zip_url(slug),
+                    |_| true,
+                )
+                .await?;
+            report.workspaces_synced = ws_total;
+            report.workspaces_uploaded = ws_up;
+            report.workspaces_downloaded = ws_down;
+        }
+
+        // 8. User-Imported Custom Avatars (avatars/{slug}.zip, skipping bundled vroid-* models)
+        let avatars_root = storage.data_dir().join("avatars");
+        if avatars_root.is_dir() || self.download_optional_text(&self.avatars_manifest_url()).await?.is_some() {
+            let (av_total, _, _) = self
+                .sync_dir_packs(
+                    &avatars_root,
+                    &self.avatars_manifest_url(),
+                    |slug| self.avatar_zip_url(slug),
+                    |slug| !slug.starts_with("vroid-"),
+                )
+                .await?;
+            report.avatars_synced = av_total;
+        }
+
+        // 9. Unified human-readable summary
         report.synced_at = Utc::now();
         report.message = format!(
-            "{} | Memory Vault: {} memories, {} diary entries | Companion state synced",
-            report.message, report.memories_synced, report.diary_synced
+            "{} | Memory Vault: {} memories, {} diary entries | Projects: {}, Tasks: {}, Skills: {}, Workspaces: {} (↑{} ↓{}), Avatars: {} | Companion state synced",
+            report.message,
+            report.memories_synced,
+            report.diary_synced,
+            report.projects_synced,
+            report.tasks_synced,
+            report.skills_synced,
+            report.workspaces_synced,
+            report.workspaces_uploaded,
+            report.workspaces_downloaded,
+            report.avatars_synced,
         );
 
         Ok(report)
+    }
+
+    async fn sync_projects(
+        &self,
+        storage: &Storage,
+        workspaces_root: Option<&Path>,
+    ) -> Result<usize> {
+        let url = self.projects_url();
+        let local_list = storage.list_projects()?;
+        let mut merged: BTreeMap<String, Project> = local_list
+            .into_iter()
+            .map(|p| (p.id.clone(), p))
+            .collect();
+
+        if let Some(raw) = self.download_optional_text(&url).await? {
+            match serde_json::from_str::<Vec<Project>>(&raw) {
+                Ok(remote_list) => {
+                    for mut rp in remote_list {
+                        if let Some(ws_root) = workspaces_root {
+                            remap_opt_workspace_path(&mut rp.workspace_dir, ws_root);
+                        }
+                        let take_remote = merged
+                            .get(&rp.id)
+                            .is_none_or(|lp| rp.updated_at > lp.updated_at);
+                        if take_remote {
+                            storage.upsert_project(&rp)?;
+                            merged.insert(rp.id.clone(), rp);
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("Remote projects.json invalid ({e}); overwriting with local projects");
+                }
+            }
+        }
+
+        let final_list: Vec<Project> = merged.into_values().collect();
+        if !final_list.is_empty() {
+            let payload = serde_json::to_string_pretty(&final_list)?;
+            self.upload_json_text(&url, payload).await?;
+        }
+        Ok(final_list.len())
+    }
+
+    async fn sync_scheduled_tasks(
+        &self,
+        storage: &Storage,
+        workspaces_root: Option<&Path>,
+    ) -> Result<usize> {
+        let url = self.scheduled_tasks_url();
+        let local_list = storage.list_scheduled_tasks()?;
+        let mut merged: BTreeMap<String, ScheduledTask> = local_list
+            .into_iter()
+            .map(|t| (t.id.clone(), t))
+            .collect();
+
+        if let Some(raw) = self.download_optional_text(&url).await? {
+            match serde_json::from_str::<Vec<ScheduledTask>>(&raw) {
+                Ok(remote_list) => {
+                    for mut rt in remote_list {
+                        if let Some(ws_root) = workspaces_root {
+                            remap_opt_workspace_path(&mut rt.workspace_dir, ws_root);
+                        }
+                        let take_remote = merged.get(&rt.id).is_none_or(|lt| {
+                            let r_ts = rt.last_run_at.unwrap_or(rt.created_at);
+                            let l_ts = lt.last_run_at.unwrap_or(lt.created_at);
+                            r_ts > l_ts
+                        });
+                        if take_remote {
+                            storage.upsert_scheduled_task(&rt)?;
+                            merged.insert(rt.id.clone(), rt);
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("Remote scheduled_tasks.json invalid ({e}); overwriting with local tasks");
+                }
+            }
+        }
+
+        let final_list: Vec<ScheduledTask> = merged.into_values().collect();
+        if !final_list.is_empty() {
+            let payload = serde_json::to_string_pretty(&final_list)?;
+            self.upload_json_text(&url, payload).await?;
+        }
+        Ok(final_list.len())
+    }
+
+    async fn sync_skills(&self, data_dir: &Path) -> Result<usize> {
+        let url = self.skills_url();
+        let mut local_snap = collect_local_skills_snapshot(data_dir);
+
+        if let Some(raw) = self.download_optional_text(&url).await? {
+            match serde_json::from_str::<SkillsBackupSnapshot>(&raw) {
+                Ok(remote_snap) => {
+                    // Merge disabled_skills: newer snapshot wins if timestamps differ cleanly,
+                    // otherwise keep union when local is empty.
+                    if remote_snap.updated_at > local_snap.updated_at
+                        || (local_snap.disabled_skills.is_empty()
+                            && !remote_snap.disabled_skills.is_empty())
+                    {
+                        local_snap.disabled_skills = remote_snap.disabled_skills.clone();
+                        let _ = write_disabled_skills(data_dir, &local_snap.disabled_skills);
+                    }
+
+                    for (slug, remote_pack) in remote_snap.skills {
+                        if !is_safe_pack_slug(&slug) {
+                            continue;
+                        }
+                        let take_remote = local_snap
+                            .skills
+                            .get(&slug)
+                            .is_none_or(|lp| remote_pack.updated_at > lp.updated_at);
+                        if take_remote {
+                            if let Err(e) = write_skill_pack(data_dir, &slug, &remote_pack) {
+                                warn!("Failed to restore synced skill '{slug}': {e}");
+                            } else {
+                                local_snap.skills.insert(slug, remote_pack);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("Remote skills.json invalid ({e}); overwriting with local skills");
+                }
+            }
+        }
+
+        let count = local_snap.skills.len();
+        if count > 0 || !local_snap.disabled_skills.is_empty() {
+            let payload = serde_json::to_string_pretty(&local_snap)?;
+            self.upload_json_text(&url, payload).await?;
+        }
+        Ok(count)
+    }
+
+    async fn sync_dir_packs(
+        &self,
+        local_root: &Path,
+        manifest_url: &str,
+        zip_url_for: impl Fn(&str) -> String,
+        include_slug: impl Fn(&str) -> bool,
+    ) -> Result<(usize, usize, usize)> {
+        let mut remote_manifest: DirPackManifest =
+            match self.download_optional_text(manifest_url).await? {
+                Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+                None => DirPackManifest::default(),
+            };
+
+        let mut local_packs: BTreeMap<String, (DirPackEntry, PathBuf)> = BTreeMap::new();
+        if local_root.is_dir()
+            && let Ok(entries) = fs::read_dir(local_root)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(slug) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !is_safe_pack_slug(slug) || !include_slug(slug) {
+                    continue;
+                }
+                if let Some(digest) = compute_dir_pack_digest(&path) {
+                    local_packs.insert(slug.to_string(), (digest, path));
+                }
+            }
+        }
+
+        let mut all_slugs: HashSet<String> = local_packs.keys().cloned().collect();
+        for slug in remote_manifest.entries.keys() {
+            if is_safe_pack_slug(slug) && include_slug(slug) {
+                all_slugs.insert(slug.clone());
+            }
+        }
+
+        let mut sorted_slugs: Vec<String> = all_slugs.into_iter().collect();
+        sorted_slugs.sort();
+
+        let mut uploaded = 0usize;
+        let mut downloaded = 0usize;
+        let mut manifest_dirty = false;
+
+        for slug in sorted_slugs {
+            let local_opt = local_packs.get(&slug);
+            let remote_opt = remote_manifest.entries.get(&slug).cloned();
+
+            match (local_opt, remote_opt) {
+                (Some((local_entry, _)), Some(remote_entry))
+                    if local_entry.sha256 == remote_entry.sha256 =>
+                {
+                    // Identical content hash -> skip transferring archive!
+                }
+                (None, Some(remote_entry)) => {
+                    // Remote-only workspace/avatar -> download and extract locally
+                    let zurl = zip_url_for(&slug);
+                    if let Some(zip_bytes) = self.download_optional_bytes(&zurl).await? {
+                        let target_dir = local_root.join(&slug);
+                        if let Err(e) =
+                            extract_dir_pack_merge(&zip_bytes, &target_dir, remote_entry.updated_at)
+                        {
+                            warn!("Failed to extract synced pack '{slug}': {e}");
+                        } else {
+                            downloaded += 1;
+                        }
+                    }
+                }
+                (Some((local_entry, local_dir)), None) => {
+                    // Local-only non-empty workspace/avatar -> pack & upload
+                    match build_dir_pack_zip(local_dir) {
+                        Ok(zip_bytes) => {
+                            let zurl = zip_url_for(&slug);
+                            self.upload_binary(&zurl, "application/zip", zip_bytes)
+                                .await?;
+                            remote_manifest
+                                .entries
+                                .insert(slug.clone(), local_entry.clone());
+                            uploaded += 1;
+                            manifest_dirty = true;
+                        }
+                        Err(e) => {
+                            warn!("Skipping pack upload for '{slug}': {e}");
+                        }
+                    }
+                }
+                (Some((_, local_dir)), Some(remote_entry)) => {
+                    // Both exist with different hashes -> non-destructive merge by per-file mtime
+                    let zurl = zip_url_for(&slug);
+                    if let Some(zip_bytes) = self.download_optional_bytes(&zurl).await?
+                        && let Err(e) =
+                            extract_dir_pack_merge(&zip_bytes, local_dir, remote_entry.updated_at)
+                    {
+                        warn!("Failed to merge remote pack '{slug}': {e}");
+                    }
+                    if let Some(merged_digest) = compute_dir_pack_digest(local_dir) {
+                        if merged_digest.sha256 != remote_entry.sha256 {
+                            match build_dir_pack_zip(local_dir) {
+                                Ok(zip_bytes) => {
+                                    self.upload_binary(&zurl, "application/zip", zip_bytes)
+                                        .await?;
+                                    remote_manifest.entries.insert(slug.clone(), merged_digest);
+                                    uploaded += 1;
+                                    manifest_dirty = true;
+                                }
+                                Err(e) => {
+                                    warn!("Skipping merged pack upload for '{slug}': {e}");
+                                }
+                            }
+                        } else {
+                            downloaded += 1;
+                        }
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+
+        if manifest_dirty {
+            let payload = serde_json::to_string_pretty(&remote_manifest)?;
+            self.upload_json_text(manifest_url, payload).await?;
+        }
+
+        Ok((remote_manifest.entries.len(), uploaded, downloaded))
     }
 
     /// Pulls pending remote mobile commands from `inbox/mobile_commands.json` and clears
@@ -775,9 +1278,334 @@ fn merge_pet_states(local: &PetState, remote: &PetState) -> PetState {
 
     merged.created_at = local.created_at.min(remote.created_at);
     merged.last_tick_at = local.last_tick_at.max(remote.last_tick_at);
+
+    // Always preserve local machine's paid TTS/STT API keys (never overwritten by redacted cloud state)
+    if !local.care.voice.tts_api_key.trim().is_empty() {
+        merged.care.voice.tts_api_key = local.care.voice.tts_api_key.clone();
+    }
+    if !local.care.voice.stt_api_key.trim().is_empty() {
+        merged.care.voice.stt_api_key = local.care.voice.stt_api_key.clone();
+    }
+
     merged.sync_level_and_unlocks();
     merged.level = merged.level.max(max_level);
     merged
+}
+
+fn is_safe_pack_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && !slug.starts_with('.')
+        && slug != "."
+        && slug != ".."
+        && !slug.contains('/')
+        && !slug.contains('\\')
+        && !slug.contains("..")
+}
+
+fn is_safe_rel_path(rel: &str) -> Option<PathBuf> {
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn remap_opt_workspace_path(opt: &mut Option<String>, local_workspaces_root: &Path) {
+    let Some(raw) = opt.as_deref() else {
+        return;
+    };
+    if Path::new(raw).exists() {
+        return;
+    }
+    if let Some(remapped) = remap_managed_workspace_path(raw, local_workspaces_root) {
+        *opt = Some(remapped);
+    }
+}
+
+fn remap_managed_workspace_path(raw: &str, local_workspaces_root: &Path) -> Option<String> {
+    let normalized = raw.replace('\\', "/");
+    let marker = "/Orrery-Workspaces/";
+    let idx = normalized.find(marker)?;
+    let tail = &normalized[idx + marker.len()..];
+    let safe_tail = is_safe_rel_path(tail)?;
+    Some(local_workspaces_root.join(safe_tail).to_string_lossy().to_string())
+}
+
+fn remap_snapshot_workspace_paths(snap: &mut SessionSnapshot, local_workspaces_root: &Path) {
+    remap_opt_workspace_path(&mut snap.session.workspace_dir, local_workspaces_root);
+    for art in &mut snap.artifacts {
+        remap_opt_workspace_path(&mut art.file_path, local_workspaces_root);
+    }
+}
+
+fn should_skip_workspace_entry(entry: &walkdir::DirEntry) -> bool {
+    let name = entry.file_name().to_string_lossy();
+    if name == ".DS_Store" || name.ends_with(".tmp") || name.ends_with(".swp") {
+        return true;
+    }
+    if entry.file_type().is_dir() && IGNORED_WORKSPACE_DIRS.contains(&name.as_ref()) {
+        return true;
+    }
+    false
+}
+
+fn collect_pack_files(dir: &Path) -> Vec<(String, PathBuf, u64, DateTime<Utc>)> {
+    let mut files = Vec::new();
+    let mut total_bytes = 0u64;
+
+    let walker = WalkDir::new(dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !should_skip_workspace_entry(e));
+
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        if len > MAX_SYNC_FILE_BYTES || total_bytes.saturating_add(len) > MAX_SYNC_ARCHIVE_BYTES {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(dir) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if is_safe_rel_path(&rel_str).is_none() {
+            continue;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .map(DateTime::<Utc>::from)
+            .unwrap_or_else(Utc::now);
+        total_bytes = total_bytes.saturating_add(len);
+        files.push((rel_str, path.to_path_buf(), len, mtime));
+    }
+
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+fn compute_dir_pack_digest(dir: &Path) -> Option<DirPackEntry> {
+    let files = collect_pack_files(dir);
+    if files.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    let mut total_bytes = 0u64;
+    let mut latest_mtime: Option<DateTime<Utc>> = None;
+
+    for (rel, path, len, mtime) in &files {
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+        hasher.update(b"\n");
+        total_bytes = total_bytes.saturating_add(*len);
+        latest_mtime = Some(match latest_mtime {
+            Some(prev) => prev.max(*mtime),
+            None => *mtime,
+        });
+    }
+
+    Some(DirPackEntry {
+        sha256: hex::encode(hasher.finalize()),
+        updated_at: latest_mtime.unwrap_or_else(Utc::now),
+        file_count: files.len(),
+        total_bytes,
+    })
+}
+
+fn build_dir_pack_zip(dir: &Path) -> Result<Vec<u8>> {
+    let files = collect_pack_files(dir);
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (rel, path, _, _) in files {
+            let bytes = fs::read(&path)?;
+            zip.start_file(&rel, opts)
+                .map_err(|e| CoreError::Sync(format!("zip start_file '{rel}': {e}")))?;
+            zip.write_all(&bytes)?;
+        }
+        zip.finish()
+            .map_err(|e| CoreError::Sync(format!("zip finish: {e}")))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+fn extract_dir_pack_merge(
+    zip_bytes: &[u8],
+    target_dir: &Path,
+    remote_updated_at: DateTime<Utc>,
+) -> Result<()> {
+    fs::create_dir_all(target_dir)?;
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| CoreError::Sync(format!("open zip archive: {e}")))?;
+
+    let mut total_written = 0u64;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| CoreError::Sync(format!("zip entry {i}: {e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(safe_rel) = is_safe_rel_path(entry.name()) else {
+            continue;
+        };
+        if entry.size() > MAX_SYNC_FILE_BYTES
+            || total_written.saturating_add(entry.size()) > MAX_SYNC_ARCHIVE_BYTES
+        {
+            continue;
+        }
+        let mut content = Vec::with_capacity(entry.size().min(MAX_SYNC_FILE_BYTES) as usize);
+        entry.read_to_end(&mut content)?;
+        total_written = total_written.saturating_add(content.len() as u64);
+
+        let dst = target_dir.join(&safe_rel);
+        if dst.exists() {
+            // Non-destructive merge: only overwrite if content differs AND remote pack is strictly newer
+            if let Ok(existing_bytes) = fs::read(&dst)
+                && existing_bytes == content
+            {
+                continue;
+            }
+            let local_mtime = fs::metadata(&dst)
+                .and_then(|m| m.modified())
+                .ok()
+                .map(DateTime::<Utc>::from);
+            if local_mtime.is_some_and(|lm| lm >= remote_updated_at) {
+                continue;
+            }
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dst, &content)?;
+    }
+    Ok(())
+}
+
+fn collect_local_skills_snapshot(data_dir: &Path) -> SkillsBackupSnapshot {
+    let disabled_path = data_dir.join("disabled_skills.json");
+    let disabled_skills: Vec<String> = fs::read_to_string(&disabled_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default();
+
+    let mut latest = fs::metadata(&disabled_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .map(DateTime::<Utc>::from)
+        .unwrap_or_else(|| DateTime::<Utc>::from(SystemTime::UNIX_EPOCH));
+
+    let mut skills = BTreeMap::new();
+    let skills_root = data_dir.join("skills");
+    if let Ok(entries) = fs::read_dir(&skills_root) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(slug) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_safe_pack_slug(slug) {
+                continue;
+            }
+            let mut files = BTreeMap::new();
+            let mut pack_mtime = DateTime::<Utc>::from(SystemTime::UNIX_EPOCH);
+            for sub in WalkDir::new(&dir).max_depth(3).follow_links(false).into_iter().flatten() {
+                if !sub.file_type().is_file() {
+                    continue;
+                }
+                let Ok(meta) = sub.metadata() else {
+                    continue;
+                };
+                if meta.len() > MAX_SKILL_FILE_BYTES {
+                    continue;
+                }
+                let Ok(rel) = sub.path().strip_prefix(&dir) else {
+                    continue;
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if is_safe_rel_path(&rel_str).is_none() {
+                    continue;
+                }
+                if let Ok(text) = fs::read_to_string(sub.path()) {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .map(DateTime::<Utc>::from)
+                        .unwrap_or_else(Utc::now);
+                    pack_mtime = pack_mtime.max(mtime);
+                    files.insert(rel_str, text);
+                }
+            }
+            if !files.is_empty() {
+                latest = latest.max(pack_mtime);
+                skills.insert(
+                    slug.to_string(),
+                    SkillPackSnapshot {
+                        updated_at: pack_mtime,
+                        files,
+                    },
+                );
+            }
+        }
+    }
+
+    SkillsBackupSnapshot {
+        disabled_skills,
+        skills,
+        updated_at: latest,
+    }
+}
+
+fn write_disabled_skills(data_dir: &Path, disabled: &[String]) -> Result<()> {
+    let path = data_dir.join("disabled_skills.json");
+    let raw = serde_json::to_string_pretty(disabled)?;
+    fs::write(path, raw)?;
+    Ok(())
+}
+
+fn write_skill_pack(data_dir: &Path, slug: &str, pack: &SkillPackSnapshot) -> Result<()> {
+    if !is_safe_pack_slug(slug) {
+        return Ok(());
+    }
+    let dir = data_dir.join("skills").join(slug);
+    fs::create_dir_all(&dir)?;
+    for (rel, content) in &pack.files {
+        let Some(safe_rel) = is_safe_rel_path(rel) else {
+            continue;
+        };
+        let dst = dir.join(safe_rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(dst, content)?;
+    }
+    Ok(())
 }
 
 fn extract_commands_from_json_array(items: &[serde_json::Value]) -> Vec<String> {
@@ -1049,7 +1877,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockDavState {
-        files: HashMap<String, (String, String)>, // path -> (body, etag)
+        files: HashMap<String, (Vec<u8>, String)>, // path -> (raw bytes, etag)
         mkcol_paths: Vec<String>,
         deleted_paths: Vec<String>,
         get_count: usize,
@@ -1108,24 +1936,24 @@ mod tests {
                     let mut parts = first_line.split_whitespace();
                     let method = parts.next().unwrap_or("GET");
                     let path = parts.next().unwrap_or("/");
-                    let body = String::from_utf8_lossy(&raw[end..]).to_string();
+                    let body = raw[end..].to_vec();
 
-                    let (status_line, extra_hdrs, resp_body) = {
+                    let (status_line, extra_hdrs, resp_body): (&str, String, Vec<u8>) = {
                         let mut guard = st.lock().unwrap();
                         if guard.fail_429_remaining > 0 {
                             guard.fail_429_remaining -= 1;
-                            ("429 Too Many Requests", String::new(), "rate limited".to_string())
+                            ("429 Too Many Requests", String::new(), b"rate limited".to_vec())
                         } else if let Some(code) = guard.force_status {
                             match code {
-                                401 => ("401 Unauthorized", String::new(), "unauthorized".to_string()),
-                                500 => ("500 Internal Server Error", String::new(), "boom".to_string()),
-                                _ => ("400 Bad Request", String::new(), "err".to_string()),
+                                401 => ("401 Unauthorized", String::new(), b"unauthorized".to_vec()),
+                                500 => ("500 Internal Server Error", String::new(), b"boom".to_vec()),
+                                _ => ("400 Bad Request", String::new(), b"err".to_vec()),
                             }
                         } else {
                             match method {
                                 "MKCOL" => {
                                     guard.mkcol_paths.push(path.to_string());
-                                    ("201 Created", String::new(), String::new())
+                                    ("201 Created", String::new(), Vec::new())
                                 }
                                 "PROPFIND" => {
                                     let mut xml = String::from(
@@ -1146,7 +1974,7 @@ mod tests {
                                     (
                                         "207 Multi-Status",
                                         "Content-Type: application/xml; charset=utf-8\r\n".to_string(),
-                                        xml,
+                                        xml.into_bytes(),
                                     )
                                 }
                                 "PUT" => {
@@ -1157,41 +1985,47 @@ mod tests {
                                     (
                                         "201 Created",
                                         format!("ETag: \"{etag}\"\r\n"),
-                                        String::new(),
+                                        Vec::new(),
                                     )
                                 }
                                 "GET" => {
                                     guard.get_count += 1;
                                     if let Some((content, etag)) = guard.files.get(path).cloned() {
+                                        let ct = if path.ends_with(".zip") {
+                                            "application/zip"
+                                        } else {
+                                            "application/json"
+                                        };
                                         (
                                             "200 OK",
                                             format!(
-                                                "Content-Type: application/json\r\nETag: \"{etag}\"\r\n"
+                                                "Content-Type: {ct}\r\nETag: \"{etag}\"\r\n"
                                             ),
                                             content,
                                         )
                                     } else {
-                                        ("404 Not Found", String::new(), "not found".to_string())
+                                        ("404 Not Found", String::new(), b"not found".to_vec())
                                     }
                                 }
                                 "DELETE" => {
                                     guard.deleted_paths.push(path.to_string());
                                     if guard.files.remove(path).is_some() {
-                                        ("204 No Content", String::new(), String::new())
+                                        ("204 No Content", String::new(), Vec::new())
                                     } else {
-                                        ("404 Not Found", String::new(), String::new())
+                                        ("404 Not Found", String::new(), Vec::new())
                                     }
                                 }
-                                _ => ("405 Method Not Allowed", String::new(), String::new()),
+                                _ => ("405 Method Not Allowed", String::new(), Vec::new()),
                             }
                         }
                     };
 
-                    let response = format!(
-                        "HTTP/1.1 {status_line}\r\n{extra_hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    let header = format!(
+                        "HTTP/1.1 {status_line}\r\n{extra_hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         resp_body.len()
                     );
-                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&resp_body).await;
                     let _ = socket.flush().await;
                 });
             }
@@ -1382,6 +2216,9 @@ mod tests {
                 "/dav/nested/claude-rust/memory",
                 "/dav/nested/claude-rust/companion",
                 "/dav/nested/claude-rust/inbox",
+                "/dav/nested/claude-rust/meta",
+                "/dav/nested/claude-rust/workspaces",
+                "/dav/nested/claude-rust/avatars",
             ]
         );
     }
@@ -1513,7 +2350,7 @@ mod tests {
         // 3. Inject a corrupted remote JSON file alongside a healthy new remote session -> must not abort sync
         state.lock().unwrap().files.insert(
             "/dav/edge-test/sessions/corrupt-session.json".into(),
-            ("{not valid json!!!".into(), "etag-corrupt".into()),
+            (b"{not valid json!!!".to_vec(), "etag-corrupt".into()),
         );
         let s2 = Session::new("Healthy Session", SessionMode::Chat, ProviderKind::OpenAI, "gpt-4.1", None);
         dev_b.create_session(&s2).unwrap();
@@ -1866,7 +2703,7 @@ mod tests {
         state.lock().unwrap().files.insert(
             inbox_path.into(),
             (
-                r#"["帮我总结今天的记忆", "  检查今晚日程  ", ""]"#.into(),
+                r#"["帮我总结今天的记忆", "  检查今晚日程  ", ""]"#.as_bytes().to_vec(),
                 "etag-1".into(),
             ),
         );
@@ -1874,7 +2711,7 @@ mod tests {
         assert_eq!(cmds1, vec!["帮我总结今天的记忆", "检查今晚日程"]);
         assert_eq!(
             state.lock().unwrap().files.get(inbox_path).unwrap().0,
-            "[]"
+            b"[]"
         );
         // Calling again after clear returns empty
         assert!(eng.pull_and_clear_remote_inbox().await.unwrap().is_empty());
@@ -1883,7 +2720,7 @@ mod tests {
         state.lock().unwrap().files.insert(
             inbox_path.into(),
             (
-                r#"{"commands": ["整理项目周报", "备份知识库"]}"#.into(),
+                r#"{"commands": ["整理项目周报", "备份知识库"]}"#.as_bytes().to_vec(),
                 "etag-2".into(),
             ),
         );
@@ -1891,14 +2728,14 @@ mod tests {
         assert_eq!(cmds2, vec!["整理项目周报", "备份知识库"]);
         assert_eq!(
             state.lock().unwrap().files.get(inbox_path).unwrap().0,
-            "[]"
+            b"[]"
         );
 
         // 4. Plain UTF-8 newline-separated lines from a phone note -> pulled & cleared
         state.lock().unwrap().files.insert(
             inbox_path.into(),
             (
-                "\u{feff}帮我写一封邮件\n\n  提醒我明天九点开会  \n".into(),
+                "\u{feff}帮我写一封邮件\n\n  提醒我明天九点开会  \n".as_bytes().to_vec(),
                 "etag-3".into(),
             ),
         );
@@ -1906,7 +2743,211 @@ mod tests {
         assert_eq!(cmds3, vec!["帮我写一封邮件", "提醒我明天九点开会"]);
         assert_eq!(
             state.lock().unwrap().files.get(inbox_path).unwrap().0,
-            "[]"
+            b"[]"
         );
+    }
+
+    #[tokio::test]
+    async fn sync_everything_with_workspaces_syncs_projects_tasks_skills_workspace_files_avatars_and_redacts_voice_keys() {
+        let state = Arc::new(Mutex::new(MockDavState::default()));
+        let endpoint = spawn_mock_webdav(state.clone()).await;
+        let cfg = WebDavSyncConfig {
+            enabled: true,
+            endpoint,
+            username: "u".into(),
+            password: "p".into(),
+            remote_dir: "full-cloud".into(),
+            auto_sync: false,
+            auto_sync_interval_secs: 60,
+        };
+        let eng = WebDavSyncEngine::new(cfg).unwrap();
+
+        let (dir_a, dev_a) = temp_storage("ws_a");
+        let (dir_b, dev_b) = temp_storage("ws_b");
+        let (mdir_a, mem_a) = temp_memory("ws_a");
+        let (mdir_b, mem_b) = temp_memory("ws_b");
+
+        let ws_root_a = dir_a.join("Orrery-Workspaces");
+        let ws_root_b = dir_b.join("Orrery-Workspaces");
+        fs::create_dir_all(ws_root_a.join("companion")).unwrap();
+        fs::create_dir_all(ws_root_a.join("s-demo123/site")).unwrap();
+        fs::create_dir_all(ws_root_a.join("s-demo123/node_modules/pkg")).unwrap();
+
+        // Populate companion + session workspace files (including binary PPTX bytes & ignored node_modules)
+        fs::write(ws_root_a.join("companion/journal.md"), "# 伴侣笔记\n今天完成了云同步").unwrap();
+        fs::write(ws_root_a.join("s-demo123/site/index.html"), "<h1>Hello Orrery</h1>").unwrap();
+        fs::write(ws_root_a.join("s-demo123/deck.pptx"), b"PK\x03\x04FAKE_PPTX_BYTES").unwrap();
+        fs::write(ws_root_a.join("s-demo123/node_modules/pkg/index.js"), "ignored").unwrap();
+
+        // Populate Project, ScheduledTask, Custom Skill, Disabled Skills, and Custom Avatar (+ bundled vroid-* ignored)
+        let now = Utc::now();
+        let proj = Project {
+            id: "proj-1".into(),
+            name: "核心研发".into(),
+            description: "Rust 与 AI Agent".into(),
+            instructions: "保持代码简洁".into(),
+            workspace_dir: Some("/Users/alice/Documents/Orrery-Workspaces/s-demo123".into()),
+            knowledge_files: vec!["README.md".into()],
+            created_at: now,
+            updated_at: now,
+        };
+        dev_a.upsert_project(&proj).unwrap();
+
+        let task = ScheduledTask {
+            id: "task-morning".into(),
+            name: "每日晨报".into(),
+            prompt: "整理今日待办".into(),
+            interval_minutes: 1440,
+            provider: ProviderKind::OpenAI,
+            model: "gpt-4.1".into(),
+            workspace_dir: Some("/Users/alice/Documents/Orrery-Workspaces/companion".into()),
+            enabled: true,
+            last_run_at: Some(now),
+            last_status: Some("ok".into()),
+            created_at: now,
+        };
+        dev_a.upsert_scheduled_task(&task).unwrap();
+
+        let mut sess = Session::new(
+            "PPT & Web 作品",
+            SessionMode::Chat,
+            ProviderKind::Gemini,
+            "gemini-3-pro",
+            Some("/Users/alice/Documents/Orrery-Workspaces/s-demo123".into()),
+        );
+        sess.project_id = Some(proj.id.clone());
+        dev_a.create_session(&sess).unwrap();
+        dev_a
+            .upsert_artifact(&cr_core::Artifact {
+                id: "art-pptx".into(),
+                session_id: sess.id.clone(),
+                title: "季度汇报".into(),
+                kind: cr_core::ArtifactKind::Pptx,
+                language: Some("json".into()),
+                content: r#"{"title":"季度汇报"}"#.into(),
+                file_path: Some("/Users/alice/Documents/Orrery-Workspaces/s-demo123/deck.pptx".into()),
+                version: 1,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Custom skill + disabled list
+        fs::create_dir_all(dir_a.join("skills/my-custom-skill")).unwrap();
+        fs::write(
+            dir_a.join("skills/my-custom-skill/SKILL.md"),
+            "---\nname: My Skill\n---\nAlways test.",
+        )
+        .unwrap();
+        fs::write(dir_a.join("disabled_skills.json"), r#"["mac-autopilot"]"#).unwrap();
+
+        // Custom avatar + bundled vroid avatar (bundled must NOT be uploaded)
+        fs::create_dir_all(dir_a.join("avatars/my-cat-photo")).unwrap();
+        fs::write(dir_a.join("avatars/my-cat-photo/avatar.png"), b"\x89PNG_CAT").unwrap();
+        fs::create_dir_all(dir_a.join("avatars/vroid-chinatsu")).unwrap();
+        fs::write(dir_a.join("avatars/vroid-chinatsu/model.vrm"), b"LARGE_BUNDLED_VRM").unwrap();
+
+        // PetState with paid voice API keys -> must be REDACTED in cloud, preserved locally!
+        let mut pet_a = PetState::default();
+        pet_a.name = "云端小星".into();
+        pet_a.xp = 500;
+        pet_a.care.voice.tts_api_key = "sk-secret-tts-key".into();
+        pet_a.care.voice.stt_api_key = "sk-secret-stt-key".into();
+        dev_a.save_pet_state(&pet_a).unwrap();
+
+        // 1. Mac A full sync
+        let rep_a = eng
+            .sync_everything_with_workspaces(&dev_a, &mem_a, Some(&ws_root_a))
+            .await
+            .unwrap();
+        assert_eq!(rep_a.projects_synced, 1);
+        assert_eq!(rep_a.tasks_synced, 1);
+        assert_eq!(rep_a.skills_synced, 1);
+        assert_eq!(rep_a.workspaces_synced, 2);
+        assert_eq!(rep_a.workspaces_uploaded, 2);
+        assert_eq!(rep_a.avatars_synced, 1);
+
+        // Security check: cloud pet_state.json has NO API keys, and bundled vroid-* was NOT uploaded
+        {
+            let guard = state.lock().unwrap();
+            let cloud_pet_bytes = &guard.files.get("/dav/full-cloud/companion/pet_state.json").unwrap().0;
+            let cloud_pet_str = String::from_utf8_lossy(cloud_pet_bytes);
+            assert!(!cloud_pet_str.contains("sk-secret-tts-key"));
+            assert!(!cloud_pet_str.contains("sk-secret-stt-key"));
+            assert!(!guard.files.contains_key("/dav/full-cloud/avatars/vroid-chinatsu.zip"));
+            assert!(guard.files.contains_key("/dav/full-cloud/avatars/my-cat-photo.zip"));
+        }
+
+        // 2. Idempotent second sync on Mac A -> 0 workspace re-uploads & local voice API keys still intact!
+        let rep_a2 = eng
+            .sync_everything_with_workspaces(&dev_a, &mem_a, Some(&ws_root_a))
+            .await
+            .unwrap();
+        assert_eq!(rep_a2.workspaces_uploaded, 0);
+        assert_eq!(rep_a2.workspaces_downloaded, 0);
+        let local_pet_a = dev_a.load_pet_state().unwrap();
+        assert_eq!(local_pet_a.care.voice.tts_api_key, "sk-secret-tts-key");
+        assert_eq!(local_pet_a.care.voice.stt_api_key, "sk-secret-stt-key");
+
+        // 3. Brand-new Mac B full sync -> restores projects, tasks, skills, custom avatar, workspace files, AND remaps paths!
+        let rep_b = eng
+            .sync_everything_with_workspaces(&dev_b, &mem_b, Some(&ws_root_b))
+            .await
+            .unwrap();
+        assert_eq!(rep_b.projects_synced, 1);
+        assert_eq!(rep_b.tasks_synced, 1);
+        assert_eq!(rep_b.skills_synced, 1);
+        assert_eq!(rep_b.workspaces_downloaded, 2);
+        assert_eq!(rep_b.avatars_synced, 1);
+
+        // Verify restored files on Mac B (and node_modules excluded)
+        assert_eq!(
+            fs::read_to_string(ws_root_b.join("companion/journal.md")).unwrap(),
+            "# 伴侣笔记\n今天完成了云同步"
+        );
+        assert_eq!(
+            fs::read_to_string(ws_root_b.join("s-demo123/site/index.html")).unwrap(),
+            "<h1>Hello Orrery</h1>"
+        );
+        assert_eq!(
+            fs::read(ws_root_b.join("s-demo123/deck.pptx")).unwrap(),
+            b"PK\x03\x04FAKE_PPTX_BYTES"
+        );
+        assert!(!ws_root_b.join("s-demo123/node_modules").exists());
+
+        // Verify cross-machine path remapping on Session, Artifact, Project, and ScheduledTask!
+        let restored_sess = dev_b.get_session(&sess.id).unwrap().unwrap();
+        assert_eq!(
+            restored_sess.workspace_dir.as_deref(),
+            Some(ws_root_b.join("s-demo123").to_string_lossy().as_ref())
+        );
+        let restored_arts = dev_b.list_artifacts(&sess.id).unwrap();
+        assert_eq!(
+            restored_arts[0].file_path.as_deref(),
+            Some(ws_root_b.join("s-demo123/deck.pptx").to_string_lossy().as_ref())
+        );
+        let restored_projs = dev_b.list_projects().unwrap();
+        assert_eq!(restored_projs[0].name, "核心研发");
+        assert_eq!(
+            restored_projs[0].workspace_dir.as_deref(),
+            Some(ws_root_b.join("s-demo123").to_string_lossy().as_ref())
+        );
+        let restored_tasks = dev_b.list_scheduled_tasks().unwrap();
+        assert_eq!(restored_tasks[0].name, "每日晨报");
+
+        // Verify custom skill + disabled list + custom avatar restored on Mac B
+        assert!(dir_b.join("skills/my-custom-skill/SKILL.md").is_file());
+        assert!(fs::read_to_string(dir_b.join("disabled_skills.json"))
+            .unwrap()
+            .contains("mac-autopilot"));
+        assert_eq!(
+            fs::read(dir_b.join("avatars/my-cat-photo/avatar.png")).unwrap(),
+            b"\x89PNG_CAT"
+        );
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+        let _ = fs::remove_dir_all(&mdir_a);
+        let _ = fs::remove_dir_all(&mdir_b);
     }
 }

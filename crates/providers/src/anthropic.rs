@@ -3,11 +3,11 @@ use crate::{
     StreamChunk, ToolProgressTracker,
 };
 use async_trait::async_trait;
-use cr_core::{ContentBlock, CoreError, Message, Result, Role, TokenUsage};
+use cr_core::{ContentBlock, CoreError, Message, ProviderKind, Result, Role, TokenUsage};
 use futures::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use tokio::sync::mpsc;
 
 pub struct AnthropicProvider {
@@ -48,6 +48,7 @@ impl AnthropicProvider {
                 Role::Assistant => "assistant",
                 Role::System => continue,
             };
+            let is_anthropic_origin = matches!(msg.provider, None | Some(ProviderKind::Anthropic));
             let mut content = Vec::new();
             for block in &msg.blocks {
                 match block {
@@ -57,12 +58,21 @@ impl AnthropicProvider {
                     ContentBlock::Thinking {
                         thinking,
                         signature: Some(sig),
-                    } if !thinking.is_empty() && !sig.is_empty() => {
-                        // Anthropic rejects thinking blocks without a valid signature (e.g. from another provider).
+                    } if is_anthropic_origin && !thinking.is_empty() && !sig.is_empty() => {
+                        // Anthropic rejects thinking blocks without a valid Anthropic signature
+                        // (e.g. unsigned blocks or thoughtSignatures from Gemini/OpenAI).
                         content.push(json!({
                             "type": "thinking",
                             "thinking": thinking,
                             "signature": sig
+                        }));
+                    }
+                    ContentBlock::RedactedThinking { data }
+                        if is_anthropic_origin && !data.is_empty() =>
+                    {
+                        content.push(json!({
+                            "type": "redacted_thinking",
+                            "data": data
                         }));
                     }
                     ContentBlock::Image {
@@ -79,7 +89,9 @@ impl AnthropicProvider {
                             }
                         }));
                     }
-                    ContentBlock::ToolUse { id, name, input } => {
+                    ContentBlock::ToolUse {
+                        id, name, input, ..
+                    } => {
                         content.push(json!({
                             "type": "tool_use",
                             "id": id,
@@ -229,20 +241,25 @@ impl AnthropicProvider {
     }
 }
 
-struct AnthropicToolAcc {
-    id: String,
-    name: String,
-    tracker: ToolProgressTracker,
-    initial_input: Option<Value>,
+enum AnthropicBlockAcc {
+    Text(String),
+    Thinking {
+        thinking: String,
+        signature: Option<String>,
+    },
+    RedactedThinking(String),
+    ToolUse {
+        id: String,
+        name: String,
+        tracker: ToolProgressTracker,
+        initial_input: Option<Value>,
+        completed_input: Option<Value>,
+    },
 }
 
 #[derive(Default)]
 struct AnthropicSseState {
-    text_buf: String,
-    thinking_buf: String,
-    thinking_sig: Option<String>,
-    active_tools: HashMap<usize, AnthropicToolAcc>,
-    completed_tools: Vec<ContentBlock>,
+    blocks: BTreeMap<usize, AnthropicBlockAcc>,
     usage: TokenUsage,
 }
 
@@ -275,42 +292,91 @@ impl AnthropicSseState {
             }
             "content_block_start" => {
                 let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                if let Some(cb) = val.get("content_block")
-                    && cb.get("type").and_then(|v| v.as_str()) == Some("tool_use")
-                {
-                    let id = cb
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let name = cb
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let initial_input = cb
-                        .get("input")
-                        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
-                        .cloned();
-                    if !name.is_empty() {
-                        let _ = tx.send(StreamChunk::ToolCallProgress {
-                            id: id.clone(),
-                            name: name.clone(),
-                            bytes: 0,
-                            lines: 1,
-                            target_label: None,
-                            preview_tail: None,
-                        });
+                if let Some(cb) = val.get("content_block") {
+                    match cb.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                        "thinking" => {
+                            let initial_thinking = cb
+                                .get("thinking")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let initial_sig = cb
+                                .get("signature")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string);
+                            if !initial_thinking.is_empty() {
+                                let _ = tx.send(StreamChunk::ThinkingDelta(initial_thinking.clone()));
+                            }
+                            self.blocks.insert(
+                                idx,
+                                AnthropicBlockAcc::Thinking {
+                                    thinking: initial_thinking,
+                                    signature: initial_sig,
+                                },
+                            );
+                        }
+                        "redacted_thinking" => {
+                            let data = cb
+                                .get("data")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !data.is_empty() {
+                                self.blocks
+                                    .insert(idx, AnthropicBlockAcc::RedactedThinking(data));
+                            }
+                        }
+                        "text" => {
+                            let initial_text = cb
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !initial_text.is_empty() {
+                                let _ = tx.send(StreamChunk::TextDelta(initial_text.clone()));
+                            }
+                            self.blocks
+                                .insert(idx, AnthropicBlockAcc::Text(initial_text));
+                        }
+                        "tool_use" => {
+                            let id = cb
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let name = cb
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let initial_input = cb
+                                .get("input")
+                                .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                                .cloned();
+                            if !name.is_empty() {
+                                let _ = tx.send(StreamChunk::ToolCallProgress {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                    bytes: 0,
+                                    lines: 1,
+                                    target_label: None,
+                                    preview_tail: None,
+                                });
+                            }
+                            self.blocks.insert(
+                                idx,
+                                AnthropicBlockAcc::ToolUse {
+                                    id,
+                                    name,
+                                    tracker: ToolProgressTracker::new(),
+                                    initial_input,
+                                    completed_input: None,
+                                },
+                            );
+                        }
+                        _ => {}
                     }
-                    self.active_tools.insert(
-                        idx,
-                        AnthropicToolAcc {
-                            id,
-                            name,
-                            tracker: ToolProgressTracker::new(),
-                            initial_input,
-                        },
-                    );
                 }
             }
             "content_block_delta" => {
@@ -321,7 +387,13 @@ impl AnthropicSseState {
                             if let Some(t) = delta.get("text").and_then(|v| v.as_str())
                                 && !t.is_empty()
                             {
-                                self.text_buf.push_str(t);
+                                let entry = self
+                                    .blocks
+                                    .entry(idx)
+                                    .or_insert_with(|| AnthropicBlockAcc::Text(String::new()));
+                                if let AnthropicBlockAcc::Text(buf) = entry {
+                                    buf.push_str(t);
+                                }
                                 let _ = tx.send(StreamChunk::TextDelta(t.to_string()));
                             }
                         }
@@ -329,27 +401,46 @@ impl AnthropicSseState {
                             if let Some(t) = delta.get("thinking").and_then(|v| v.as_str())
                                 && !t.is_empty()
                             {
-                                self.thinking_buf.push_str(t);
+                                let entry = self.blocks.entry(idx).or_insert_with(|| {
+                                    AnthropicBlockAcc::Thinking {
+                                        thinking: String::new(),
+                                        signature: None,
+                                    }
+                                });
+                                if let AnthropicBlockAcc::Thinking { thinking, .. } = entry {
+                                    thinking.push_str(t);
+                                }
                                 let _ = tx.send(StreamChunk::ThinkingDelta(t.to_string()));
                             }
                         }
                         "signature_delta" => {
                             if let Some(s) = delta.get("signature").and_then(|v| v.as_str()) {
-                                self.thinking_sig
-                                    .get_or_insert_with(String::new)
-                                    .push_str(s);
+                                let entry = self.blocks.entry(idx).or_insert_with(|| {
+                                    AnthropicBlockAcc::Thinking {
+                                        thinking: String::new(),
+                                        signature: None,
+                                    }
+                                });
+                                if let AnthropicBlockAcc::Thinking { signature, .. } = entry {
+                                    signature.get_or_insert_with(String::new).push_str(s);
+                                }
                             }
                         }
                         "input_json_delta" => {
                             if let Some(pj) = delta.get("partial_json").and_then(|v| v.as_str())
-                                && let Some(entry) = self.active_tools.get_mut(&idx)
+                                && let Some(AnthropicBlockAcc::ToolUse {
+                                    id,
+                                    name,
+                                    tracker,
+                                    ..
+                                }) = self.blocks.get_mut(&idx)
                             {
-                                entry.tracker.push_chunk(pj);
-                                if entry.tracker.should_emit(512) {
-                                    let snap = entry.tracker.snapshot_and_mark_emitted();
+                                tracker.push_chunk(pj);
+                                if tracker.should_emit(512) {
+                                    let snap = tracker.snapshot_and_mark_emitted();
                                     let _ = tx.send(StreamChunk::ToolCallProgress {
-                                        id: entry.id.clone(),
-                                        name: entry.name.clone(),
+                                        id: id.clone(),
+                                        name: name.clone(),
                                         bytes: snap.bytes,
                                         lines: snap.lines,
                                         target_label: snap.target_label,
@@ -364,23 +455,27 @@ impl AnthropicSseState {
             }
             "content_block_stop" => {
                 let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                if let Some(acc) = self.active_tools.remove(&idx) {
-                    let raw_json = acc.tracker.into_raw_args();
+                if let Some(AnthropicBlockAcc::ToolUse {
+                    id,
+                    name,
+                    tracker,
+                    initial_input,
+                    completed_input,
+                }) = self.blocks.get_mut(&idx)
+                {
+                    let raw_json = std::mem::replace(tracker, ToolProgressTracker::new())
+                        .into_raw_args();
                     let input: Value = if raw_json.trim().is_empty() {
-                        acc.initial_input.unwrap_or_else(|| json!({}))
+                        initial_input.take().unwrap_or_else(|| json!({}))
                     } else {
                         serde_json::from_str(&raw_json).unwrap_or_else(|_| json!({}))
                     };
                     let _ = tx.send(StreamChunk::ToolCall {
-                        id: acc.id.clone(),
-                        name: acc.name.clone(),
+                        id: id.clone(),
+                        name: name.clone(),
                         input: input.clone(),
                     });
-                    self.completed_tools.push(ContentBlock::ToolUse {
-                        id: acc.id,
-                        name: acc.name,
-                        input,
-                    });
+                    *completed_input = Some(input);
                 }
             }
             "message_delta" => {
@@ -407,18 +502,48 @@ impl AnthropicSseState {
         let _ = tx.send(StreamChunk::Usage(self.usage.clone()));
 
         let mut blocks = Vec::new();
-        if !self.thinking_buf.is_empty() {
-            blocks.push(ContentBlock::Thinking {
-                thinking: self.thinking_buf,
-                signature: self.thinking_sig,
-            });
+        for (_, acc) in self.blocks {
+            match acc {
+                AnthropicBlockAcc::Thinking {
+                    thinking,
+                    signature,
+                } if !thinking.is_empty() => {
+                    blocks.push(ContentBlock::Thinking {
+                        thinking,
+                        signature,
+                    });
+                }
+                AnthropicBlockAcc::RedactedThinking(data) if !data.is_empty() => {
+                    blocks.push(ContentBlock::RedactedThinking { data });
+                }
+                AnthropicBlockAcc::Text(text) if !text.is_empty() => {
+                    blocks.push(ContentBlock::Text { text });
+                }
+                AnthropicBlockAcc::ToolUse {
+                    id,
+                    name,
+                    tracker,
+                    initial_input,
+                    completed_input,
+                } if !name.is_empty() => {
+                    let input = completed_input.unwrap_or_else(|| {
+                        let raw_json = tracker.into_raw_args();
+                        if raw_json.trim().is_empty() {
+                            initial_input.unwrap_or_else(|| json!({}))
+                        } else {
+                            serde_json::from_str(&raw_json).unwrap_or_else(|_| json!({}))
+                        }
+                    });
+                    blocks.push(ContentBlock::ToolUse {
+                        id,
+                        name,
+                        input,
+                        thought_signature: None,
+                    });
+                }
+                _ => {}
+            }
         }
-        if !self.text_buf.is_empty() {
-            blocks.push(ContentBlock::Text {
-                text: self.text_buf,
-            });
-        }
-        blocks.extend(self.completed_tools);
 
         CompletionResponse {
             blocks,
@@ -513,6 +638,7 @@ mod tests {
                         id: "tu_1".into(),
                         name: "read".into(),
                         input: json!({"path": "a.rs"}),
+                        thought_signature: None,
                     },
                 ],
             ),
@@ -642,7 +768,7 @@ mod tests {
         assert!(matches!(&resp.blocks[1], ContentBlock::Text { text } if text == "你好世界"));
         assert!(matches!(
             &resp.blocks[2],
-            ContentBlock::ToolUse { id, name, input }
+            ContentBlock::ToolUse { id, name, input, .. }
             if id == "toolu_01" && name == "read_file" && input["path"] == "src/main.rs"
         ));
 
@@ -740,6 +866,7 @@ mod tests {
                             id: "tu_1".into(),
                             name: "read".into(),
                             input: json!({"path": "a.rs"}),
+                            thought_signature: None,
                         },
                     ],
                 ),
@@ -775,5 +902,88 @@ mod tests {
         // Penultimate assistant message has [thinking, tool_use] -> caches tool_use, NOT thinking
         assert!(msgs2[1]["content"][0].get("cache_control").is_none());
         assert_eq!(msgs2[1]["content"][1]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[tokio::test]
+    async fn preserves_redacted_thinking_interleaved_order_and_filters_foreign_signatures() {
+        let sse = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"step 1\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"ant-sig-1\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"ENC_BLOB_XYZ\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"step 2\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"ant-sig-2\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":3}\n\n"
+        );
+        let (base_url, _h) =
+            spawn_mock_http_server("200 OK", "text/event-stream", vec![sse.as_bytes().to_vec()])
+                .await;
+        let provider = AnthropicProvider::new("ant-key".into(), Some(base_url)).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let req = CompletionRequest {
+            provider: ProviderKind::Anthropic,
+            model: "claude-sonnet-4-6".into(),
+            system_prompt: String::new(),
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 512,
+            enable_thinking: true,
+            thinking_budget: 1024,
+        };
+        let resp = provider.stream_complete(&req, tx).await.unwrap();
+        assert_eq!(resp.blocks.len(), 4);
+        assert!(matches!(
+            &resp.blocks[0],
+            ContentBlock::Thinking { thinking, signature }
+            if thinking == "step 1" && signature.as_deref() == Some("ant-sig-1")
+        ));
+        assert!(matches!(
+            &resp.blocks[1],
+            ContentBlock::RedactedThinking { data } if data == "ENC_BLOB_XYZ"
+        ));
+        assert!(matches!(&resp.blocks[2], ContentBlock::Text { text } if text == "done"));
+        assert!(matches!(
+            &resp.blocks[3],
+            ContentBlock::Thinking { thinking, signature }
+            if thinking == "step 2" && signature.as_deref() == Some("ant-sig-2")
+        ));
+
+        // Replay: Anthropic-origin thinking + redacted_thinking kept; Gemini-origin signature dropped!
+        let mut ant_msg = Message::new("s1", Role::Assistant, resp.blocks);
+        ant_msg.provider = Some(ProviderKind::Anthropic);
+        let mut gem_msg = Message::new(
+            "s1",
+            Role::Assistant,
+            vec![
+                ContentBlock::Thinking {
+                    thinking: "gemini thought".into(),
+                    signature: Some("GEM_SIG_123".into()),
+                },
+                ContentBlock::Text { text: "from gemini".into() },
+            ],
+        );
+        gem_msg.provider = Some(ProviderKind::Gemini);
+
+        let converted = AnthropicProvider::convert_messages(&[
+            Message::new("s1", Role::User, vec![ContentBlock::Text { text: "q1".into() }]),
+            ant_msg,
+            Message::new("s1", Role::User, vec![ContentBlock::Text { text: "q2".into() }]),
+            gem_msg,
+        ]);
+        assert_eq!(converted[1]["content"][0]["type"], "thinking");
+        assert_eq!(converted[1]["content"][0]["signature"], "ant-sig-1");
+        assert_eq!(converted[1]["content"][1]["type"], "redacted_thinking");
+        assert_eq!(converted[1]["content"][1]["data"], "ENC_BLOB_XYZ");
+        assert_eq!(converted[1]["content"][3]["signature"], "ant-sig-2");
+
+        // Gemini-origin thinking block MUST NOT leak into Anthropic request
+        assert_eq!(converted[3]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(converted[3]["content"][0]["type"], "text");
     }
 }

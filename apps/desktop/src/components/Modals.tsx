@@ -425,11 +425,30 @@ export function SettingsModal({
       return;
     }
     setBusy(true);
-    setSyncStatus("正在与坚果云 WebDAV 增量同步会话、记忆、手账与伴侣档案...");
+    setSyncStatus("正在与坚果云 WebDAV 增量同步会话、工作区产物、分组、任务、技能、记忆与伴侣档案...");
     try {
       await onSave(draft);
       const report = await api.syncSessionsWebdav();
       const extras: string[] = [];
+      if (typeof report.workspaces_synced === "number") {
+        const delta =
+          (report.workspaces_uploaded ?? 0) > 0 || (report.workspaces_downloaded ?? 0) > 0
+            ? ` ↑${report.workspaces_uploaded ?? 0} ↓${report.workspaces_downloaded ?? 0}`
+            : "";
+        extras.push(`工作区产物 ${report.workspaces_synced} 个${delta}`);
+      }
+      if (typeof report.projects_synced === "number" && report.projects_synced > 0) {
+        extras.push(`分组 ${report.projects_synced} 个`);
+      }
+      if (typeof report.tasks_synced === "number" && report.tasks_synced > 0) {
+        extras.push(`定时任务 ${report.tasks_synced} 个`);
+      }
+      if (typeof report.skills_synced === "number" && report.skills_synced > 0) {
+        extras.push(`技能 ${report.skills_synced} 个`);
+      }
+      if (typeof report.avatars_synced === "number" && report.avatars_synced > 0) {
+        extras.push(`自定义形象 ${report.avatars_synced} 个`);
+      }
       if (typeof report.memories_synced === "number") {
         extras.push(`长期记忆 ${report.memories_synced} 条`);
       }
@@ -443,7 +462,7 @@ export function SettingsModal({
       }
       setSyncStatus(
         extras.length > 0
-          ? `${report.message}（${extras.join(" · ")}）`
+          ? `同步完成：会话 ↑${report.uploaded} ↓${report.downloaded} ⇄${report.merged}（${extras.join(" · ")}）`
           : report.message
       );
       await onSyncCompleted?.();

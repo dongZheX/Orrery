@@ -8,6 +8,7 @@ import type {
   CompanionMaintenanceReport,
   CompanionReminder,
   CompanionReminderKind,
+  CompanionVoiceConfig,
   CustomAvatarDescriptor,
   DailyScheduleItem,
   DesignCritiqueIssue,
@@ -42,7 +43,10 @@ import type {
   SessionMode,
   SkillDescriptor,
   SlideInspectionReport,
+  SttTranscribeResult,
   SyncReport,
+  TtsSynthesizeResult,
+  VoiceCapabilities,
   TrajectoryEvent,
 } from "./types";
 
@@ -352,10 +356,15 @@ export const api = {
     mode: "compact" | "bubble" | "popover" | "chat" | "expanded"
   ) => invoke<void>("set_pet_window_mode", { mode }),
   focusMainWindow: () => invoke<void>("focus_main_window"),
-  petQuickAsk: (prompt: string, sessionId?: string | null) =>
+  petQuickAsk: (
+    prompt: string,
+    sessionId?: string | null,
+    attachments?: { media_type: string; data_base64: string }[]
+  ) =>
     invoke<string>("pet_quick_ask", {
       prompt,
       sessionId: sessionId ?? null,
+      attachments: attachments ?? [],
     }),
   updateCompanionCare: (
     care: CompanionCareConfig,
@@ -420,8 +429,34 @@ export const api = {
     invoke<string>("trigger_daily_plan_checkin_now"),
   readClipboardForCompanion: () =>
     invoke<string>("read_clipboard_for_companion"),
+  readClipboardImage: () =>
+    invoke<{ media_type: string; data_base64: string; name: string } | null>(
+      "read_clipboard_image"
+    ),
   testRemoteBridge: () => invoke<string>("test_remote_bridge"),
   sealSecretsToKeychain: () => invoke<string>("seal_secrets_to_keychain"),
+  getVoiceCapabilities: () =>
+    invoke<VoiceCapabilities>("companion_voice_capabilities"),
+  synthesizeVoice: (params: {
+    text: string;
+    emotion?: string | null;
+    overrideConfig?: CompanionVoiceConfig | null;
+  }) =>
+    invoke<TtsSynthesizeResult>("companion_tts_synthesize", {
+      text: params.text,
+      emotion: params.emotion ?? null,
+      overrideConfig: params.overrideConfig ?? null,
+    }),
+  transcribeVoice: (params: {
+    audioBase64: string;
+    mimeType: string;
+    overrideConfig?: CompanionVoiceConfig | null;
+  }) =>
+    invoke<SttTranscribeResult>("companion_stt_transcribe", {
+      audioBase64: params.audioBase64,
+      mimeType: params.mimeType,
+      overrideConfig: params.overrideConfig ?? null,
+    }),
 };
 
 export const DEFAULT_DESIGN_DIRECTIONS: DesignDirection[] = [

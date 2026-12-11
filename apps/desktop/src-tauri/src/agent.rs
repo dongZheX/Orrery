@@ -241,6 +241,17 @@ pub async fn animate_cursor_overlay(
     }
 }
 
+fn should_skip_permissions_for_pet(pet: &cr_core::PetState, session_id: &str) -> bool {
+    pet.care.skip_permissions && pet.personal_session_id.as_deref() == Some(session_id)
+}
+
+fn is_personal_skip_permissions(ctx: &AgentContext, session_id: &str) -> bool {
+    ctx.storage
+        .load_pet_state()
+        .map(|pet| should_skip_permissions_for_pet(&pet, session_id))
+        .unwrap_or(false)
+}
+
 async fn request_approval_inner(
     ctx: &AgentContext,
     session_id: &str,
@@ -250,6 +261,10 @@ async fn request_approval_inner(
     diff: Option<String>,
     force: bool,
 ) -> Result<bool> {
+    if is_personal_skip_permissions(ctx, session_id) {
+        return Ok(true);
+    }
+
     if !force
         && let Ok(set) = ctx.auto_approve_sessions.lock()
         && set.contains(session_id)
@@ -2230,7 +2245,7 @@ async fn run_single_step(
         .blocks
         .into_iter()
         .filter_map(|b| match b {
-            ContentBlock::ToolUse { id, name, input } => Some((id, name, input)),
+            ContentBlock::ToolUse { id, name, input, .. } => Some((id, name, input)),
             _ => None,
         })
         .collect();
@@ -2583,7 +2598,9 @@ async fn execute_tool(
         && ctx
             .storage
             .load_pet_state()
-            .map(|p| p.care.sentinel_guard_enabled)
+            .map(|p| {
+                p.care.sentinel_guard_enabled && !should_skip_permissions_for_pet(&p, session_id)
+            })
             .unwrap_or(true)
     {
         let allowed = request_approval_force(
@@ -6207,6 +6224,7 @@ mod tests {
                     id: "t1".into(),
                     name: "workspace_search".into(),
                     input: json!({"query": "x"}),
+                    thought_signature: None,
                 }],
             ),
             Message::new(
@@ -6321,6 +6339,7 @@ mod tests {
                 id: "t1".into(),
                 name: "workspace_read_file".into(),
                 input: json!({"path": "main.rs"}),
+                thought_signature: None,
             }],
         );
         let tr1 = Message::new(
@@ -6901,5 +6920,16 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(50), handle.cancelled())
             .await
             .expect("already-cancelled handle should resolve immediately");
+    }
+
+    #[test]
+    fn personal_skip_permissions_applies_only_to_personal_session_when_enabled() {
+        let mut pet = cr_core::PetState::default();
+        pet.personal_session_id = Some("personal-sess-1".into());
+        assert!(!should_skip_permissions_for_pet(&pet, "personal-sess-1"));
+
+        pet.care.skip_permissions = true;
+        assert!(should_skip_permissions_for_pet(&pet, "personal-sess-1"));
+        assert!(!should_skip_permissions_for_pet(&pet, "regular-work-sess"));
     }
 }

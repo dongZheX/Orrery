@@ -3,12 +3,35 @@ use crate::{
     StreamChunk, ToolProgressTracker,
 };
 use async_trait::async_trait;
-use cr_core::{ContentBlock, CoreError, Message, Result, Role, TokenUsage};
+use cr_core::{ContentBlock, CoreError, Message, ProviderKind, Result, Role, TokenUsage};
 use futures::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use tokio::sync::mpsc;
+
+/// Extracts a Gemini/gateway `thought_signature` from any of the standard OpenAI-compatible
+/// locations used by Google's OpenAI endpoint, LiteLLM, OpenRouter, or One-API.
+fn extract_thought_signature(val: &Value) -> Option<String> {
+    let candidates = [
+        val.pointer("/extra_content/google/thought_signature"),
+        val.pointer("/extra_content/google/thoughtSignature"),
+        val.pointer("/provider_specific_fields/thought_signature"),
+        val.pointer("/provider_specific_fields/thoughtSignature"),
+        val.pointer("/function/provider_specific_fields/thought_signature"),
+        val.pointer("/function/provider_specific_fields/thoughtSignature"),
+        val.get("thought_signature"),
+        val.get("thoughtSignature"),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        if let Some(s) = cand.as_str()
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
 
 pub struct OpenAiProvider {
     client: Client,
@@ -107,18 +130,86 @@ impl OpenAiProvider {
                 Role::Assistant => {
                     let text = msg.plain_text();
                     let mut tool_calls = Vec::new();
+                    let mut tool_call_sigs: HashSet<&str> = HashSet::new();
+                    let mut reasoning_parts: Vec<&str> = Vec::new();
+                    let mut thinking_blocks: Vec<Value> = Vec::new();
+                    let mut gemini_thought_sigs: Vec<&str> = Vec::new();
+
+                    let allow_anthropic_thinking_blocks = matches!(
+                        msg.provider,
+                        None | Some(ProviderKind::OpenAI | ProviderKind::Anthropic)
+                    );
+                    let is_gemini_origin = matches!(msg.provider, Some(ProviderKind::Gemini));
+
                     for block in &msg.blocks {
-                        if let ContentBlock::ToolUse { id, name, input } = block {
-                            tool_calls.push(json!({
+                        if let ContentBlock::ToolUse {
+                            id,
+                            name,
+                            input,
+                            thought_signature,
+                        } = block
+                        {
+                            let mut tc = json!({
                                 "id": id,
                                 "type": "function",
                                 "function": {
                                     "name": name,
                                     "arguments": serde_json::to_string(input).unwrap_or_else(|_| "{}".into())
                                 }
-                            }));
+                            });
+                            if let Some(sig) =
+                                thought_signature.as_deref().filter(|s| !s.is_empty())
+                            {
+                                tool_call_sigs.insert(sig);
+                                // Emit both Google OpenAI-compat and LiteLLM gateway fields when a
+                                // thought signature is present; untouched for standard OpenAI turns.
+                                tc["extra_content"] = json!({
+                                    "google": { "thought_signature": sig }
+                                });
+                                tc["provider_specific_fields"] = json!({
+                                    "thought_signature": sig
+                                });
+                            }
+                            tool_calls.push(tc);
                         }
                     }
+
+                    for block in &msg.blocks {
+                        match block {
+                            ContentBlock::Thinking {
+                                thinking,
+                                signature,
+                            } => {
+                                if !thinking.is_empty() {
+                                    reasoning_parts.push(thinking.as_str());
+                                }
+                                if let Some(sig) = signature
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty() && !tool_call_sigs.contains(*s))
+                                {
+                                    if is_gemini_origin || thinking.is_empty() {
+                                        gemini_thought_sigs.push(sig);
+                                    } else if allow_anthropic_thinking_blocks {
+                                        thinking_blocks.push(json!({
+                                            "type": "thinking",
+                                            "thinking": thinking,
+                                            "signature": sig
+                                        }));
+                                    }
+                                }
+                            }
+                            ContentBlock::RedactedThinking { data }
+                                if allow_anthropic_thinking_blocks && !data.is_empty() =>
+                            {
+                                thinking_blocks.push(json!({
+                                    "type": "redacted_thinking",
+                                    "data": data
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+
                     let mut obj = json!({ "role": "assistant" });
                     if !text.is_empty() {
                         obj["content"] = json!(text);
@@ -127,8 +218,29 @@ impl OpenAiProvider {
                     }
                     if !tool_calls.is_empty() {
                         obj["tool_calls"] = json!(tool_calls);
+                        // DeepSeek-Reasoner / Qwen thinking / Kimi K2 require `reasoning_content`
+                        // to be echoed back on assistant turns that include `tool_calls`.
+                        if !reasoning_parts.is_empty() {
+                            obj["reasoning_content"] = json!(reasoning_parts.join("\n"));
+                        }
                     }
-                    if obj.get("content").is_some() || obj.get("tool_calls").is_some() {
+                    if !thinking_blocks.is_empty() {
+                        obj["thinking_blocks"] = json!(thinking_blocks);
+                    }
+                    if !gemini_thought_sigs.is_empty() {
+                        obj["provider_specific_fields"] = json!({
+                            "thought_signatures": gemini_thought_sigs
+                        });
+                        if let Some(first_sig) = gemini_thought_sigs.first() {
+                            obj["extra_content"] = json!({
+                                "google": { "thought_signature": first_sig }
+                            });
+                        }
+                    }
+                    if obj.get("content").is_some()
+                        || obj.get("tool_calls").is_some()
+                        || obj.get("thinking_blocks").is_some()
+                    {
                         out.push(obj);
                     }
                 }
@@ -195,6 +307,7 @@ impl OpenAiProvider {
 struct OpenAiToolAcc {
     id: String,
     name: String,
+    thought_signature: Option<String>,
     tracker: ToolProgressTracker,
 }
 
@@ -202,6 +315,8 @@ struct OpenAiToolAcc {
 struct OpenAiSseState {
     text_buf: String,
     thinking_buf: String,
+    thinking_signature: Option<String>,
+    redacted_thinking_blocks: Vec<String>,
     tool_acc: BTreeMap<usize, OpenAiToolAcc>,
     usage: TokenUsage,
 }
@@ -248,15 +363,95 @@ impl OpenAiSseState {
         }
 
         if let Some(delta) = val.pointer("/choices/0/delta") {
+            let mut got_reasoning_delta = false;
             if let Some(rc) = delta
                 .get("reasoning_content")
                 .or_else(|| delta.get("reasoning"))
                 .and_then(|v| v.as_str())
                 && !rc.is_empty()
             {
+                got_reasoning_delta = true;
                 self.thinking_buf.push_str(rc);
                 let _ = tx.send(StreamChunk::ThinkingDelta(rc.to_string()));
             }
+
+            // LiteLLM standard `thinking_blocks` relay (Anthropic / Vertex / Bedrock proxies).
+            if let Some(tbs) = delta.get("thinking_blocks").and_then(|v| v.as_array()) {
+                for tb in tbs {
+                    match tb.get("type").and_then(|v| v.as_str()) {
+                        Some("thinking") => {
+                            if !got_reasoning_delta
+                                && let Some(t) = tb.get("thinking").and_then(|v| v.as_str())
+                                && !t.is_empty()
+                            {
+                                got_reasoning_delta = true;
+                                self.thinking_buf.push_str(t);
+                                let _ = tx.send(StreamChunk::ThinkingDelta(t.to_string()));
+                            }
+                            if let Some(sig) = tb.get("signature").and_then(|v| v.as_str())
+                                && !sig.is_empty()
+                            {
+                                self.thinking_signature = Some(sig.to_string());
+                            }
+                        }
+                        Some("redacted_thinking") => {
+                            if let Some(data) = tb.get("data").and_then(|v| v.as_str())
+                                && !data.is_empty()
+                                && self.redacted_thinking_blocks.last().map(String::as_str)
+                                    != Some(data)
+                            {
+                                self.redacted_thinking_blocks.push(data.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // OpenRouter `reasoning_details` relay.
+            if let Some(rds) = delta.get("reasoning_details").and_then(|v| v.as_array()) {
+                for rd in rds {
+                    match rd.get("type").and_then(|v| v.as_str()) {
+                        Some("reasoning.text") => {
+                            if !got_reasoning_delta
+                                && let Some(t) = rd.get("text").and_then(|v| v.as_str())
+                                && !t.is_empty()
+                            {
+                                got_reasoning_delta = true;
+                                self.thinking_buf.push_str(t);
+                                let _ = tx.send(StreamChunk::ThinkingDelta(t.to_string()));
+                            }
+                            if let Some(sig) = rd.get("signature").and_then(|v| v.as_str())
+                                && !sig.is_empty()
+                            {
+                                self.thinking_signature = Some(sig.to_string());
+                            }
+                        }
+                        Some("reasoning.encrypted") => {
+                            if let Some(data) = rd.get("data").and_then(|v| v.as_str())
+                                && !data.is_empty()
+                                && self.redacted_thinking_blocks.last().map(String::as_str)
+                                    != Some(data)
+                            {
+                                self.redacted_thinking_blocks.push(data.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Gemini-via-OpenAI-compat text-turn thought signatures on delta.
+            if let Some(sig) = delta
+                .pointer("/provider_specific_fields/thought_signatures")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.iter().find_map(|s| s.as_str().filter(|x| !x.is_empty())))
+                .map(ToString::to_string)
+                .or_else(|| extract_thought_signature(delta))
+            {
+                self.thinking_signature = Some(sig);
+            }
+
             if let Some(c) = delta.get("content").and_then(|v| v.as_str())
                 && !c.is_empty()
             {
@@ -273,6 +468,7 @@ impl OpenAiSseState {
                     let entry = self.tool_acc.entry(idx).or_insert_with(|| OpenAiToolAcc {
                         id: format!("call_{}", uuid::Uuid::new_v4().simple()),
                         name: String::new(),
+                        thought_signature: None,
                         tracker: ToolProgressTracker::new(),
                     });
                     let mut just_named = false;
@@ -280,6 +476,11 @@ impl OpenAiSseState {
                         && !id.is_empty()
                     {
                         entry.id = id.to_string();
+                    }
+                    if entry.thought_signature.is_none()
+                        && let Some(sig) = extract_thought_signature(tc)
+                    {
+                        entry.thought_signature = Some(sig);
                     }
                     if let Some(name) = tc.pointer("/function/name").and_then(|v| v.as_str()) {
                         let was_empty = entry.name.is_empty();
@@ -311,12 +512,24 @@ impl OpenAiSseState {
     fn finish(self, tx: &mpsc::UnboundedSender<StreamChunk>) -> CompletionResponse {
         let _ = tx.send(StreamChunk::Usage(self.usage.clone()));
 
+        let tool_call_sigs: HashSet<&str> = self
+            .tool_acc
+            .values()
+            .filter_map(|acc| acc.thought_signature.as_deref().filter(|s| !s.is_empty()))
+            .collect();
+        let thinking_sig = self
+            .thinking_signature
+            .filter(|s| !s.is_empty() && !tool_call_sigs.contains(s.as_str()));
+
         let mut blocks = Vec::new();
-        if !self.thinking_buf.is_empty() {
+        if !self.thinking_buf.is_empty() || thinking_sig.is_some() {
             blocks.push(ContentBlock::Thinking {
                 thinking: self.thinking_buf,
-                signature: None,
+                signature: thinking_sig,
             });
+        }
+        for data in self.redacted_thinking_blocks {
+            blocks.push(ContentBlock::RedactedThinking { data });
         }
         if !self.text_buf.is_empty() {
             blocks.push(ContentBlock::Text {
@@ -338,6 +551,7 @@ impl OpenAiSseState {
                 id: acc.id,
                 name: acc.name,
                 input,
+                thought_signature: acc.thought_signature,
             });
         }
 
@@ -423,6 +637,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "screenshot".into(),
                     input: json!({"full": true}),
+                    thought_signature: None,
                 }],
             ),
             Message::new(
@@ -534,7 +749,7 @@ mod tests {
         assert_eq!(resp.blocks.len(), 4);
         assert!(matches!(&resp.blocks[0], ContentBlock::Thinking { thinking, .. } if thinking == "步骤一：分析"));
         assert!(matches!(&resp.blocks[1], ContentBlock::Text { text } if text == "结果是42"));
-        assert!(matches!(&resp.blocks[2], ContentBlock::ToolUse { id, name, input } if id == "call_a" && name == "read_file" && input["p"] == "a.txt"));
+        assert!(matches!(&resp.blocks[2], ContentBlock::ToolUse { id, name, input, .. } if id == "call_a" && name == "read_file" && input["p"] == "a.txt"));
         assert!(matches!(&resp.blocks[3], ContentBlock::ToolUse { id, name, .. } if id == "call_b" && name == "list_dir"));
 
         // Verify empty delta chunks were filtered out and tool progress was emitted
@@ -595,6 +810,7 @@ mod tests {
                     id: "call_img".into(),
                     name: "computer_use".into(),
                     input: json!({"action": "screenshot"}),
+                    thought_signature: None,
                 }],
             ),
             Message::new(
@@ -624,5 +840,96 @@ mod tests {
         assert_eq!(content_arr.len(), 3);
         assert_eq!(content_arr[1]["type"], "image_url");
         assert!(content_arr[2]["text"].as_str().unwrap().contains("<harness_nudge>"));
+    }
+
+    #[tokio::test]
+    async fn round_trips_gateway_thought_signatures_reasoning_content_and_thinking_blocks() {
+        // 1. Gemini via Google OpenAI-compat / LiteLLM gateway: tool_calls with extra_content.google.thought_signature
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"规划调用工具\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_gem\",\"extra_content\":{\"google\":{\"thought_signature\":\"GOOGLE_OAI_SIG_1\"}},\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\\\"rust\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, _h) =
+            spawn_mock_http_server("200 OK", "text/event-stream", vec![sse.as_bytes().to_vec()])
+                .await;
+        let provider = OpenAiProvider::new("k".into(), Some(base_url)).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let req = CompletionRequest {
+            provider: ProviderKind::OpenAI,
+            model: "gemini-3-pro".into(),
+            system_prompt: String::new(),
+            messages: vec![Message::new(
+                "s1",
+                Role::User,
+                vec![ContentBlock::Text { text: "search".into() }],
+            )],
+            tools: vec![],
+            max_tokens: 256,
+            enable_thinking: true,
+            thinking_budget: 1024,
+        };
+        let resp = provider.stream_complete(&req, tx).await.unwrap();
+        assert!(matches!(
+            &resp.blocks[1],
+            ContentBlock::ToolUse {
+                id,
+                thought_signature: Some(sig),
+                ..
+            } if id == "call_gem" && sig == "GOOGLE_OAI_SIG_1"
+        ));
+
+        let mut msg = Message::new("s1", Role::Assistant, resp.blocks);
+        msg.provider = Some(ProviderKind::OpenAI);
+        let converted = OpenAiProvider::convert_messages("", &[msg]);
+        assert_eq!(converted.len(), 1);
+        // DeepSeek/Qwen multi-step tool loop compatibility: reasoning_content echoed when tool_calls exist
+        assert_eq!(converted[0]["reasoning_content"], "规划调用工具");
+        // Both Google OpenAI-compat and LiteLLM thought_signature fields preserved on tool_calls[0]
+        assert_eq!(
+            converted[0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "GOOGLE_OAI_SIG_1"
+        );
+        assert_eq!(
+            converted[0]["tool_calls"][0]["provider_specific_fields"]["thought_signature"],
+            "GOOGLE_OAI_SIG_1"
+        );
+
+        // 2. Claude via LiteLLM OpenAI-compat gateway: thinking_blocks + redacted_thinking round-trip
+        let sse_claude = concat!(
+            "data: {\"choices\":[{\"delta\":{\"thinking_blocks\":[{\"type\":\"thinking\",\"thinking\":\"先检查\",\"signature\":\"CLAUDE_SIG_9\"}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"thinking_blocks\":[{\"type\":\"redacted_thinking\",\"data\":\"REDACTED_9\"}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"完成\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url2, _h2) = spawn_mock_http_server(
+            "200 OK",
+            "text/event-stream",
+            vec![sse_claude.as_bytes().to_vec()],
+        )
+        .await;
+        let provider2 = OpenAiProvider::new("k".into(), Some(base_url2)).unwrap();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let resp2 = provider2.stream_complete(&req, tx2).await.unwrap();
+        assert_eq!(resp2.blocks.len(), 3);
+        assert!(matches!(
+            &resp2.blocks[0],
+            ContentBlock::Thinking { thinking, signature: Some(sig) }
+                if thinking == "先检查" && sig == "CLAUDE_SIG_9"
+        ));
+        assert!(matches!(
+            &resp2.blocks[1],
+            ContentBlock::RedactedThinking { data } if data == "REDACTED_9"
+        ));
+
+        let mut msg2 = Message::new("s1", Role::Assistant, resp2.blocks);
+        msg2.provider = Some(ProviderKind::OpenAI);
+        let converted2 = OpenAiProvider::convert_messages("", &[msg2]);
+        assert_eq!(converted2[0]["content"], "完成");
+        assert!(converted2[0].get("reasoning_content").is_none());
+        assert_eq!(converted2[0]["thinking_blocks"][0]["type"], "thinking");
+        assert_eq!(converted2[0]["thinking_blocks"][0]["signature"], "CLAUDE_SIG_9");
+        assert_eq!(converted2[0]["thinking_blocks"][1]["type"], "redacted_thinking");
+        assert_eq!(converted2[0]["thinking_blocks"][1]["data"], "REDACTED_9");
     }
 }

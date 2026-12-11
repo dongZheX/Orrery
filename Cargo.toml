@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [workspace.dependencies]
@@ -46,6 +46,7 @@ calamine = "0.40"
 rust_xlsxwriter = "0.80"
 url = "2"
 bytes = "1"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 
 # Internal crates
 cr-core = { path = "crates/core" }

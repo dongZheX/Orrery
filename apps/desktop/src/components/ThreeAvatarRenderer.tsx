@@ -5,6 +5,7 @@ import {
   type GLTF,
 } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { VRM, VRMLoaderPlugin, VRMUtils } from "@pixiv/three-vrm";
+import { getVoiceLevel } from "../utils/voicePlayer";
 
 export type ThreeAvatarAccessory =
   | "none"
@@ -723,6 +724,7 @@ export default function ThreeAvatarRenderer({
     let blinkProgress = -1;
     let smoothYaw = 0;
     let smoothPitch = 0;
+    let smoothMouth = 0;
     let elapsed = 0;
     let lastTime = performance.now();
     let staticRendered = false;
@@ -811,6 +813,31 @@ export default function ThreeAvatarRenderer({
           exprWeights.blink +=
             (clamp(targetBlink, 0, 1) - exprWeights.blink) * blinkLerp;
           expr.setValue("blink", exprWeights.blink);
+
+          // Live TTS lip-sync mouth blendshapes driven by WebAudio RMS amplitude
+          const voiceLevel = isAnim ? getVoiceLevel() : 0;
+          const mouthLerp = isAnim ? 1 - Math.exp(-delta * 24) : 1;
+          smoothMouth += (voiceLevel - smoothMouth) * mouthLerp;
+          if (smoothMouth > 0.01) {
+            const aa = clamp(smoothMouth * 0.92, 0, 0.92);
+            const ih = clamp(
+              smoothMouth * (0.28 + 0.18 * Math.sin(elapsed * 14)),
+              0,
+              0.45
+            );
+            const ou = clamp(
+              smoothMouth * (0.22 + 0.16 * Math.cos(elapsed * 10.5)),
+              0,
+              0.4
+            );
+            expr.setValue("aa", aa);
+            expr.setValue("ih", ih);
+            expr.setValue("ou", ou);
+          } else {
+            expr.setValue("aa", 0);
+            expr.setValue("ih", 0);
+            expr.setValue("ou", 0);
+          }
         }
 
         // Gentle breathing chest/root sway
@@ -870,9 +897,12 @@ export default function ThreeAvatarRenderer({
         }
         const breath = isAnim ? Math.sin(elapsed * 1.6) : 0;
         const slowSway = isAnim ? Math.sin(elapsed * 0.85) : 0;
-        rootGroup.position.y = baseRootY + breath * 0.012;
+        const glbVoice = isAnim ? getVoiceLevel() : 0;
+        smoothMouth += (glbVoice - smoothMouth) * (isAnim ? 1 - Math.exp(-delta * 18) : 1);
+        const speakBob = smoothMouth * 0.022;
+        rootGroup.position.y = baseRootY + breath * 0.012 + speakBob;
         rootGroup.rotation.y = smoothYaw * 0.24 + slowSway * 0.06;
-        rootGroup.rotation.x = smoothPitch * 0.12 + breath * 0.018;
+        rootGroup.rotation.x = smoothPitch * 0.12 + breath * 0.018 - smoothMouth * 0.06;
       }
 
       renderer.render(scene, camera);

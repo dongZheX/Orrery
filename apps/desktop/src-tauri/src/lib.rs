@@ -1,4 +1,5 @@
 mod agent;
+mod voice;
 
 use agent::{
     animate_cursor_overlay, run_agent_turn, update_cursor_overlay_window, AgentContext,
@@ -10,8 +11,8 @@ use cr_computer_use::{AxNodeInfo, MacComputerUse, ScreenInfo, WindowInfo};
 use cr_core::{
     default_app_data_dir, default_model_catalog, normalize_daily_hhmm, AgentEvent, AppSettings,
     Artifact, ArtifactKind, ArtifactVersion, CompanionCareConfig, CompanionReminder,
-    DailyScheduleItem, FileCheckpoint, ModelDescriptor, PetState, Project, ProviderKind,
-    ScheduledTask, Session, SessionMode,
+    CompanionVoiceConfig, DailyScheduleItem, FileCheckpoint, ModelDescriptor, PetState, Project,
+    ProviderKind, ScheduledTask, Session, SessionMode,
 };
 use cr_cowork::{detect_local_agent_clis, CoworkExecutor, FileEntry, LocalCliInfo};
 use cr_harness::{SessionInbox, TrajectoryEvent, TrajectoryStore};
@@ -239,6 +240,12 @@ struct CreateSessionInput {
     workspace_dir: Option<String>,
 }
 
+pub(crate) fn default_workspaces_root() -> PathBuf {
+    dirs::document_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Orrery-Workspaces")
+}
+
 pub(crate) fn default_session_workspace_dir(session_id: &str) -> PathBuf {
     let clean: String = session_id
         .chars()
@@ -250,17 +257,11 @@ pub(crate) fn default_session_workspace_dir(session_id: &str) -> PathBuf {
     } else {
         format!("s-{clean}")
     };
-    dirs::document_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Orrery-Workspaces")
-        .join(slug)
+    default_workspaces_root().join(slug)
 }
 
 pub(crate) fn default_companion_workspace_dir() -> PathBuf {
-    dirs::document_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Orrery-Workspaces")
-        .join("companion")
+    default_workspaces_root().join("companion")
 }
 
 #[tauri::command]
@@ -731,8 +732,9 @@ async fn sync_sessions_webdav(
 ) -> Result<SyncReport, String> {
     let settings = state.storage.load_settings().map_err(err_str)?;
     let engine = WebDavSyncEngine::new(settings.webdav).map_err(err_str)?;
+    let ws_root = default_workspaces_root();
     let report = engine
-        .sync_everything(&state.storage, &state.memory)
+        .sync_everything_with_workspaces(&state.storage, &state.memory, Some(&ws_root))
         .await
         .map_err(err_str)?;
     let storage = state.storage.clone();
@@ -4446,12 +4448,23 @@ async fn pet_quick_ask(
     state: State<'_, AppState>,
     prompt: String,
     session_id: Option<String>,
+    attachments: Option<Vec<AttachmentPayload>>,
 ) -> Result<String, String> {
     let _ = session_id;
+    let att_vec: Vec<(String, String)> = attachments
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| (a.media_type, a.data_base64))
+        .collect();
     let trimmed = prompt.trim().to_string();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() && att_vec.is_empty() {
         return Err("Prompt cannot be empty".into());
     }
+    let effective_prompt = if trimmed.is_empty() {
+        "请查看我发送的图片。".to_string()
+    } else {
+        trimmed
+    };
 
     let storage = state.storage.clone();
     let (sid, pet) = tauri::async_runtime::spawn_blocking(move || {
@@ -4474,12 +4487,80 @@ async fn pet_quick_ask(
         "pet-quick-ask-sent",
         serde_json::json!({
             "session_id": sid,
-            "prompt": trimmed,
+            "prompt": effective_prompt,
         }),
     );
 
-    dispatch_agent_message(app, &state, sid.clone(), trimmed, Vec::new())?;
+    dispatch_agent_message(app, &state, sid.clone(), effective_prompt, att_vec)?;
     Ok(sid)
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ClipboardImagePayload {
+    media_type: String,
+    data_base64: String,
+    name: String,
+}
+
+#[tauri::command]
+async fn read_clipboard_image() -> Result<Option<ClipboardImagePayload>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            let script = r#"
+ObjC.import("AppKit");
+const pb = $.NSPasteboard.generalPasteboard;
+let img = $.NSImage.alloc.initWithPasteboard(pb);
+if (!img || img.isNil()) {
+  "";
+} else {
+  const tiff = img.TIFFRepresentation;
+  if (!tiff || tiff.isNil()) {
+    "";
+  } else {
+    const rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+    if (!rep || rep.isNil()) {
+      "";
+    } else {
+      const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+      if (!png || png.isNil()) {
+        "";
+      } else {
+        ObjC.unwrap(png.base64EncodedStringWithOptions(0));
+      }
+    }
+  }
+}
+"#;
+            let output = run_command_with_timeout(
+                "/usr/bin/osascript",
+                &["-l", "JavaScript", "-e", script],
+                std::time::Duration::from_secs(4),
+            )
+            .map_err(|e| format!("读取系统剪贴板图片失败: {e}"))?;
+            if !output.status.success() {
+                return Ok(None);
+            }
+            let b64 = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if b64.is_empty() || b64.len() > 16_000_000 {
+                return Ok(None);
+            }
+            Ok(Some(ClipboardImagePayload {
+                media_type: "image/png".into(),
+                data_base64: b64,
+                name: format!(
+                    "clipboard-{}.png",
+                    chrono::Local::now().format("%H%M%S")
+                ),
+            }))
+        })
+        .await
+        .map_err(err_str)?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None)
+    }
 }
 
 // ---- Proactive Companion Care, Reminders & Push Engine ----
@@ -5044,6 +5125,8 @@ async fn seal_secrets_to_keychain(state: State<'_, AppState>) -> Result<String, 
                 "telegram_bot_token",
                 pet.care.remote_bridge.telegram_bot_token,
             ),
+            ("companion_tts_api_key", pet.care.voice.tts_api_key),
+            ("companion_stt_api_key", pet.care.voice.stt_api_key),
         ];
 
         let non_empty: Vec<(&str, String)> = candidates
@@ -6354,7 +6437,16 @@ async fn run_eternal_companion_maintenance(
             && !settings.webdav.password.trim().is_empty()
         {
             match WebDavSyncEngine::new(settings.webdav.clone()) {
-                Ok(engine) => match engine.sync_everything(&state.storage, &state.memory).await {
+                Ok(engine) => {
+                    let ws_root = default_workspaces_root();
+                    match engine
+                        .sync_everything_with_workspaces(
+                            &state.storage,
+                            &state.memory,
+                            Some(&ws_root),
+                        )
+                        .await
+                    {
                     Ok(sync_rep) => {
                         backed_up_cloud = true;
                         backup_summary = sync_rep.message;
@@ -6370,7 +6462,8 @@ async fn run_eternal_companion_maintenance(
                     Err(err) => {
                         backup_summary = format!("云端备份失败：{err}");
                     }
-                },
+                    }
+                }
                 Err(err) => {
                     backup_summary = format!("初始化坚果云同步失败：{err}");
                 }
@@ -7283,7 +7376,11 @@ fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: Me
                 if last_auto_sync.is_none_or(|t| (now_utc - t).num_seconds() >= interval_secs) {
                     last_auto_sync = Some(now_utc);
                     if let Ok(engine) = WebDavSyncEngine::new(webdav) {
-                        match engine.sync_everything(&storage, &memory).await {
+                        let ws_root = default_workspaces_root();
+                        match engine
+                            .sync_everything_with_workspaces(&storage, &memory, Some(&ws_root))
+                            .await
+                        {
                             Ok(_) => {
                                 let storage_stamp = storage.clone();
                                 if let Ok(Ok(pet)) = tauri::async_runtime::spawn_blocking(move || {
@@ -7392,6 +7489,63 @@ async fn update_companion_care(
 
     let _ = app.emit("pet-state-updated", &pet);
     Ok(pet)
+}
+
+#[tauri::command]
+async fn companion_voice_capabilities() -> Result<voice::VoiceCapabilities, String> {
+    Ok(voice::detect_voice_capabilities().await)
+}
+
+#[tauri::command]
+async fn companion_tts_synthesize(
+    state: State<'_, AppState>,
+    text: String,
+    emotion: Option<String>,
+    override_config: Option<CompanionVoiceConfig>,
+) -> Result<voice::TtsSynthesizeResult, String> {
+    let cfg = match override_config {
+        Some(c) => c,
+        None => {
+            let storage = state.storage.clone();
+            tauri::async_runtime::spawn_blocking(move || storage.load_pet_state())
+                .await
+                .map_err(err_str)?
+                .map_err(err_str)?
+                .care
+                .voice
+        }
+    };
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(45))
+        .build()
+        .map_err(err_str)?;
+    voice::synthesize_speech(&http, &text, emotion.as_deref(), &cfg).await
+}
+
+#[tauri::command]
+async fn companion_stt_transcribe(
+    state: State<'_, AppState>,
+    audio_base64: String,
+    mime_type: String,
+    override_config: Option<CompanionVoiceConfig>,
+) -> Result<voice::SttTranscribeResult, String> {
+    let cfg = match override_config {
+        Some(c) => c,
+        None => {
+            let storage = state.storage.clone();
+            tauri::async_runtime::spawn_blocking(move || storage.load_pet_state())
+                .await
+                .map_err(err_str)?
+                .map_err(err_str)?
+                .care
+                .voice
+        }
+    };
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(45))
+        .build()
+        .map_err(err_str)?;
+    voice::transcribe_audio(&http, &audio_base64, &mime_type, &cfg).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7733,8 +7887,12 @@ pub fn run() {
             save_diary_entry_note,
             get_macos_calendar_events,
             read_clipboard_for_companion,
+            read_clipboard_image,
             test_remote_bridge,
             seal_secrets_to_keychain,
+            companion_voice_capabilities,
+            companion_tts_synthesize,
+            companion_stt_transcribe,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Orrery desktop application")
@@ -8198,6 +8356,7 @@ mod tests {
                         id: "tc_1".into(),
                         name: "workspace_write_file".into(),
                         input: serde_json::json!({"path": "demo.html", "content": "<h1>Hi</h1>"}),
+                        thought_signature: None,
                     },
                 ],
             ),

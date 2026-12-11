@@ -32,6 +32,7 @@ import {
   Loader2,
   Maximize2,
   MessageCircle,
+  Mic,
   Monitor,
   Moon,
   MoreHorizontal,
@@ -87,6 +88,17 @@ import {
 } from "./utils/exportHelper";
 import { ProjectsView } from "./components/ProjectsView";
 import { PersonalAgentView } from "./components/PersonalAgentView";
+import {
+  flushStreamingSpeech,
+  isStreamingSpeechActiveFor,
+  pushStreamingSpeechDelta,
+  resolveVoiceConfig,
+  speakCompanionText,
+  startVoiceRecording,
+  stopCompanionSpeech,
+  subscribeVoiceSpeaking,
+  type VoiceRecorderHandle,
+} from "./utils/voicePlayer";
 import {
   DEFAULT_PET_STATE,
   getPersonalityBubble,
@@ -1894,6 +1906,9 @@ export function App() {
   const [editingText, setEditingText] = useState("");
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [voiceRecording, setVoiceRecording] = useState(false);
+  const [voiceTranscribing, setVoiceTranscribing] = useState(false);
+  const voiceRecorderRef = useRef<VoiceRecorderHandle | null>(null);
   const [msgFeedback, setMsgFeedback] = useState<
     Record<string, "up" | "down" | undefined>
   >({});
@@ -1998,6 +2013,8 @@ export function App() {
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   const navViewRef = useRef<NavView>(navView);
   const petNameRef = useRef<string>(petState.name);
+  const petStateRef = useRef<PetState>(petState);
+  petStateRef.current = petState;
   const petPersonalSessionIdRef = useRef<string | null>(
     petState.personal_session_id
   );
@@ -2039,6 +2056,10 @@ export function App() {
   useEffect(() => {
     petPersonalSessionIdRef.current = petState.personal_session_id;
   }, [petState.personal_session_id]);
+
+  useEffect(() => {
+    return subscribeVoiceSpeaking((id) => setSpeakingMsgId(id));
+  }, []);
 
   const refreshMemories = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -2810,6 +2831,27 @@ export function App() {
           appendProactiveMessage(payload.message);
         }
 
+        const proactiveVoice = resolveVoiceConfig(
+          petStateRef.current.care?.voice
+        );
+        if (proactiveVoice.auto_speak_proactive) {
+          const spokenProactive = payload.message.blocks
+            .filter(
+              (b): b is { type: "text"; text: string } => b.type === "text"
+            )
+            .map((b) => b.text.trim())
+            .filter(Boolean)
+            .join(" ");
+          if (spokenProactive) {
+            void speakCompanionText({
+              text: spokenProactive,
+              speakingId: payload.message.id,
+              emotion: petStateRef.current.emotion,
+              voiceConfig: proactiveVoice,
+            }).catch(() => {});
+          }
+        }
+
         if (navViewRef.current !== "personal_agent") {
           setHasCompanionUnread(true);
           const preview =
@@ -2961,6 +3003,21 @@ export function App() {
           entry.text += e.delta;
           if (buf.rafId === null) {
             buf.rafId = requestAnimationFrame(flushDeltaBuffer);
+          }
+          const liveVoice = resolveVoiceConfig(petStateRef.current.care?.voice);
+          const isCompanionDelta =
+            evSid === petPersonalSessionIdRef.current ||
+            (isCurrent && navViewRef.current === "personal_agent");
+          if (
+            isCompanionDelta &&
+            liveVoice.auto_speak_replies &&
+            liveVoice.realtime_stream_speech !== false
+          ) {
+            pushStreamingSpeechDelta(e.delta, {
+              turnId: e.message_id || evSid,
+              emotion: petStateRef.current.emotion,
+              voiceConfig: liveVoice,
+            });
           }
           break;
         }
@@ -3158,6 +3215,45 @@ export function App() {
                   setMessages(fresh);
                 }
                 clearDoneStream();
+                const voiceCfg = resolveVoiceConfig(
+                  petStateRef.current.care?.voice
+                );
+                const isCompanionSession =
+                  evSid === petPersonalSessionIdRef.current ||
+                  navViewRef.current === "personal_agent";
+                if (isCompanionSession && voiceCfg.auto_speak_replies) {
+                  const streamTurnKey = doneMsgId || evSid;
+                  if (
+                    voiceCfg.realtime_stream_speech !== false &&
+                    isStreamingSpeechActiveFor(streamTurnKey)
+                  ) {
+                    flushStreamingSpeech({
+                      turnId: streamTurnKey,
+                      emotion: petStateRef.current.emotion,
+                      voiceConfig: voiceCfg,
+                    });
+                  } else {
+                    const lastAssistant = [...fresh]
+                      .reverse()
+                      .find((m) => m.role === "assistant");
+                    const spokenText = lastAssistant?.blocks
+                      .filter(
+                        (b): b is { type: "text"; text: string } =>
+                          b.type === "text"
+                      )
+                      .map((b) => b.text.trim())
+                      .filter(Boolean)
+                      .join("\n");
+                    if (lastAssistant && spokenText) {
+                      void speakCompanionText({
+                        text: spokenText,
+                        speakingId: lastAssistant.id,
+                        emotion: petStateRef.current.emotion,
+                        voiceConfig: voiceCfg,
+                      }).catch(() => {});
+                    }
+                  }
+                }
               })
               .catch((err) => {
                 console.error("Failed to refresh messages after turn:", err);
@@ -3486,6 +3582,7 @@ export function App() {
     ) {
       return;
     }
+    stopCompanionSpeech();
     let sid = initialSid;
     if (!sid) {
       if (isTauriRuntime()) {
@@ -3643,6 +3740,7 @@ export function App() {
   };
 
   const handleStopGeneration = async () => {
+    stopCompanionSpeech();
     const sid = activeSessionIdRef.current;
     if (!sid) return;
     flushDeltaBuffer();
@@ -3698,21 +3796,68 @@ export function App() {
   };
 
   const handleReadAloud = (msgId: string, text: string) => {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-      showToast("当前环境不支持语音朗读");
-      return;
-    }
     if (speakingMsgId === msgId) {
-      window.speechSynthesis.cancel();
-      setSpeakingMsgId(null);
+      stopCompanionSpeech();
       return;
     }
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text.slice(0, 2000));
-    utter.onend = () => setSpeakingMsgId(null);
-    utter.onerror = () => setSpeakingMsgId(null);
-    setSpeakingMsgId(msgId);
-    window.speechSynthesis.speak(utter);
+    const voiceCfg = resolveVoiceConfig(petStateRef.current.care?.voice);
+    void speakCompanionText({
+      text,
+      speakingId: msgId,
+      emotion: petStateRef.current.emotion,
+      voiceConfig: voiceCfg,
+    })
+      .then((res) => {
+        if (res?.fallback_note) {
+          showSteerNotice(res.fallback_note);
+        }
+      })
+      .catch((err) => {
+        showToast(`语音朗读失败：${String(err)}`);
+      });
+  };
+
+  const handleToggleVoiceDictation = async () => {
+    if (voiceTranscribing) return;
+    const voiceCfg = resolveVoiceConfig(petStateRef.current.care?.voice);
+    if (voiceRecorderRef.current) {
+      const handle = voiceRecorderRef.current;
+      voiceRecorderRef.current = null;
+      setVoiceRecording(false);
+      setVoiceTranscribing(true);
+      try {
+        const transcript = await handle.stop();
+        if (!transcript) {
+          showToast("未识别到语音内容，请重试");
+          return;
+        }
+        if (voiceCfg.stt_auto_send && !streaming) {
+          void handleSend(transcript);
+        } else {
+          setComposerText((prev) =>
+            prev.trim() ? `${prev.trim()} ${transcript}` : transcript
+          );
+          composerRef.current?.focus();
+        }
+      } catch (err) {
+        showToast(`语音识别失败：${String(err)}`);
+      } finally {
+        setVoiceTranscribing(false);
+      }
+      return;
+    }
+    try {
+      stopCompanionSpeech();
+      const handle = await startVoiceRecording(voiceCfg, (partial) => {
+        if (partial) {
+          setComposerText(partial);
+        }
+      });
+      voiceRecorderRef.current = handle;
+      setVoiceRecording(true);
+    } catch (err) {
+      showToast(`无法开启麦克风：${String(err)}`);
+    }
   };
 
   const handleEditAndRegenerate = async (msgId: string) => {
@@ -4277,8 +4422,51 @@ export function App() {
                 setSkillPopoverOpen(v.endsWith("/") && v.length <= 2);
               }}
               onPaste={(e) => {
-                if (e.clipboardData.files.length > 0) {
-                  handleDroppedOrSelectedFiles(e.clipboardData.files);
+                const dt = e.clipboardData;
+                const extractedFiles: File[] = [];
+                if (dt?.files && dt.files.length > 0) {
+                  for (const f of Array.from(dt.files)) {
+                    extractedFiles.push(f);
+                  }
+                }
+                if (extractedFiles.length === 0 && dt?.items) {
+                  for (const item of Array.from(dt.items)) {
+                    if (item.kind === "file") {
+                      const f = item.getAsFile();
+                      if (f) extractedFiles.push(f);
+                    }
+                  }
+                }
+                const hasImage = extractedFiles.some((f) =>
+                  f.type.startsWith("image/")
+                );
+                if (extractedFiles.length > 0) {
+                  if (hasImage && !dt.getData("text/plain")) {
+                    e.preventDefault();
+                  }
+                  const list = new DataTransfer();
+                  for (const f of extractedFiles) list.items.add(f);
+                  handleDroppedOrSelectedFiles(list.files);
+                  return;
+                }
+                // macOS WKWebView often hides screenshot/copied images from clipboardData;
+                // fall back to native NSPasteboard image reader when plain text is empty.
+                const plainText = dt?.getData("text/plain") ?? "";
+                if (!plainText && isTauriRuntime()) {
+                  void api
+                    .readClipboardImage()
+                    .then((img) => {
+                      if (!img) return;
+                      setPendingImages((prev) => [
+                        ...prev,
+                        {
+                          media_type: img.media_type,
+                          data_base64: img.data_base64,
+                          name: img.name,
+                        },
+                      ]);
+                    })
+                    .catch(() => {});
                 }
               }}
               onKeyDown={(e) => {
@@ -4335,14 +4523,52 @@ export function App() {
                 </button>
               </div>
             ) : (
-              <button
-                onClick={() => handleSend()}
-                disabled={!composerText.trim() && pendingImages.length === 0}
-                className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-30 shrink-0 cursor-pointer"
-                title="发送 (Enter)"
-              >
-                <CornerDownLeft className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-1 shrink-0">
+                {speakingMsgId && (
+                  <button
+                    type="button"
+                    onClick={() => stopCompanionSpeech()}
+                    className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] font-medium bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/35 hover:bg-rose-500/25 shrink-0 transition-colors cursor-pointer"
+                    title="停止当前语音朗读"
+                  >
+                    <Square className="w-2.5 h-2.5 fill-current" />
+                    <span>停止朗读</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleToggleVoiceDictation()}
+                  disabled={voiceTranscribing}
+                  className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                    voiceRecording
+                      ? "bg-rose-500 text-white animate-pulse shadow-xs"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
+                  }`}
+                  title={
+                    voiceTranscribing
+                      ? "正在识别语音…"
+                      : voiceRecording
+                      ? "点击结束录音并转文字"
+                      : "语音输入（点击说话，支持免费原生/Whisper与云端引擎）"
+                  }
+                >
+                  {voiceTranscribing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : voiceRecording ? (
+                    <Square className="w-3 h-3 fill-current" />
+                  ) : (
+                    <Mic className="w-4 h-4" />
+                  )}
+                </button>
+                <button
+                  onClick={() => handleSend()}
+                  disabled={!composerText.trim() && pendingImages.length === 0}
+                  className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-30 shrink-0 cursor-pointer"
+                  title="发送 (Enter)"
+                >
+                  <CornerDownLeft className="w-4 h-4" />
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -7305,14 +7531,27 @@ export function App() {
           }}
           onSyncCompleted={async () => {
             if (!isTauriRuntime()) return;
-            const [freshSessions, freshMemories, freshPet] = await Promise.all([
+            const [
+              freshSessions,
+              freshMemories,
+              freshPet,
+              freshProjects,
+              freshTasks,
+              freshSkills,
+            ] = await Promise.all([
               api.listSessions().catch(() => null),
               api.listMemories().catch(() => null),
               api.getPetState().catch(() => null),
+              api.listProjects().catch(() => null),
+              api.listScheduledTasks().catch(() => null),
+              api.listSkills(activeSession?.workspace_dir).catch(() => null),
             ]);
             if (freshSessions) setSessions(freshSessions);
             if (freshMemories) setMemories(freshMemories);
             if (freshPet) setPetState(freshPet);
+            if (freshProjects) setProjects(freshProjects);
+            if (freshTasks) setScheduledTasks(freshTasks);
+            if (freshSkills) setSkills(freshSkills);
             const currentSid =
               activeSessionIdRef.current ?? freshPet?.personal_session_id ?? null;
             if (
@@ -7322,14 +7561,15 @@ export function App() {
             ) {
               selectSession(freshPet.personal_session_id);
             } else if (currentSid) {
-              api
-                .listMessages(currentSid)
-                .then((freshMsgs) => {
-                  if (activeSessionIdRef.current === currentSid) {
-                    setMessages(freshMsgs);
-                  }
-                })
-                .catch(() => {});
+              Promise.all([
+                api.listMessages(currentSid).catch(() => null),
+                api.listArtifacts(currentSid).catch(() => null),
+              ]).then(([freshMsgs, freshArts]) => {
+                if (activeSessionIdRef.current === currentSid) {
+                  if (freshMsgs) setMessages(freshMsgs);
+                  if (freshArts) setArtifacts(freshArts);
+                }
+              });
             }
           }}
           onLocalToggleSkill={(id, enabled) =>

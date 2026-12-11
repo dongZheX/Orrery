@@ -3,11 +3,16 @@ use crate::{
     StreamChunk,
 };
 use async_trait::async_trait;
-use cr_core::{ContentBlock, CoreError, Message, Result, Role, TokenUsage};
+use cr_core::{ContentBlock, CoreError, Message, ProviderKind, Result, Role, TokenUsage};
 use futures::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use tokio::sync::mpsc;
+
+/// Official Gemini 3+ validator-bypass signature used when replaying tool calls
+/// that originated from another provider or an unsigned turn (matches LiteLLM).
+const GEMINI_DUMMY_THOUGHT_SIGNATURE: &str = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
 
 pub struct GeminiProvider {
     client: Client,
@@ -28,7 +33,24 @@ impl GeminiProvider {
         })
     }
 
-    fn convert_contents(messages: &[Message]) -> Vec<Value> {
+    fn is_gemini_3_or_newer(model: &str) -> bool {
+        let m = model.to_lowercase();
+        if let Some(idx) = m.find("gemini-") {
+            let rest = &m[idx + "gemini-".len()..];
+            if let Some(first) = rest.chars().next() {
+                return first.is_ascii_digit() && first >= '3';
+            }
+        }
+        false
+    }
+
+    fn supports_thinking_config(model: &str) -> bool {
+        let m = model.to_lowercase();
+        m.contains("2.5") || m.contains("thinking") || Self::is_gemini_3_or_newer(model)
+    }
+
+    fn convert_contents(messages: &[Message], model: &str) -> Vec<Value> {
+        let is_gemini_3 = Self::is_gemini_3_or_newer(model);
         let mut out: Vec<Value> = Vec::new();
         for msg in messages {
             let role = match msg.role {
@@ -36,9 +58,56 @@ impl GeminiProvider {
                 Role::Assistant => "model",
                 Role::System => continue,
             };
+
+            let is_gemini_thinking_origin =
+                matches!(msg.provider, None | Some(ProviderKind::Gemini));
+            let is_gemini_tool_sig_origin = matches!(
+                msg.provider,
+                None | Some(ProviderKind::Gemini | ProviderKind::OpenAI)
+            );
+
+            // Collect signatures already bound to functionCall parts in this turn so we never
+            // double-send the same signature on both a thought/text part and a functionCall part.
+            let tool_call_sigs: HashSet<&str> = if role == "model" && is_gemini_tool_sig_origin {
+                msg.blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::ToolUse {
+                            thought_signature: Some(sig),
+                            ..
+                        } if !sig.is_empty() => Some(sig.as_str()),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            let needs_dummy_fc_sig = is_gemini_3 && tool_call_sigs.is_empty();
+            let mut emitted_first_fc = false;
+            let mut pending_text_sig: Option<String> = None;
+
             let mut parts = Vec::new();
             for block in &msg.blocks {
                 match block {
+                    ContentBlock::Thinking {
+                        thinking,
+                        signature,
+                    } if role == "model" && is_gemini_thinking_origin => {
+                        let usable_sig = signature
+                            .as_deref()
+                            .filter(|s| !s.is_empty() && !tool_call_sigs.contains(*s));
+                        if let Some(sig) = usable_sig {
+                            if !thinking.is_empty() {
+                                parts.push(json!({
+                                    "thought": true,
+                                    "text": thinking,
+                                    "thoughtSignature": sig
+                                }));
+                            } else {
+                                pending_text_sig = Some(sig.to_string());
+                            }
+                        }
+                    }
                     ContentBlock::Text { text } if !text.is_empty() => {
                         parts.push(json!({ "text": text }));
                     }
@@ -54,13 +123,31 @@ impl GeminiProvider {
                             }
                         }));
                     }
-                    ContentBlock::ToolUse { name, input, .. } => {
-                        parts.push(json!({
+                    ContentBlock::ToolUse {
+                        name,
+                        input,
+                        thought_signature,
+                        ..
+                    } => {
+                        let mut part = json!({
                             "functionCall": {
                                 "name": name,
                                 "args": input
                             }
-                        }));
+                        });
+                        if let Some(sig) = thought_signature
+                            .as_deref()
+                            .filter(|s| !s.is_empty() && is_gemini_tool_sig_origin)
+                        {
+                            part["thoughtSignature"] = json!(sig);
+                        } else if needs_dummy_fc_sig && !emitted_first_fc {
+                            // Gemini 3+ requires a signature on the first functionCall of a model
+                            // turn; inject the official bypass token when switching from another
+                            // provider or unsigned turn (never on sibling parallel calls).
+                            part["thoughtSignature"] = json!(GEMINI_DUMMY_THOUGHT_SIGNATURE);
+                        }
+                        emitted_first_fc = true;
+                        parts.push(part);
                     }
                     ContentBlock::ToolResult {
                         name,
@@ -89,6 +176,20 @@ impl GeminiProvider {
                     _ => {}
                 }
             }
+
+            if let Some(sig) = pending_text_sig {
+                if let Some(last_text_part) = parts.iter_mut().rev().find(|p| {
+                    p.get("text").is_some() && !p.get("thought").and_then(|v| v.as_bool()).unwrap_or(false)
+                }) {
+                    last_text_part["thoughtSignature"] = json!(sig);
+                } else if !emitted_first_fc {
+                    parts.push(json!({
+                        "text": "",
+                        "thoughtSignature": sig
+                    }));
+                }
+            }
+
             if !parts.is_empty() {
                 // Gemini requires strict user/model alternation; merge consecutive same-role rows.
                 if let Some(prev) = out.last_mut()
@@ -143,16 +244,18 @@ impl GeminiProvider {
         let mut gen_config = json!({
             "maxOutputTokens": req.max_tokens
         });
-        let model_lc = req.model.to_lowercase();
-        if req.enable_thinking && (model_lc.contains("2.5") || model_lc.contains("thinking")) {
-            gen_config["thinkingConfig"] = json!({
-                "includeThoughts": true,
-                "thinkingBudget": req.thinking_budget
+        if req.enable_thinking && Self::supports_thinking_config(&req.model) {
+            let mut tc = json!({
+                "includeThoughts": true
             });
+            if req.thinking_budget > 0 {
+                tc["thinkingBudget"] = json!(req.thinking_budget);
+            }
+            gen_config["thinkingConfig"] = tc;
         }
 
         let mut body = json!({
-            "contents": Self::convert_contents(&req.messages),
+            "contents": Self::convert_contents(&req.messages, &req.model),
             "generationConfig": gen_config,
         });
 
@@ -185,6 +288,8 @@ impl GeminiProvider {
 struct GeminiSseState {
     text_buf: String,
     thinking_buf: String,
+    thinking_signature: Option<String>,
+    text_thought_signature: Option<String>,
     tool_blocks: Vec<ContentBlock>,
     usage: TokenUsage,
 }
@@ -236,17 +341,13 @@ impl GeminiSseState {
                     .get("thought")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if let Some(text) = part.get("text").and_then(|v| v.as_str())
-                    && !text.is_empty()
-                {
-                    if is_thought {
-                        self.thinking_buf.push_str(text);
-                        let _ = tx.send(StreamChunk::ThinkingDelta(text.to_string()));
-                    } else {
-                        self.text_buf.push_str(text);
-                        let _ = tx.send(StreamChunk::TextDelta(text.to_string()));
-                    }
-                }
+                let part_sig = part
+                    .get("thoughtSignature")
+                    .or_else(|| part.get("thought_signature"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+
                 if let Some(fc) = part.get("functionCall") {
                     let name = fc
                         .get("name")
@@ -263,8 +364,33 @@ impl GeminiSseState {
                         name: name.clone(),
                         input: input.clone(),
                     });
-                    self.tool_blocks
-                        .push(ContentBlock::ToolUse { id, name, input });
+                    self.tool_blocks.push(ContentBlock::ToolUse {
+                        id,
+                        name,
+                        input,
+                        thought_signature: part_sig,
+                    });
+                    continue;
+                }
+
+                if let Some(text) = part.get("text").and_then(|v| v.as_str())
+                    && !text.is_empty()
+                {
+                    if is_thought {
+                        self.thinking_buf.push_str(text);
+                        let _ = tx.send(StreamChunk::ThinkingDelta(text.to_string()));
+                    } else {
+                        self.text_buf.push_str(text);
+                        let _ = tx.send(StreamChunk::TextDelta(text.to_string()));
+                    }
+                }
+
+                if let Some(sig) = part_sig {
+                    if is_thought {
+                        self.thinking_signature = Some(sig);
+                    } else {
+                        self.text_thought_signature = Some(sig);
+                    }
                 }
             }
         }
@@ -274,11 +400,31 @@ impl GeminiSseState {
     fn finish(self, tx: &mpsc::UnboundedSender<StreamChunk>) -> CompletionResponse {
         let _ = tx.send(StreamChunk::Usage(self.usage.clone()));
 
+        let tool_call_sigs: HashSet<&str> = self
+            .tool_blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse {
+                    thought_signature: Some(sig),
+                    ..
+                } if !sig.is_empty() => Some(sig.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        let chosen_sig = self
+            .thinking_signature
+            .filter(|s| !tool_call_sigs.contains(s.as_str()))
+            .or_else(|| {
+                self.text_thought_signature
+                    .filter(|s| !tool_call_sigs.contains(s.as_str()))
+            });
+
         let mut blocks = Vec::new();
-        if !self.thinking_buf.is_empty() {
+        if !self.thinking_buf.is_empty() || chosen_sig.is_some() {
             blocks.push(ContentBlock::Thinking {
                 thinking: self.thinking_buf,
-                signature: None,
+                signature: chosen_sig,
             });
         }
         if !self.text_buf.is_empty() {
@@ -369,6 +515,7 @@ mod tests {
                     id: "g1".into(),
                     name: "get_weather".into(),
                     input: json!({"city": "Beijing"}),
+                    thought_signature: None,
                 }],
             ),
             Message::new(
@@ -385,7 +532,7 @@ mod tests {
             ),
         ];
 
-        let contents = GeminiProvider::convert_contents(&messages);
+        let contents = GeminiProvider::convert_contents(&messages, "gemini-2.5-pro");
         assert_eq!(contents.len(), 3);
         assert_eq!(contents[0]["role"], "user");
         assert_eq!(contents[0]["parts"][1]["inlineData"]["mimeType"], "image/webp");
@@ -544,6 +691,7 @@ mod tests {
                     id: "g1".into(),
                     name: "read".into(),
                     input: json!({"path": "a.rs"}),
+                    thought_signature: None,
                 }],
             ),
             Message::new(
@@ -564,12 +712,149 @@ mod tests {
                 vec![ContentBlock::Text { text: "steer text".into() }],
             ),
         ];
-        let contents = GeminiProvider::convert_contents(&msgs);
+        let contents = GeminiProvider::convert_contents(&msgs, "gemini-2.5-pro");
         assert_eq!(contents.len(), 3);
         assert_eq!(contents[2]["role"], "user");
         let parts = contents[2]["parts"].as_array().unwrap();
         assert_eq!(parts.len(), 2);
         assert!(parts[0].get("functionResponse").is_some());
         assert_eq!(parts[1]["text"], "steer text");
+    }
+
+    #[tokio::test]
+    async fn round_trips_gemini_thought_signatures_on_function_calls_and_text_without_duplication() {
+        let sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"分析工具\",\"thought\":true}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"get_weather\",\"args\":{\"city\":\"Tokyo\"}},\"thoughtSignature\":\"GEM_SIG_FC1\"},{\"functionCall\":{\"name\":\"get_time\",\"args\":{\"tz\":\"JST\"}}}]}}]}\n\n"
+        );
+        let (base_url, _h) =
+            spawn_mock_http_server("200 OK", "text/event-stream", vec![sse.as_bytes().to_vec()])
+                .await;
+        let provider = GeminiProvider::new("gem-key".into(), Some(base_url)).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let req = CompletionRequest {
+            provider: ProviderKind::Gemini,
+            model: "gemini-3-pro".into(),
+            system_prompt: String::new(),
+            messages: vec![Message::new(
+                "s1",
+                Role::User,
+                vec![ContentBlock::Text { text: "weather".into() }],
+            )],
+            tools: vec![],
+            max_tokens: 256,
+            enable_thinking: true,
+            thinking_budget: 2048,
+        };
+        let resp = provider.stream_complete(&req, tx).await.unwrap();
+        assert_eq!(resp.blocks.len(), 3);
+        assert!(matches!(
+            &resp.blocks[1],
+            ContentBlock::ToolUse {
+                name,
+                thought_signature: Some(sig),
+                ..
+            } if name == "get_weather" && sig == "GEM_SIG_FC1"
+        ));
+        assert!(matches!(
+            &resp.blocks[2],
+            ContentBlock::ToolUse {
+                name,
+                thought_signature: None,
+                ..
+            } if name == "get_time"
+        ));
+
+        // Replay back to Gemini 3: signature stays on first functionCall, NOT duplicated on thought
+        // or sibling parallel functionCall.
+        let mut assistant_msg = Message::new("s1", Role::Assistant, resp.blocks);
+        assistant_msg.provider = Some(ProviderKind::Gemini);
+        let contents = GeminiProvider::convert_contents(&[assistant_msg], "gemini-3-pro");
+        assert_eq!(contents.len(), 1);
+        let parts = contents[0]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["functionCall"]["name"], "get_weather");
+        assert_eq!(parts[0]["thoughtSignature"], "GEM_SIG_FC1");
+        assert_eq!(parts[1]["functionCall"]["name"], "get_time");
+        assert!(parts[1].get("thoughtSignature").is_none());
+
+        // Standalone text-turn trailing signature (empty text part carrying thoughtSignature)
+        let sse_text = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"最终结论\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"GEM_TEXT_SIG\"}]}}]}\n\n"
+        );
+        let (base_url2, _h2) = spawn_mock_http_server(
+            "200 OK",
+            "text/event-stream",
+            vec![sse_text.as_bytes().to_vec()],
+        )
+        .await;
+        let provider2 = GeminiProvider::new("gem-key".into(), Some(base_url2)).unwrap();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let resp2 = provider2.stream_complete(&req, tx2).await.unwrap();
+        let mut msg2 = Message::new("s1", Role::Assistant, resp2.blocks);
+        msg2.provider = Some(ProviderKind::Gemini);
+        let contents2 = GeminiProvider::convert_contents(&[msg2], "gemini-3-pro");
+        assert_eq!(contents2[0]["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(contents2[0]["parts"][0]["text"], "最终结论");
+        assert_eq!(contents2[0]["parts"][0]["thoughtSignature"], "GEM_TEXT_SIG");
+    }
+
+    #[test]
+    fn injects_gemini3_dummy_signature_on_cross_provider_tool_calls_and_filters_anthropic_sigs() {
+        let mut claude_turn = Message::new(
+            "s1",
+            Role::Assistant,
+            vec![
+                ContentBlock::Thinking {
+                    thinking: "Claude private reasoning".into(),
+                    signature: Some("ANTHROPIC_SIG_SHOULD_NOT_LEAK".into()),
+                },
+                ContentBlock::ToolUse {
+                    id: "toolu_1".into(),
+                    name: "read_file".into(),
+                    input: json!({"path": "a.rs"}),
+                    thought_signature: None,
+                },
+                ContentBlock::ToolUse {
+                    id: "toolu_2".into(),
+                    name: "read_file".into(),
+                    input: json!({"path": "b.rs"}),
+                    thought_signature: None,
+                },
+            ],
+        );
+        claude_turn.provider = Some(ProviderKind::Anthropic);
+
+        // On Gemini 3+, Anthropic thinking signature is dropped, and dummy bypass signature is
+        // injected ONLY on the first functionCall (matching LiteLLM).
+        let g3 = GeminiProvider::convert_contents(&[claude_turn.clone()], "gemini-3.0-pro");
+        let parts3 = g3[0]["parts"].as_array().unwrap();
+        assert_eq!(parts3.len(), 2);
+        assert_eq!(parts3[0]["functionCall"]["name"], "read_file");
+        assert_eq!(parts3[0]["thoughtSignature"], GEMINI_DUMMY_THOUGHT_SIGNATURE);
+        assert!(parts3[1].get("thoughtSignature").is_none());
+
+        // On Gemini 2.5, NO dummy signature is injected and Anthropic thinking sig is still dropped.
+        let g25 = GeminiProvider::convert_contents(&[claude_turn], "gemini-2.5-pro");
+        let parts25 = g25[0]["parts"].as_array().unwrap();
+        assert_eq!(parts25.len(), 2);
+        assert!(parts25[0].get("thoughtSignature").is_none());
+        assert!(parts25[1].get("thoughtSignature").is_none());
+
+        // Gemini 3+ also enables thinkingConfig when enable_thinking is true.
+        let req3 = CompletionRequest {
+            provider: ProviderKind::Gemini,
+            model: "gemini-3-flash".into(),
+            system_prompt: String::new(),
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 512,
+            enable_thinking: true,
+            thinking_budget: 2048,
+        };
+        let body3 = GeminiProvider::build_request_body(&req3);
+        assert_eq!(body3["generationConfig"]["thinkingConfig"]["includeThoughts"], true);
+        assert_eq!(body3["generationConfig"]["thinkingConfig"]["thinkingBudget"], 2048);
     }
 }

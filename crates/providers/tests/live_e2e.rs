@@ -229,7 +229,7 @@ async fn live_qwen4_max_streaming_thinking_and_multitool_loop() {
             .blocks
             .iter()
             .filter_map(|b| match b {
-                ContentBlock::ToolUse { id, name, input } => {
+                ContentBlock::ToolUse { id, name, input, .. } => {
                     Some((id.clone(), name.clone(), input.clone()))
                 }
                 _ => None,

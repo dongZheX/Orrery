@@ -21,14 +21,25 @@ import {
   Loader2,
   Maximize2,
   MessageSquare,
+  Mic,
   Minimize2,
   Send,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Square,
+  Volume2,
   X,
 } from "lucide-react";
+import {
+  resolveVoiceConfig,
+  speakCompanionText,
+  startVoiceRecording,
+  stopCompanionSpeech,
+  subscribeVoiceSpeaking,
+  type VoiceRecorderHandle,
+} from "../utils/voicePlayer";
 import { api, isTauriRuntime } from "../api";
 import type {
   AgentEvent,
@@ -220,6 +231,75 @@ export function DesktopPetWindow() {
     messageId: string | null;
     rafId: number | null;
   }>({ delta: "", messageId: null, rafId: null });
+
+  const [voiceRecording, setVoiceRecording] = useState(false);
+  const [voiceTranscribing, setVoiceTranscribing] = useState(false);
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const [miniPendingImages, setMiniPendingImages] = useState<
+    { media_type: string; data_base64: string; name: string }[]
+  >([]);
+  const voiceRecorderRef = useRef<VoiceRecorderHandle | null>(null);
+
+  useEffect(() => {
+    return subscribeVoiceSpeaking((id) => setSpeakingId(id));
+  }, []);
+
+  const attachMiniImageFiles = useCallback((files: File[]) => {
+    for (const file of files) {
+      if (!file.type.startsWith("image/")) continue;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || "");
+        const b64 = res.split(",")[1];
+        if (b64) {
+          setMiniPendingImages((prev) => [
+            ...prev,
+            {
+              media_type: file.type,
+              data_base64: b64,
+              name: file.name || `image-${Date.now()}.png`,
+            },
+          ]);
+        }
+      };
+      reader.readAsDataURL(file);
+    }
+  }, []);
+
+  const handleToggleFloatingMic = useCallback(async () => {
+    if (voiceTranscribing) return;
+    const voiceCfg = resolveVoiceConfig(pet.care?.voice);
+    if (voiceRecorderRef.current) {
+      const handle = voiceRecorderRef.current;
+      voiceRecorderRef.current = null;
+      setVoiceRecording(false);
+      setVoiceTranscribing(true);
+      try {
+        const text = await handle.stop();
+        if (text) {
+          setMiniChatInput((prev) =>
+            prev.trim() ? `${prev.trim()} ${text}` : text
+          );
+          chatInputRef.current?.focus();
+        }
+      } catch (err) {
+        console.warn("Floating pet STT failed:", err);
+      } finally {
+        setVoiceTranscribing(false);
+      }
+      return;
+    }
+    try {
+      stopCompanionSpeech();
+      const handle = await startVoiceRecording(voiceCfg, (partial) => {
+        if (partial) setMiniChatInput(partial);
+      });
+      voiceRecorderRef.current = handle;
+      setVoiceRecording(true);
+    } catch (err) {
+      console.warn("Floating pet mic failed:", err);
+    }
+  }, [pet.care?.voice, voiceTranscribing]);
 
   const updateAgentPose = useCallback((next: PetMoodPose | null) => {
     agentPoseRef.current = next;
@@ -1079,20 +1159,27 @@ export function DesktopPetWindow() {
     async (e: FormEvent) => {
       e.preventDefault();
       const prompt = miniChatInput.trim();
-      if (!prompt || sendingAsk) return;
+      const imagesToSend = miniPendingImages;
+      if ((!prompt && imagesToSend.length === 0) || sendingAsk) return;
+      stopCompanionSpeech();
       setSendingAsk(true);
       lastActivityRef.current = Date.now();
       setIsSleepingIdle(false);
       setMiniChatInput("");
+      setMiniPendingImages([]);
       setPanelOpen(false);
       setMiniChatOpen(true);
       miniUserScrolledUpRef.current = false;
 
       const userTurnId = `local-user-${Date.now()}`;
       const streamPlaceholderId = `local-stream-${Date.now() + 1}`;
+      const displayPrompt =
+        imagesToSend.length > 0
+          ? `${prompt}${prompt ? "\n" : ""}[已附带 ${imagesToSend.length} 张图片]`
+          : prompt;
       setMiniTurns((prev) => [
         ...prev.slice(-14),
-        { id: userTurnId, role: "user", text: prompt },
+        { id: userTurnId, role: "user", text: displayPrompt },
         { id: streamPlaceholderId, role: "assistant", text: "", streaming: true },
       ]);
       setMiniStreaming(true);
@@ -1101,7 +1188,11 @@ export function DesktopPetWindow() {
         if (isTauriRuntime()) {
           const returnedSessionId = await api.petQuickAsk(
             prompt,
-            activePersonalSessionIdRef.current ?? pet.personal_session_id
+            activePersonalSessionIdRef.current ?? pet.personal_session_id,
+            imagesToSend.map(({ media_type, data_base64 }) => ({
+              media_type,
+              data_base64,
+            }))
           );
           if (returnedSessionId) {
             activePersonalSessionIdRef.current = returnedSessionId;
@@ -1137,7 +1228,13 @@ export function DesktopPetWindow() {
         window.setTimeout(() => chatInputRef.current?.focus(), 30);
       }
     },
-    [flashOverridePose, miniChatInput, pet.personal_session_id, sendingAsk]
+    [
+      flashOverridePose,
+      miniChatInput,
+      miniPendingImages,
+      pet.personal_session_id,
+      sendingAsk,
+    ]
   );
 
   const handleHidePetWindow = useCallback(() => {
@@ -1401,6 +1498,47 @@ export function DesktopPetWindow() {
                               content={turn.text}
                               isStreaming={Boolean(turn.streaming)}
                             />
+                            {!turn.streaming && (
+                              <div className="flex justify-end mt-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (speakingId === turn.id) {
+                                      stopCompanionSpeech();
+                                    } else {
+                                      void speakCompanionText({
+                                        text: turn.text,
+                                        speakingId: turn.id,
+                                        emotion: pet.emotion,
+                                        voiceConfig: pet.care?.voice,
+                                      }).catch(() => {});
+                                    }
+                                  }}
+                                  className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[9.5px] cursor-pointer transition-colors ${
+                                    speakingId === turn.id
+                                      ? "bg-rose-500/15 text-rose-600 dark:text-rose-300 font-semibold"
+                                      : "text-[var(--text-muted)] hover:text-[#D97757] hover:bg-[var(--bg-hover)]"
+                                  }`}
+                                  title={
+                                    speakingId === turn.id
+                                      ? "点击立即停止朗读"
+                                      : "语音朗读（支持 3D 口型同步）"
+                                  }
+                                >
+                                  {speakingId === turn.id ? (
+                                    <>
+                                      <Square className="w-2.5 h-2.5 fill-current" />
+                                      <span>停止</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Volume2 className="w-2.5 h-2.5" />
+                                      <span>朗读</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            )}
                           </div>
                         ) : turn.streaming ? (
                           <span className="text-[var(--text-muted)] inline-flex items-center gap-1">
@@ -1473,6 +1611,36 @@ export function DesktopPetWindow() {
               </div>
             )}
 
+            {/* Pending pasted image preview strip for floating companion mini-chat */}
+            {miniPendingImages.length > 0 && (
+              <div className="shrink-0 px-2 pt-1.5 flex items-center gap-1.5 flex-wrap border-t border-[var(--border-subtle)]/60 bg-[var(--bg-sidebar)]/50">
+                {miniPendingImages.map((img, idx) => (
+                  <div
+                    key={`${img.name}-${idx}`}
+                    className="relative group w-11 h-11 rounded-lg overflow-hidden border border-[var(--border-subtle)] bg-[var(--bg-card)] shrink-0"
+                  >
+                    <img
+                      src={`data:${img.media_type};base64,${img.data_base64}`}
+                      alt={img.name}
+                      className="w-full h-full object-cover"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setMiniPendingImages((prev) =>
+                          prev.filter((_, i) => i !== idx)
+                        )
+                      }
+                      className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/65 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                      title="移除图片"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
             {/* Always-Visible Sticky Bottom Input Bar (NO "继续追问" button!) */}
             <form
               onSubmit={handleMiniChatSubmit}
@@ -1483,18 +1651,73 @@ export function DesktopPetWindow() {
                 type="text"
                 value={miniChatInput}
                 onChange={(e) => setMiniChatInput(e.target.value)}
+                onPaste={(e) => {
+                  const dt = e.clipboardData;
+                  const extracted: File[] = [];
+                  if (dt?.files && dt.files.length > 0) {
+                    for (const f of Array.from(dt.files)) extracted.push(f);
+                  }
+                  if (extracted.length === 0 && dt?.items) {
+                    for (const item of Array.from(dt.items)) {
+                      if (item.kind === "file") {
+                        const f = item.getAsFile();
+                        if (f) extracted.push(f);
+                      }
+                    }
+                  }
+                  const imgs = extracted.filter((f) =>
+                    f.type.startsWith("image/")
+                  );
+                  if (imgs.length > 0) {
+                    if (!dt.getData("text/plain")) e.preventDefault();
+                    attachMiniImageFiles(imgs);
+                    return;
+                  }
+                  const plainText = dt?.getData("text/plain") ?? "";
+                  if (!plainText && isTauriRuntime()) {
+                    void api
+                      .readClipboardImage()
+                      .then((img) => {
+                        if (!img) return;
+                        setMiniPendingImages((prev) => [...prev, img]);
+                      })
+                      .catch(() => {});
+                  }
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Escape") {
                     setMiniChatOpen(false);
                     setMiniChatExpanded(false);
                   }
                 }}
-                placeholder={`对 ${pet.name} 说点什么… (Enter 发送)`}
+                placeholder={`对 ${pet.name} 说点什么… (支持粘贴图片 · Enter 发送)`}
                 className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] focus:border-[#D97757] text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none select-text transition-colors"
               />
               <button
+                type="button"
+                disabled={voiceTranscribing}
+                onClick={() => void handleToggleFloatingMic()}
+                className={`w-7 h-7 rounded-xl flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                  voiceRecording
+                    ? "bg-rose-500 text-white animate-pulse"
+                    : "border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[#D97757]"
+                }`}
+                title={voiceRecording ? "停止录音并识别" : "语音输入"}
+              >
+                {voiceTranscribing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : voiceRecording ? (
+                  <Square className="w-3 h-3 fill-current" />
+                ) : (
+                  <Mic className="w-3.5 h-3.5" />
+                )}
+              </button>
+              <button
                 type="submit"
-                disabled={!miniChatInput.trim() || sendingAsk}
+                disabled={
+                  (!miniChatInput.trim() && miniPendingImages.length === 0) ||
+                  sendingAsk
+                }
                 className="w-7 h-7 rounded-xl bg-[#D97757] hover:bg-[#C56546] text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer disabled:opacity-40"
                 title="发送消息"
               >

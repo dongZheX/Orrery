@@ -142,6 +142,7 @@ fn estimate_block_tokens(block: &ContentBlock) -> usize {
     match block {
         ContentBlock::Text { text } => estimate_text_tokens(text),
         ContentBlock::Thinking { thinking, .. } => estimate_text_tokens(thinking),
+        ContentBlock::RedactedThinking { data } => (data.len() / 4).max(16),
         ContentBlock::Image { data_base64, .. } => {
             if data_base64.is_some() {
                 IMAGE_TOKEN_ESTIMATE
@@ -595,6 +596,7 @@ mod tests {
                 id: id.into(),
                 name: name.into(),
                 input,
+                thought_signature: None,
             }],
         )
     }
