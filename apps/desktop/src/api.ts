@@ -34,6 +34,7 @@ import type {
   PetSkin,
   PetSpecies,
   PetState,
+  Preset3DAvatar,
   Project,
   ProviderKind,
   ScheduledTask,
@@ -341,6 +342,9 @@ export const api = {
   deleteCustomAvatar: (id: string) =>
     invoke<void>("delete_custom_avatar", { id }),
   openAvatarsFolder: () => invoke<string>("open_avatars_folder"),
+  listPreset3dAvatars: () => invoke<Preset3DAvatar[]>("list_preset_3d_avatars"),
+  installPreset3dAvatar: (presetId: string) =>
+    invoke<CustomAvatarDescriptor>("install_preset_3d_avatar", { presetId }),
   getOrCreatePetSession: () => invoke<Session>("get_or_create_pet_session"),
   togglePetWindow: (show: boolean) =>
     invoke<PetState>("toggle_pet_window", { show }),

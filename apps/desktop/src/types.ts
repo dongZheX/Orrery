@@ -724,6 +724,21 @@ export interface CustomAvatarDescriptor {
   file_size_bytes: number;
 }
 
+export interface Preset3DAvatar {
+  id: string;
+  name: string;
+  gender: "female" | "male";
+  archetype: string;
+  description: string;
+  accent_color: string;
+  size_mb: number;
+  download_url: string;
+  file_name: string;
+  author: string;
+  license: string;
+  installed: boolean;
+}
+
 export interface PetState {
   name: string;
   xp: number;

@@ -3065,6 +3065,195 @@ pub struct CustomAvatarDescriptor {
     pub file_size_bytes: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Preset3DAvatar {
+    pub id: String,
+    pub name: String,
+    /// "female" | "male"
+    pub gender: String,
+    pub archetype: String,
+    pub description: String,
+    pub accent_color: String,
+    pub size_mb: f32,
+    pub download_url: String,
+    pub file_name: String,
+    pub author: String,
+    pub license: String,
+    pub installed: bool,
+}
+
+struct Preset3DAvatarSpec {
+    id: &'static str,
+    name: &'static str,
+    gender: &'static str,
+    archetype: &'static str,
+    description: &'static str,
+    accent_color: &'static str,
+    size_mb: f32,
+    download_url: &'static str,
+    file_name: &'static str,
+    author: &'static str,
+    license: &'static str,
+}
+
+const PRESET_3D_AVATAR_SPECS: &[Preset3DAvatarSpec] = &[
+    Preset3DAvatarSpec {
+        id: "vroid-chinatsu",
+        name: "千夏 · 粉发甜妹",
+        gender: "female",
+        archetype: "元气甜妹",
+        description: "粉发蝴蝶结元气系美少女，表情灵动可爱",
+        accent_color: "#F472B6",
+        size_mb: 20.0,
+        download_url: "https://raw.githubusercontent.com/pixiv/ChatVRM/main/public/AvatarSample_B.vrm",
+        file_name: "AvatarSample_B.vrm",
+        author: "Pixiv VRoid / ChatVRM",
+        license: "CC0 1.0",
+    },
+    Preset3DAvatarSpec {
+        id: "vroid-hoshiri",
+        name: "星璃 · 长发御姐",
+        gender: "female",
+        archetype: "清冷御姐",
+        description: "优雅长发高颜值二次元御姐，气质沉静温柔",
+        accent_color: "#6366F1",
+        size_mb: 14.4,
+        download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/stable/AvatarSample_A.vrm",
+        file_name: "AvatarSample_A.vrm",
+        author: "Pixiv VRoid",
+        license: "CC0 1.0",
+    },
+    Preset3DAvatarSpec {
+        id: "vroid-fumiriya",
+        name: "樱田芙米莉亚 · 学院学姐",
+        gender: "female",
+        archetype: "温柔学姐",
+        description: "经典日系学院风知性学姐，知心陪伴首选",
+        accent_color: "#EC4899",
+        size_mb: 18.4,
+        download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Sakurada_Fumiriya.vrm",
+        file_name: "Sakurada_Fumiriya.vrm",
+        author: "Pixiv VRoid",
+        license: "CC0 1.0",
+    },
+    Preset3DAvatarSpec {
+        id: "vroid-victoria",
+        name: "维多利亚 · 暗黑女王",
+        gender: "female",
+        archetype: "哥特女王",
+        description: "暗黑华丽红眸哥特风大小姐，气场拉满",
+        accent_color: "#9F1239",
+        size_mb: 14.8,
+        download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Victoria_Rubin.vrm",
+        file_name: "Victoria_Rubin.vrm",
+        author: "Pixiv VRoid",
+        license: "CC0 1.0",
+    },
+    Preset3DAvatarSpec {
+        id: "vroid-vita",
+        name: "维塔 · 元气短发",
+        gender: "female",
+        archetype: "活力短发",
+        description: "利落短发明朗系活力少女，元气满满",
+        accent_color: "#F59E0B",
+        size_mb: 13.7,
+        download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Vita.vrm",
+        file_name: "Vita.vrm",
+        author: "Pixiv VRoid",
+        license: "CC0 1.0",
+    },
+    Preset3DAvatarSpec {
+        id: "vroid-vivi",
+        name: "薇薇 · 赛博酷妹",
+        gender: "female",
+        archetype: "赛博潮酷",
+        description: "潮流机能街头风个性少女，甜酷兼备",
+        accent_color: "#06B6D4",
+        size_mb: 17.3,
+        download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Vivi.vrm",
+        file_name: "Vivi.vrm",
+        author: "Pixiv VRoid",
+        license: "CC0 1.0",
+    },
+    Preset3DAvatarSpec {
+        id: "vroid-shibu",
+        name: "千駄谷涩 · 清爽少年",
+        gender: "male",
+        archetype: "温柔少年",
+        description: "阳光清爽白衣日系美少年，温润可靠",
+        accent_color: "#3B82F6",
+        size_mb: 16.3,
+        download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Sendagaya_Shibu.vrm",
+        file_name: "Sendagaya_Shibu.vrm",
+        author: "Pixiv VRoid",
+        license: "CC0 1.0",
+    },
+    Preset3DAvatarSpec {
+        id: "vroid-darkness-shibu",
+        name: "暗夜涩 · 高冷男神",
+        gender: "male",
+        archetype: "暗黑高冷",
+        description: "暗黑系神秘冷峻男神，低沉克制又护短",
+        accent_color: "#6D28D9",
+        size_mb: 19.5,
+        download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Darkness_Shibu.vrm",
+        file_name: "Darkness_Shibu.vrm",
+        author: "Pixiv VRoid",
+        license: "CC0 1.0",
+    },
+    Preset3DAvatarSpec {
+        id: "vroid-shino",
+        name: "千駄谷筱 · 治愈学弟",
+        gender: "male",
+        archetype: "治愈学弟",
+        description: "柔和细腻的邻家治愈系少年，乖巧贴心",
+        accent_color: "#10B981",
+        size_mb: 14.4,
+        download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Sendagaya_Shino.vrm",
+        file_name: "Sendagaya_Shino.vrm",
+        author: "Pixiv VRoid",
+        license: "CC0 1.0",
+    },
+    Preset3DAvatarSpec {
+        id: "vroid-ren",
+        name: "凛 · 潮酷型男",
+        gender: "male",
+        archetype: "街头酷哥",
+        description: "洒脱随性街头风清爽男生，松弛感十足",
+        accent_color: "#0EA5E9",
+        size_mb: 12.5,
+        download_url: "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/stable/AvatarSample_C.vrm",
+        file_name: "AvatarSample_C.vrm",
+        author: "Pixiv VRoid",
+        license: "CC0 1.0",
+    },
+];
+
+pub fn preset_3d_avatar_catalog(avatars_dir: &Path) -> Vec<Preset3DAvatar> {
+    PRESET_3D_AVATAR_SPECS
+        .iter()
+        .map(|spec| {
+            let id = spec.id.to_string();
+            let file_name = spec.file_name.to_string();
+            let installed = avatars_dir.join(&id).join(&file_name).is_file();
+            Preset3DAvatar {
+                id,
+                name: spec.name.to_string(),
+                gender: spec.gender.to_string(),
+                archetype: spec.archetype.to_string(),
+                description: spec.description.to_string(),
+                accent_color: spec.accent_color.to_string(),
+                size_mb: spec.size_mb,
+                download_url: spec.download_url.to_string(),
+                file_name,
+                author: spec.author.to_string(),
+                license: spec.license.to_string(),
+                installed,
+            }
+        })
+        .collect()
+}
+
 fn classify_avatar_extension(path: &Path) -> Option<&'static str> {
     match path
         .extension()
@@ -3800,6 +3989,100 @@ async fn open_avatars_folder(state: State<'_, AppState>) -> Result<String, Strin
             .map_err(err_str)?;
     }
     Ok(path_str)
+}
+
+#[tauri::command]
+fn list_preset_3d_avatars(state: State<'_, AppState>) -> Result<Vec<Preset3DAvatar>, String> {
+    let avatars_dir = state.data_dir.join("avatars");
+    Ok(preset_3d_avatar_catalog(&avatars_dir))
+}
+
+#[tauri::command]
+async fn install_preset_3d_avatar(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    preset_id: String,
+) -> Result<CustomAvatarDescriptor, String> {
+    let avatars_dir = state.data_dir.join("avatars");
+    let trimmed_id = preset_id.trim();
+    let preset = preset_3d_avatar_catalog(&avatars_dir)
+        .into_iter()
+        .find(|item| item.id == trimmed_id)
+        .ok_or_else(|| format!("未找到内置 3D 形象预设: {preset_id}"))?;
+
+    let pack_dir = avatars_dir.join(&preset.id);
+    tokio::fs::create_dir_all(&pack_dir)
+        .await
+        .map_err(err_str)?;
+
+    let target_file = pack_dir.join(&preset.file_name);
+    if !target_file.is_file() {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .user_agent("OrreryDesktop/0.1")
+            .build()
+            .map_err(err_str)?;
+        let resp = client
+            .get(&preset.download_url)
+            .send()
+            .await
+            .map_err(|e| format!("下载 3D 形象模型失败 ({}): {e}", preset.name))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "下载 3D 形象模型失败 ({}): HTTP {}",
+                preset.name,
+                resp.status()
+            ));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("读取 3D 形象模型数据失败 ({}): {e}", preset.name))?;
+        if bytes.len() <= 4096 || !bytes.starts_with(b"glTF") {
+            return Err(format!(
+                "下载的 3D 形象模型校验失败 ({}): 文件大小 {} 字节或缺少 glTF 文件头",
+                preset.name,
+                bytes.len()
+            ));
+        }
+
+        let part_file = target_file.with_extension("vrm.part");
+        if let Err(err) = tokio::fs::write(&part_file, &bytes).await {
+            let _ = tokio::fs::remove_file(&part_file).await;
+            return Err(err_str(err));
+        }
+        if let Err(err) = tokio::fs::rename(&part_file, &target_file).await {
+            let _ = tokio::fs::remove_file(&part_file).await;
+            return Err(err_str(err));
+        }
+    }
+
+    let manifest = AvatarPackManifest {
+        name: preset.name.clone(),
+        kind: "vrm".to_string(),
+        entry_file: preset.file_name.clone(),
+        emotion_files: HashMap::new(),
+        camera_offset_y: 0.0,
+        camera_zoom: 1.0,
+        author: preset.author.clone(),
+        license: preset.license.clone(),
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest).map_err(err_str)?;
+    tokio::fs::write(pack_dir.join("avatar.json"), manifest_json)
+        .await
+        .map_err(err_str)?;
+
+    let (_mounted_dir, base_url) = ensure_avatars_mounted(&state).await?;
+    let slug = preset.id.clone();
+    let descriptor = tauri::async_runtime::spawn_blocking(move || {
+        build_folder_avatar_descriptor(&pack_dir, &slug, &base_url)
+            .ok_or_else(|| "安装完成但未能读取 3D 形象包描述信息".to_string())
+    })
+    .await
+    .map_err(err_str)??;
+
+    let _ = app.emit("custom-avatars-updated", ());
+    Ok(descriptor)
 }
 
 #[tauri::command]
@@ -7108,6 +7391,8 @@ pub fn run() {
             import_custom_avatar,
             delete_custom_avatar,
             open_avatars_folder,
+            list_preset_3d_avatars,
+            install_preset_3d_avatar,
             get_or_create_pet_session,
             set_pet_window_mode,
             toggle_pet_window,
@@ -8626,6 +8911,73 @@ mod tests {
         assert!(!avatars_dir.join("sakura.vrm").exists());
         delete_custom_avatar_in_dir(&avatars_dir, "starlight").expect("delete folder pack");
         assert!(!avatars_dir.join("starlight").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preset_3d_avatar_catalog_covers_male_and_female_archetypes_and_detects_installed() {
+        let root = std::env::temp_dir().join(format!(
+            "orrery-preset-3d-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let avatars_dir = root.join("avatars");
+        std::fs::create_dir_all(&avatars_dir).unwrap();
+
+        let catalog = preset_3d_avatar_catalog(&avatars_dir);
+        assert_eq!(catalog.len(), 10);
+
+        let female_count = catalog.iter().filter(|item| item.gender == "female").count();
+        let male_count = catalog.iter().filter(|item| item.gender == "male").count();
+        assert_eq!(female_count, 6);
+        assert_eq!(male_count, 4);
+
+        let mut unique_ids = HashSet::new();
+        for item in &catalog {
+            assert!(
+                unique_ids.insert(item.id.clone()),
+                "duplicate preset id: {}",
+                item.id
+            );
+            assert!(
+                item.download_url.starts_with("https://"),
+                "expected HTTPS URL for {}: {}",
+                item.id,
+                item.download_url
+            );
+            assert!(
+                url::Url::parse(&item.download_url).is_ok(),
+                "invalid URL for {}: {}",
+                item.id,
+                item.download_url
+            );
+            assert!(item.file_name.ends_with(".vrm"));
+            assert!(!item.name.is_empty());
+            assert!(!item.archetype.is_empty());
+            assert!(!item.description.is_empty());
+            assert!(item.accent_color.starts_with('#'));
+            assert!(item.size_mb > 0.0);
+            assert!(!item.installed);
+        }
+
+        // Simulate installing one female and one male preset
+        let chinatsu_dir = avatars_dir.join("vroid-chinatsu");
+        std::fs::create_dir_all(&chinatsu_dir).unwrap();
+        std::fs::write(chinatsu_dir.join("AvatarSample_B.vrm"), b"glTF-dummy").unwrap();
+
+        let shibu_dir = avatars_dir.join("vroid-shibu");
+        std::fs::create_dir_all(&shibu_dir).unwrap();
+        std::fs::write(shibu_dir.join("Sendagaya_Shibu.vrm"), b"glTF-dummy").unwrap();
+
+        let updated = preset_3d_avatar_catalog(&avatars_dir);
+        let installed_ids: HashSet<String> = updated
+            .iter()
+            .filter(|item| item.installed)
+            .map(|item| item.id.clone())
+            .collect();
+        assert_eq!(installed_ids.len(), 2);
+        assert!(installed_ids.contains("vroid-chinatsu"));
+        assert!(installed_ids.contains("vroid-shibu"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
