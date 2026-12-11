@@ -874,32 +874,48 @@ export function PersonalAgentView({
   );
 
   const handleDeleteCustomAvatar = useCallback(
-    async (avatar: CustomAvatarDescriptor) => {
+    async (avatar: Pick<CustomAvatarDescriptor, "id" | "name">) => {
       if (deletingAvatarId) return;
       if (!isTauriRuntime()) return;
       setDeletingAvatarId(avatar.id);
       try {
         await api.deleteCustomAvatar(avatar.id);
-        await refreshCustomAvatars();
+        await Promise.all([refreshCustomAvatars(), loadPresetAvatars()]);
         if (pet.custom_avatar_id === avatar.id) {
           await runPetInteract(
             { action: "customize", customAvatarId: "" },
             { pop: "已恢复内置形象" }
           );
         }
-        onNotice?.(`已移除自定义形象「${avatar.name}」`);
+        onNotice?.(`已移除形象「${avatar.name}」`);
       } catch (err) {
         onNotice?.(`删除自定义形象失败：${String(err)}`, true);
       } finally {
         setDeletingAvatarId(null);
       }
     },
-    [deletingAvatarId, onNotice, pet.custom_avatar_id, runPetInteract]
+    [
+      deletingAvatarId,
+      loadPresetAvatars,
+      onNotice,
+      pet.custom_avatar_id,
+      runPetInteract,
+    ]
   );
 
   const customAvatarIdSet = useMemo(
     () => new Set(customAvatars.map((a) => a.id)),
     [customAvatars]
+  );
+
+  const presetAvatarIdSet = useMemo(
+    () => new Set(presetAvatars.map((p) => p.id)),
+    [presetAvatars]
+  );
+
+  const userCustomAvatars = useMemo(
+    () => customAvatars.filter((av) => !presetAvatarIdSet.has(av.id)),
+    [customAvatars, presetAvatarIdSet]
   );
 
   const presetCounts = useMemo(() => {
@@ -919,8 +935,15 @@ export function PersonalAgentView({
 
   const handleSwitchPresetAvatar = useCallback(
     async (preset: Preset3DAvatar) => {
+      const syncedSpecies: PetSpecies =
+        preset.gender === "male" ? "anime_prince" : "anime_girl";
+      setSpeciesDraft(syncedSpecies);
       const updated = await runPetInteract(
-        { action: "customize", customAvatarId: preset.id },
+        {
+          action: "customize",
+          species: syncedSpecies,
+          customAvatarId: preset.id,
+        },
         {
           pop: `${preset.name} ✨`,
           pose: "happy",
@@ -945,8 +968,15 @@ export function PersonalAgentView({
       try {
         const installed = await api.installPreset3dAvatar(preset.id);
         await Promise.all([refreshCustomAvatars(), loadPresetAvatars()]);
+        const syncedSpecies: PetSpecies =
+          preset.gender === "male" ? "anime_prince" : "anime_girl";
+        setSpeciesDraft(syncedSpecies);
         const updated = await runPetInteract(
-          { action: "customize", customAvatarId: installed.id },
+          {
+            action: "customize",
+            species: syncedSpecies,
+            customAvatarId: installed.id,
+          },
           {
             pop: `${preset.name} ✨`,
             pose: "happy",
@@ -1845,15 +1875,16 @@ export function PersonalAgentView({
         />
       )}
 
-      {/* LEFT COMPANION STAGE & PERSONA STUDIO COLUMN (docked when wide, slide-over drawer when narrow/workbench open!) */}
-      {stageOpen && (
-        <aside
-          className={`${
-            isOverlayDrawer
-              ? "absolute inset-y-0 left-0 z-30 w-[316px] max-w-[92%] shadow-2xl"
-              : "w-[316px] shrink-0"
-          } h-full flex flex-col border-r border-[var(--border-subtle)]/90 bg-[var(--bg-sidebar)]/96 backdrop-blur-md overflow-hidden`}
-        >
+      {/* LEFT COMPANION STAGE & PERSONA STUDIO COLUMN (kept mounted via CSS hidden so 3D VRM stays warm & pauses RAF instead of reloading) */}
+      <aside
+        className={`${
+          !stageOpen
+            ? "hidden"
+            : isOverlayDrawer
+            ? "absolute inset-y-0 left-0 z-30 w-[316px] max-w-[92%] shadow-2xl flex flex-col"
+            : "w-[316px] shrink-0 flex flex-col"
+        } h-full border-r border-[var(--border-subtle)]/90 bg-[var(--bg-sidebar)]/96 backdrop-blur-md overflow-hidden`}
+      >
           {/* Top 5-Tab Compact Pill Switcher: 陪伴 / 日程 / 关怀 / 记忆手账 / 性格 */}
           <div className="shrink-0 px-2 pt-3 pb-2 border-b border-[var(--border-subtle)]/70">
             <div className="flex items-center gap-0.5 p-0.5 rounded-xl bg-[var(--bg-subtle)]/90">
@@ -1929,9 +1960,14 @@ export function PersonalAgentView({
             </div>
           </div>
 
-          {leftTab === "interact" ? (
-            /* TAB 1: HERO INTERACTIVE PORTRAIT + 8 INTERACTIONS + VITALS & MEMORY */
-            <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3">
+          {/* TAB 1: HERO INTERACTIVE PORTRAIT + 8 INTERACTIONS + VITALS & MEMORY (kept mounted via CSS hidden to avoid tearing down 3D WebGL context) */}
+          <div
+            className={
+              leftTab === "interact"
+                ? "flex-1 min-h-0 overflow-y-auto p-3 space-y-3"
+                : "hidden"
+            }
+          >
               {/* 1. Hero Interactive Portrait Card */}
               <div
                 ref={stageCardRef}
@@ -1994,6 +2030,7 @@ export function PersonalAgentView({
                       pose={effectivePose}
                       size={188}
                       eyeOffset={eyeOffset}
+                      animate={stageOpen && leftTab === "interact"}
                     />
                   </div>
                 </button>
@@ -2189,7 +2226,8 @@ export function PersonalAgentView({
                 </button>
               </div>
             </div>
-          ) : leftTab === "schedule" ? (
+
+          {leftTab === "schedule" ? (
             /* TAB 2: DAILY SCHEDULE (今日日程 · 空日程主动询问 + 准点提醒) */
             <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3">
               {/* 1. Daily Proactive Plan Check-in Card */}
@@ -3667,7 +3705,7 @@ export function PersonalAgentView({
                 )}
               </div>
             </div>
-          ) : (
+          ) : leftTab === "persona" ? (
             /* TAB 4: INLINE 性格 & SYSTEM SETTING DRAWER */
             <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3.5">
               {/* Name Input */}
@@ -3685,38 +3723,37 @@ export function PersonalAgentView({
                 />
               </div>
 
-              {/* 4-Species Switcher */}
+              {/* 5-Species Switcher (immediate switch, consistent with PetSanctuaryModal) */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
-                    形象形态
+                    基础形象 · 5 选 1
                   </span>
                   {pet.custom_avatar_id && (
                     <span className="text-[9.5px] text-[#B95738] dark:text-[#F09A7B]">
-                      点击内置形态可切回 SVG
+                      点击可切回内置形态
                     </span>
                   )}
                 </div>
                 <div className="grid grid-cols-2 gap-1.5">
                   {PET_SPECIES.map((sp) => {
                     const active =
-                      !pet.custom_avatar_id && speciesDraft === sp.id;
+                      !pet.custom_avatar_id &&
+                      (pet.species ?? "anime_girl") === sp.id;
                     return (
                       <button
                         key={sp.id}
                         type="button"
                         onClick={() => {
                           setSpeciesDraft(sp.id);
-                          if (pet.custom_avatar_id) {
-                            void runPetInteract(
-                              {
-                                action: "customize",
-                                species: sp.id,
-                                customAvatarId: "",
-                              },
-                              { pop: sp.label, pose: "happy" }
-                            );
-                          }
+                          void runPetInteract(
+                            {
+                              action: "customize",
+                              species: sp.id,
+                              customAvatarId: "",
+                            },
+                            { pop: sp.label, pose: "happy" }
+                          );
                         }}
                         className={`flex items-center gap-2 p-1.5 rounded-xl border text-left transition-all cursor-pointer ${
                           active
@@ -3725,7 +3762,7 @@ export function PersonalAgentView({
                         }`}
                       >
                         <PetAvatar
-                          pet={pet}
+                          pet={{ ...pet, custom_avatar_id: null }}
                           speciesOverride={sp.id}
                           skinOverride={skinDraft}
                           pose="idle"
@@ -3746,108 +3783,7 @@ export function PersonalAgentView({
                 </div>
               </div>
 
-              {/* Custom 3D / Avatar Pack Importer Card */}
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/90 p-2.5 space-y-2">
-                <div className="flex items-center justify-between gap-1.5">
-                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--text-primary)]">
-                    <Box className="w-3.5 h-3.5 text-[#D97757] shrink-0" />
-                    <span>自定义 3D / 形象包（VRM · Blender GLB · 图片）</span>
-                  </span>
-                </div>
-                <p className="text-[10px] leading-relaxed text-[var(--text-muted)]">
-                  支持直接导入 VRoid Studio / Blender 导出的 .vrm / .glb 3D
-                  美少女模型，或自定义立绘图片（PNG/WebP/GIF）
-                </p>
-
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={importingAvatar}
-                    onClick={() => void handleImportCustomAvatar()}
-                    className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#D97757] hover:bg-[#C66647] text-white text-[10.5px] font-semibold shadow-2xs transition-colors cursor-pointer disabled:opacity-60"
-                  >
-                    {importingAvatar ? (
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                    ) : (
-                      <Upload className="w-3 h-3" />
-                    )}
-                    <span>{importingAvatar ? "导入中…" : "导入 3D / 形象"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleOpenAvatarsFolder()}
-                    className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] hover:border-[#D97757]/45 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer shrink-0"
-                    title="打开本地形象包目录（可放置含 avatar.json 与多表情立绘的文件夹）"
-                  >
-                    <FolderOpen className="w-3 h-3 text-[#D97757]" />
-                    <span>打开形象目录</span>
-                  </button>
-                </div>
-
-                {customAvatars.length > 0 && (
-                  <div className="space-y-1 pt-0.5">
-                    {customAvatars.map((av) => {
-                      const active = pet.custom_avatar_id === av.id;
-                      const badgeLabel =
-                        av.kind === "vrm"
-                          ? "3D VRM"
-                          : av.kind === "glb"
-                          ? "3D GLB"
-                          : "2D 立绘";
-                      return (
-                        <div
-                          key={av.id}
-                          className={`flex items-center gap-1.5 px-2 py-1.5 rounded-xl border transition-all ${
-                            active
-                              ? "border-[var(--accent)] bg-[var(--accent-soft)] shadow-2xs"
-                              : "border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)]"
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => void handleSelectCustomAvatar(av)}
-                            className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
-                          >
-                            <span className="text-[11px] font-medium text-[var(--text-primary)] truncate">
-                              {av.name}
-                            </span>
-                            <span
-                              className={`px-1.5 py-0.2 rounded-full font-code text-[9px] shrink-0 border ${
-                                av.kind === "sprite"
-                                  ? "bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/25"
-                                  : "bg-[#D97757]/12 text-[#B95738] dark:text-[#F09A7B] border-[#D97757]/25"
-                              }`}
-                            >
-                              {badgeLabel}
-                            </span>
-                            {active && (
-                              <Check className="w-3 h-3 text-[var(--accent)] shrink-0 ml-auto" />
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={deletingAvatarId === av.id}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleDeleteCustomAvatar(av);
-                            }}
-                            className="p-1 rounded-lg text-[var(--text-muted)] hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
-                            title={`删除「${av.name}」`}
-                          >
-                            {deletingAvatarId === av.id ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                            ) : (
-                              <Trash2 className="w-3 h-3" />
-                            )}
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Curated 10-Character 3D Male & Female Avatar Gallery */}
+              {/* Curated 10-Character 3D Male & Female Avatar Gallery (Unified, Zero Duplication) */}
               <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/90 p-2.5 space-y-2">
                 <button
                   type="button"
@@ -3856,7 +3792,7 @@ export function PersonalAgentView({
                 >
                   <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-primary)] min-w-0">
                     <Sparkles className="w-3.5 h-3.5 text-[#D97757] shrink-0" />
-                    <span className="truncate">精选 3D 形象库（男女 10 款）</span>
+                    <span className="truncate">精选 3D 伴侣图鉴（男女 10 款）</span>
                   </span>
                   <span className="inline-flex items-center gap-1 text-[var(--text-muted)] group-hover:text-[var(--text-primary)] transition-colors shrink-0">
                     {presetGalleryOpen ? (
@@ -3942,14 +3878,14 @@ export function PersonalAgentView({
                             <div
                               key={preset.id}
                               title={`${preset.name} · ${preset.archetype}（${preset.author} / ${preset.license}）`}
-                              className={`flex items-center gap-2 px-2.5 py-2 rounded-xl border transition-all ${
+                              className={`group flex items-center gap-2 px-2.5 py-2 rounded-xl border transition-all ${
                                 isActive
                                   ? "border-[var(--accent)] bg-[var(--accent-soft)]/70 shadow-2xs"
                                   : "border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-[#D97757]/35"
                               }`}
                             >
                               <div className="min-w-0 flex-1 space-y-0.5">
-                                <div className="flex items-center gap-1.5 min-w-0">
+                                <div className="flex items-center gap-1 min-w-0">
                                   <span
                                     className="w-2.5 h-2.5 rounded-full shrink-0 ring-1 ring-black/10 dark:ring-white/15"
                                     style={{
@@ -3958,6 +3894,15 @@ export function PersonalAgentView({
                                   />
                                   <span className="text-[11px] font-semibold text-[var(--text-primary)] truncate">
                                     {preset.name}
+                                  </span>
+                                  <span
+                                    className={`px-1 py-0.2 rounded-full text-[8.5px] font-medium shrink-0 ${
+                                      preset.gender === "male"
+                                        ? "bg-sky-500/12 text-sky-700 dark:text-sky-300"
+                                        : "bg-rose-500/12 text-rose-700 dark:text-rose-300"
+                                    }`}
+                                  >
+                                    {preset.gender === "male" ? "男" : "女"}
                                   </span>
                                   <span className="px-1.5 py-0.2 rounded-full text-[9px] font-medium shrink-0 border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]">
                                     {preset.archetype}
@@ -3973,52 +3918,180 @@ export function PersonalAgentView({
                                 </div>
                               </div>
 
-                              {isActive ? (
-                                <span className="inline-flex items-center gap-0.5 px-2 py-1 rounded-lg bg-[#D97757]/15 text-[#B95738] dark:text-[#F09A7B] border border-[#D97757]/30 text-[10px] font-semibold shrink-0">
-                                  <Check className="w-2.5 h-2.5" />
-                                  <span>使用中</span>
-                                </span>
-                              ) : isInstalled ? (
-                                <button
-                                  type="button"
-                                  disabled={
-                                    busyAction === "customize" ||
-                                    installingPresetId !== null
-                                  }
-                                  onClick={() =>
-                                    void handleSwitchPresetAvatar(preset)
-                                  }
-                                  className="inline-flex items-center justify-center px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[#D97757]/55 hover:bg-[var(--accent-soft)] hover:text-[#B95738] dark:hover:text-[#F09A7B] text-[10px] font-semibold text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50 shrink-0"
-                                >
-                                  切换
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  disabled={installingPresetId !== null}
-                                  onClick={() =>
-                                    void handleInstallPresetAvatar(preset)
-                                  }
-                                  className="inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg bg-[#D97757] hover:bg-[#C66647] text-white text-[10px] font-semibold shadow-2xs transition-colors cursor-pointer disabled:opacity-60 shrink-0"
-                                >
-                                  {isInstalling ? (
-                                    <>
-                                      <Loader2 className="w-2.5 h-2.5 animate-spin" />
-                                      <span>下载中…</span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Download className="w-2.5 h-2.5" />
-                                      <span>下载启用</span>
-                                    </>
-                                  )}
-                                </button>
-                              )}
+                              <div className="flex items-center gap-1 shrink-0">
+                                {isActive ? (
+                                  <span className="inline-flex items-center gap-0.5 px-2 py-1 rounded-lg bg-[#D97757]/15 text-[#B95738] dark:text-[#F09A7B] border border-[#D97757]/30 text-[10px] font-semibold">
+                                    <Check className="w-2.5 h-2.5" />
+                                    <span>使用中</span>
+                                  </span>
+                                ) : isInstalled ? (
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      busyAction === "customize" ||
+                                      installingPresetId !== null
+                                    }
+                                    onClick={() =>
+                                      void handleSwitchPresetAvatar(preset)
+                                    }
+                                    className="inline-flex items-center justify-center px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[#D97757]/55 hover:bg-[var(--accent-soft)] hover:text-[#B95738] dark:hover:text-[#F09A7B] text-[10px] font-semibold text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
+                                  >
+                                    切换
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={installingPresetId !== null}
+                                    onClick={() =>
+                                      void handleInstallPresetAvatar(preset)
+                                    }
+                                    className="inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg bg-[#D97757] hover:bg-[#C66647] text-white text-[10px] font-semibold shadow-2xs transition-colors cursor-pointer disabled:opacity-60"
+                                  >
+                                    {isInstalling ? (
+                                      <>
+                                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                        <span>下载中…</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Download className="w-2.5 h-2.5" />
+                                        <span>下载启用</span>
+                                      </>
+                                    )}
+                                  </button>
+                                )}
+                                {isInstalled && (
+                                  <button
+                                    type="button"
+                                    disabled={deletingAvatarId === preset.id}
+                                    onClick={() =>
+                                      void handleDeleteCustomAvatar({
+                                        id: preset.id,
+                                        name: preset.name,
+                                      })
+                                    }
+                                    className="p-1 rounded-lg text-[var(--text-muted)] hover:text-red-500 hover:bg-red-500/10 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer disabled:opacity-50"
+                                    title={`移除「${preset.name}」`}
+                                  >
+                                    {deletingAvatarId === preset.id ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <Trash2 className="w-3 h-3" />
+                                    )}
+                                  </button>
+                                )}
+                              </div>
                             </div>
                           );
                         })}
                       </div>
                     )}
+                  </div>
+                )}
+              </div>
+
+              {/* User Custom 3D / Avatar Pack Importer Card (ONLY non-preset user imports) */}
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/90 p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--text-primary)]">
+                    <Box className="w-3.5 h-3.5 text-[#D97757] shrink-0" />
+                    <span>
+                      我的自定义导入
+                      {userCustomAvatars.length > 0
+                        ? `（${userCustomAvatars.length}）`
+                        : ""}
+                    </span>
+                  </span>
+                </div>
+                <p className="text-[10px] leading-relaxed text-[var(--text-muted)]">
+                  支持直接导入 VRoid Studio / Blender 导出的 .vrm / .glb 3D
+                  模型，或自定义立绘图片（PNG/WebP/GIF）
+                </p>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={importingAvatar}
+                    onClick={() => void handleImportCustomAvatar()}
+                    className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#D97757] hover:bg-[#C66647] text-white text-[10.5px] font-semibold shadow-2xs transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {importingAvatar ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Upload className="w-3 h-3" />
+                    )}
+                    <span>{importingAvatar ? "导入中…" : "导入 3D / 形象"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenAvatarsFolder()}
+                    className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] hover:border-[#D97757]/45 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer shrink-0"
+                    title="打开本地形象包目录（可放置含 avatar.json 与多表情立绘的文件夹）"
+                  >
+                    <FolderOpen className="w-3 h-3 text-[#D97757]" />
+                    <span>打开形象目录</span>
+                  </button>
+                </div>
+
+                {userCustomAvatars.length > 0 && (
+                  <div className="space-y-1 pt-0.5">
+                    {userCustomAvatars.map((av) => {
+                      const active = pet.custom_avatar_id === av.id;
+                      const badgeLabel =
+                        av.kind === "vrm"
+                          ? "3D VRM"
+                          : av.kind === "glb"
+                          ? "3D GLB"
+                          : "2D 立绘";
+                      return (
+                        <div
+                          key={av.id}
+                          className={`flex items-center gap-1.5 px-2 py-1.5 rounded-xl border transition-all ${
+                            active
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)] shadow-2xs"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)]"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => void handleSelectCustomAvatar(av)}
+                            className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
+                          >
+                            <span className="text-[11px] font-medium text-[var(--text-primary)] truncate">
+                              {av.name}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.2 rounded-full font-code text-[9px] shrink-0 border ${
+                                av.kind === "sprite"
+                                  ? "bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/25"
+                                  : "bg-[#D97757]/12 text-[#B95738] dark:text-[#F09A7B] border-[#D97757]/25"
+                              }`}
+                            >
+                              {badgeLabel}
+                            </span>
+                            {active && (
+                              <Check className="w-3 h-3 text-[var(--accent)] shrink-0 ml-auto" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingAvatarId === av.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDeleteCustomAvatar(av);
+                            }}
+                            className="p-1 rounded-lg text-[var(--text-muted)] hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                            title={`删除「${av.name}」`}
+                          >
+                            {deletingAvatarId === av.id ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Trash2 className="w-3 h-3" />
+                            )}
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -4163,9 +4236,8 @@ export function PersonalAgentView({
                 </button>
               </div>
             </div>
-          )}
+          ) : null}
         </aside>
-      )}
 
       {/* RIGHT MAIN CONVERSATION COLUMN (wraps real Orrery live chat + composer) */}
       <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">

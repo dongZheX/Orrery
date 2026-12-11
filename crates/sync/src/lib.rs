@@ -592,21 +592,21 @@ impl WebDavSyncEngine {
 
         // 3. Companion PetState bidirectional sync (companion/pet_state.json)
         let pet_url = self.companion_state_url();
-        let local_pet = storage.load_pet_state()?;
-        let final_pet = if let Some(remote_text) = self.download_optional_text(&pet_url).await? {
+        let remote_text_opt = self.download_optional_text(&pet_url).await?;
+        let final_pet = if let Some(remote_text) = remote_text_opt {
             match serde_json::from_str::<PetState>(&remote_text) {
-                Ok(remote_pet) => {
-                    let merged_pet = merge_pet_states(&local_pet, &remote_pet);
-                    storage.save_pet_state(&merged_pet)?;
-                    merged_pet
-                }
+                Ok(remote_pet) => storage.update_pet_state(|local_pet| {
+                    let merged_pet = merge_pet_states(local_pet, &remote_pet);
+                    *local_pet = merged_pet.clone();
+                    Ok(merged_pet)
+                })?,
                 Err(e) => {
                     warn!("Remote companion pet_state JSON invalid ({e}); overwriting with local state");
-                    local_pet
+                    storage.load_pet_state()?
                 }
             }
         } else {
-            local_pet
+            storage.load_pet_state()?
         };
         let pet_payload = serde_json::to_string_pretty(&final_pet)?;
         self.upload_json_text(&pet_url, pet_payload).await?;

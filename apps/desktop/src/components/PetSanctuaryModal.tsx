@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
@@ -471,8 +472,14 @@ export function PetSanctuaryModal({
         await refreshCustomAvatars();
         const refreshed = await api.listPreset3dAvatars();
         setPresetAvatars(refreshed);
+        const syncedSpecies: PetSpecies =
+          preset.gender === "male" ? "anime_prince" : "anime_girl";
         await runAction(
-          { action: "customize", customAvatarId: installed.id },
+          {
+            action: "customize",
+            species: syncedSpecies,
+            customAvatarId: installed.id,
+          },
           {
             pop: `${preset.archetype} ✨`,
             pose: "happy",
@@ -489,7 +496,7 @@ export function PetSanctuaryModal({
   );
 
   const handleDeleteCustomAvatar = useCallback(
-    async (av: CustomAvatarDescriptor) => {
+    async (av: Pick<CustomAvatarDescriptor, "id" | "name">) => {
       if (!isTauriRuntime() || deletingAvatarId) return;
       setDeletingAvatarId(av.id);
       try {
@@ -498,16 +505,29 @@ export function PetSanctuaryModal({
         const refreshed = await api.listPreset3dAvatars().catch(() => []);
         if (refreshed.length > 0) setPresetAvatars(refreshed);
         if (pet.custom_avatar_id === av.id) {
-          onPetChange({ ...pet, custom_avatar_id: null });
+          await runAction(
+            { action: "customize", customAvatarId: "" },
+            { note: `已移除「${av.name}」，已切回内置基础形象` }
+          );
+        } else {
+          flashNote(`已移除形象「${av.name}」`);
         }
-        flashNote(`已移除自定义形象「${av.name}」`);
       } catch (err) {
         flashNote(`移除形象失败：${String(err)}`);
       } finally {
         setDeletingAvatarId(null);
       }
     },
-    [deletingAvatarId, flashNote, onPetChange, pet]
+    [deletingAvatarId, flashNote, pet.custom_avatar_id, runAction]
+  );
+
+  const presetAvatarIdSet = useMemo(
+    () => new Set(presetAvatars.map((p) => p.id)),
+    [presetAvatars]
+  );
+  const userCustomAvatars = useMemo(
+    () => customAvatars.filter((av) => !presetAvatarIdSet.has(av.id)),
+    [customAvatars, presetAvatarIdSet]
   );
 
   const handleOpenAvatarsFolder = useCallback(async () => {
@@ -962,11 +982,11 @@ export function PetSanctuaryModal({
 
           {/* RIGHT COLUMN: Species + Personalities + Skins + Accessories + Evolution Codex + Telemetry */}
           <div className="p-5 space-y-5 md:overflow-y-auto">
-            {/* SECTION 1: Built-In Species Selector (4 Visual Cards; clicking clears custom_avatar_id!) */}
+            {/* SECTION 1: Built-In Species Selector (5 Visual Cards; clicking clears custom_avatar_id!) */}
             <section>
               <div className="flex items-center justify-between mb-2.5">
                 <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
-                  内置基础形态 · 5 选 1
+                  基础形象 · 5 选 1
                 </h3>
                 <span className="text-[11px] text-[var(--text-muted)]">
                   点击即可实时切回内置少女、王子、小狗、小猫或星灵
@@ -1067,14 +1087,187 @@ export function PetSanctuaryModal({
                 </div>
               </div>
 
-              {/* Locally installed custom avatars (including uploaded sprite packs like 有希 + downloaded VRMs) */}
-              {customAvatars.length > 0 && (
+              {/* Curated 10 Male & Female 3D VRM Gallery (Single unified grid, zero duplication) */}
+              {presetAvatars.length > 0 && (
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-[11.5px] font-semibold text-[var(--text-primary)]">
+                      精选 3D 伴侣图鉴（男女 10 款 · 一键切换/下载）
+                    </span>
+                    <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-subtle)] text-[10.5px]">
+                      {(
+                        [
+                          { id: "all", label: `全部 (${presetAvatars.length})` },
+                          {
+                            id: "female",
+                            label: `女生 (${
+                              presetAvatars.filter((p) => p.gender === "female")
+                                .length
+                            })`,
+                          },
+                          {
+                            id: "male",
+                            label: `男生 (${
+                              presetAvatars.filter((p) => p.gender === "male")
+                                .length
+                            })`,
+                          },
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setPresetGenderFilter(tab.id)}
+                          className={`px-2 py-0.5 rounded-md transition-colors cursor-pointer ${
+                            presetGenderFilter === tab.id
+                              ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] font-medium shadow-2xs"
+                              : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {presetAvatars
+                      .filter(
+                        (p) =>
+                          presetGenderFilter === "all" ||
+                          p.gender === presetGenderFilter
+                      )
+                      .map((preset) => {
+                        const isInstalled =
+                          preset.installed ||
+                          customAvatars.some((a) => a.id === preset.id);
+                        const isActive = pet.custom_avatar_id === preset.id;
+                        const isInstalling = installingPresetId === preset.id;
+                        const syncedSpecies: PetSpecies =
+                          preset.gender === "male"
+                            ? "anime_prince"
+                            : "anime_girl";
+                        return (
+                          <div
+                            key={preset.id}
+                            className={`group flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border transition-colors ${
+                              isActive
+                                ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
+                            }`}
+                          >
+                            <div className="flex items-start gap-2 min-w-0">
+                              <span
+                                className="w-2.5 h-2.5 rounded-full mt-1 shrink-0"
+                                style={{ backgroundColor: preset.accent_color }}
+                              />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="text-[11.5px] font-semibold truncate">
+                                    {preset.name}
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.2 rounded-full text-[9px] font-medium ${
+                                      preset.gender === "male"
+                                        ? "bg-sky-500/12 text-sky-700 dark:text-sky-300"
+                                        : "bg-rose-500/12 text-rose-700 dark:text-rose-300"
+                                    }`}
+                                  >
+                                    {preset.gender === "male" ? "男生" : "女生"}
+                                  </span>
+                                  <span className="px-1.5 py-0.2 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[9.5px]">
+                                    {preset.archetype}
+                                  </span>
+                                </div>
+                                <div className="text-[10px] text-[var(--text-muted)] truncate mt-0.5">
+                                  {preset.description} ·{" "}
+                                  {preset.size_mb.toFixed(1)} MB
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {isActive ? (
+                                <span className="px-2 py-1 rounded-lg bg-[var(--accent)]/15 text-[var(--accent)] text-[10.5px] font-medium">
+                                  使用中
+                                </span>
+                              ) : isInstalled ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void runAction(
+                                      {
+                                        action: "customize",
+                                        species: syncedSpecies,
+                                        customAvatarId: preset.id,
+                                      },
+                                      {
+                                        pop: preset.archetype,
+                                        pose: "happy",
+                                        note: `已切换至「${preset.name}」`,
+                                      }
+                                    )
+                                  }
+                                  className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--accent-soft)] hover:border-[var(--accent)]/40 text-[10.5px] font-medium cursor-pointer"
+                                >
+                                  切换
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={installingPresetId !== null}
+                                  onClick={() =>
+                                    void handleInstallPresetAvatar(preset)
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--accent)] hover:opacity-90 text-white text-[10.5px] font-medium cursor-pointer disabled:opacity-50"
+                                >
+                                  {isInstalling ? (
+                                    <>
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                      <span>下载中</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Download className="w-3 h-3" />
+                                      <span>下载启用</span>
+                                    </>
+                                  )}
+                                </button>
+                              )}
+                              {isInstalled && (
+                                <button
+                                  type="button"
+                                  disabled={deletingAvatarId === preset.id}
+                                  onClick={() =>
+                                    void handleDeleteCustomAvatar({
+                                      id: preset.id,
+                                      name: preset.name,
+                                    })
+                                  }
+                                  className="p-1 rounded-md text-[var(--text-muted)] hover:text-red-500 hover:bg-red-500/10 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer disabled:opacity-50"
+                                  title={`移除已下载的「${preset.name}」`}
+                                >
+                                  {deletingAvatarId === preset.id ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
+
+              {/* User-imported custom avatars ONLY (excludes curated presets above to avoid duplicate cards) */}
+              {userCustomAvatars.length > 0 && (
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-medium text-[var(--text-secondary)]">
-                    已安装形象（{customAvatars.length}）
+                    我的自定义导入（{userCustomAvatars.length}）
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                    {customAvatars.map((av) => {
+                    {userCustomAvatars.map((av) => {
                       const active = pet.custom_avatar_id === av.id;
                       const kindBadge =
                         av.kind === "vrm"
@@ -1143,143 +1336,6 @@ export function PetSanctuaryModal({
                         </div>
                       );
                     })}
-                  </div>
-                </div>
-              )}
-
-              {/* Curated 10 Male & Female 3D VRM Gallery */}
-              {presetAvatars.length > 0 && (
-                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-3 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <span className="text-[11.5px] font-semibold text-[var(--text-primary)]">
-                      精选 3D 伴侣图鉴（男女 10 款 · 一键下载启用）
-                    </span>
-                    <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-subtle)] text-[10.5px]">
-                      {(
-                        [
-                          { id: "all", label: `全部 (${presetAvatars.length})` },
-                          {
-                            id: "female",
-                            label: `女生 (${
-                              presetAvatars.filter((p) => p.gender === "female")
-                                .length
-                            })`,
-                          },
-                          {
-                            id: "male",
-                            label: `男生 (${
-                              presetAvatars.filter((p) => p.gender === "male")
-                                .length
-                            })`,
-                          },
-                        ] as const
-                      ).map((tab) => (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          onClick={() => setPresetGenderFilter(tab.id)}
-                          className={`px-2 py-0.5 rounded-md transition-colors cursor-pointer ${
-                            presetGenderFilter === tab.id
-                              ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] font-medium shadow-2xs"
-                              : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                          }`}
-                        >
-                          {tab.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {presetAvatars
-                      .filter(
-                        (p) =>
-                          presetGenderFilter === "all" ||
-                          p.gender === presetGenderFilter
-                      )
-                      .map((preset) => {
-                        const isInstalled =
-                          preset.installed ||
-                          customAvatars.some((a) => a.id === preset.id);
-                        const isActive = pet.custom_avatar_id === preset.id;
-                        const isInstalling = installingPresetId === preset.id;
-                        return (
-                          <div
-                            key={preset.id}
-                            className={`flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl border transition-colors ${
-                              isActive
-                                ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-                                : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
-                            }`}
-                          >
-                            <div className="flex items-start gap-2 min-w-0">
-                              <span
-                                className="w-2.5 h-2.5 rounded-full mt-1 shrink-0"
-                                style={{ backgroundColor: preset.accent_color }}
-                              />
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span className="text-[11.5px] font-semibold truncate">
-                                    {preset.name}
-                                  </span>
-                                  <span className="px-1.5 py-0.2 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[9.5px]">
-                                    {preset.archetype}
-                                  </span>
-                                </div>
-                                <div className="text-[10px] text-[var(--text-muted)] truncate mt-0.5">
-                                  {preset.description} ·{" "}
-                                  {preset.size_mb.toFixed(1)} MB
-                                </div>
-                              </div>
-                            </div>
-                            {isActive ? (
-                              <span className="px-2 py-1 rounded-lg bg-[var(--accent)]/15 text-[var(--accent)] text-[10.5px] font-medium shrink-0">
-                                使用中
-                              </span>
-                            ) : isInstalled ? (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void runAction(
-                                    {
-                                      action: "customize",
-                                      customAvatarId: preset.id,
-                                    },
-                                    {
-                                      pop: preset.archetype,
-                                      pose: "happy",
-                                      note: `已切换至「${preset.name}」`,
-                                    }
-                                  )
-                                }
-                                className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--accent-soft)] hover:border-[var(--accent)]/40 text-[10.5px] font-medium cursor-pointer shrink-0"
-                              >
-                                切换
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={installingPresetId !== null}
-                                onClick={() =>
-                                  void handleInstallPresetAvatar(preset)
-                                }
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--accent)] hover:opacity-90 text-white text-[10.5px] font-medium cursor-pointer disabled:opacity-50 shrink-0"
-                              >
-                                {isInstalling ? (
-                                  <>
-                                    <Loader2 className="w-3 h-3 animate-spin" />
-                                    <span>下载中</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Download className="w-3 h-3" />
-                                    <span>下载启用</span>
-                                  </>
-                                )}
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
                   </div>
                 </div>
               )}
@@ -1452,7 +1508,7 @@ export function PetSanctuaryModal({
                     >
                       <div className="relative">
                         <PetAvatar
-                          pet={pet}
+                          pet={{ ...pet, custom_avatar_id: null }}
                           skinOverride={s.id}
                           pose="idle"
                           size={44}

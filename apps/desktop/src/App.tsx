@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
@@ -1846,15 +1846,10 @@ export function App() {
   };
 
   const handleCreateChatInFolder = async (folderId: string) => {
-    const prevIds = new Set(sessions.map((s) => s.id));
-    await createNewChat();
-    setSessions((latest) => {
-      const created = latest.find((s) => !prevIds.has(s.id));
-      if (created) {
-        assignSessionToFolder(created.id, folderId);
-      }
-      return latest;
-    });
+    const created = await createNewChat();
+    if (created) {
+      assignSessionToFolder(created.id, folderId);
+    }
   };
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -1903,7 +1898,13 @@ export function App() {
     Record<string, "up" | "down" | undefined>
   >({});
 
-  const [streaming, setStreaming] = useState<StreamingState | null>(null);
+  const [streamingBySession, setStreamingBySession] = useState<
+    Record<string, StreamingState>
+  >({});
+  const streamingBySessionRef = useRef<Record<string, StreamingState>>({});
+  const streaming = activeSessionId
+    ? streamingBySession[activeSessionId] ?? null
+    : null;
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [lastUserPrompt, setLastUserPrompt] = useState<string>("");
   const [shareMenuOpen, setShareMenuOpen] = useState(false);
@@ -2006,12 +2007,18 @@ export function App() {
   const proactiveBannerTimerRef = useRef<number | null>(null);
   const justCreatedSessionIdRef = useRef<string | null>(null);
   const userScrolledUpRef = useRef(false);
+  const prevScrollTopRef = useRef(0);
   const stopFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const steerToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const trajectoryDrawerOpenRef = useRef(false);
   const pendingArtifactIdRef = useRef<string | null>(null);
   const browserMessagesRef = useRef<Map<string, Message[]>>(new Map());
   const createNewChatRef = useRef<() => void>(() => {});
+  const artifactsRef = useRef<Artifact[]>(artifacts);
+  artifactsRef.current = artifacts;
+  const handleSendRef = useRef<
+    (overrideText?: string, overrideSessionId?: string) => Promise<void>
+  >(async () => {});
 
   useEffect(() => {
     navViewRef.current = navView;
@@ -2114,12 +2121,49 @@ export function App() {
     setTrajectory([]);
   };
 
+  const updateSessionStreaming = useCallback(
+    (
+      sid: string,
+      updater:
+        | StreamingState
+        | null
+        | ((prev: StreamingState | null) => StreamingState | null)
+    ) => {
+      const prevRefVal = streamingBySessionRef.current[sid] ?? null;
+      const nextRefVal =
+        typeof updater === "function" ? updater(prevRefVal) : updater;
+      if (nextRefVal !== prevRefVal) {
+        if (nextRefVal === null) {
+          const nextRefMap = { ...streamingBySessionRef.current };
+          delete nextRefMap[sid];
+          streamingBySessionRef.current = nextRefMap;
+        } else {
+          streamingBySessionRef.current = {
+            ...streamingBySessionRef.current,
+            [sid]: nextRefVal,
+          };
+        }
+      }
+      setStreamingBySession((prevMap) => {
+        const prev = prevMap[sid] ?? null;
+        const next = typeof updater === "function" ? updater(prev) : updater;
+        if (next === prev) return prevMap;
+        if (next === null) {
+          if (!(sid in prevMap)) return prevMap;
+          const nextMap = { ...prevMap };
+          delete nextMap[sid];
+          return nextMap;
+        }
+        return { ...prevMap, [sid]: next };
+      });
+    },
+    []
+  );
+
   const deltaBufferRef = useRef<{
-    sessionId: string | null;
-    text: string;
-    thinking: string;
+    bySession: Record<string, { text: string; thinking: string }>;
     rafId: number | null;
-  }>({ sessionId: null, text: "", thinking: "", rafId: null });
+  }>({ bySession: {}, rafId: null });
 
   const flushDeltaBuffer = useCallback(() => {
     const buf = deltaBufferRef.current;
@@ -2127,32 +2171,113 @@ export function App() {
       cancelAnimationFrame(buf.rafId);
       buf.rafId = null;
     }
-    if (!buf.text && !buf.thinking) {
-      buf.sessionId = null;
-      return;
+    const pending = buf.bySession;
+    const sids = Object.keys(pending);
+    if (sids.length === 0) return;
+    buf.bySession = {};
+
+    const nextRefMap = { ...streamingBySessionRef.current };
+    let refChanged = false;
+    for (const sid of sids) {
+      const chunk = pending[sid];
+      const cur = nextRefMap[sid];
+      if (!cur || (!chunk.text && !chunk.thinking)) continue;
+      nextRefMap[sid] = {
+        ...cur,
+        text: chunk.text ? cur.text + chunk.text : cur.text,
+        thinking: chunk.thinking ? cur.thinking + chunk.thinking : cur.thinking,
+      };
+      refChanged = true;
     }
-    const textChunk = buf.text;
-    const thinkingChunk = buf.thinking;
-    const bufSid = buf.sessionId;
-    buf.text = "";
-    buf.thinking = "";
-    buf.sessionId = null;
-    if (bufSid && bufSid !== activeSessionIdRef.current) return;
-    setStreaming((prev) =>
-      prev
-        ? {
-            ...prev,
-            text: textChunk ? prev.text + textChunk : prev.text,
-            thinking: thinkingChunk
-              ? prev.thinking + thinkingChunk
-              : prev.thinking,
-          }
-        : prev
-    );
+    if (refChanged) {
+      streamingBySessionRef.current = nextRefMap;
+    }
+
+    setStreamingBySession((prevMap) => {
+      let changed = false;
+      const nextMap = { ...prevMap };
+      for (const sid of sids) {
+        const chunk = pending[sid];
+        const cur = nextMap[sid];
+        if (!cur || (!chunk.text && !chunk.thinking)) continue;
+        nextMap[sid] = {
+          ...cur,
+          text: chunk.text ? cur.text + chunk.text : cur.text,
+          thinking: chunk.thinking
+            ? cur.thinking + chunk.thinking
+            : cur.thinking,
+        };
+        changed = true;
+      }
+      return changed ? nextMap : prevMap;
+    });
+  }, []);
+
+  const toolProgressBufferRef = useRef<{
+    bySession: Record<
+      string,
+      {
+        id: string;
+        name: string;
+        bytes: number;
+        lines: number;
+        targetLabel?: string | null;
+        previewTail?: string | null;
+      }
+    >;
+    timerId: ReturnType<typeof setTimeout> | null;
+    lastFlushAt: number;
+  }>({ bySession: {}, timerId: null, lastFlushAt: 0 });
+
+  const flushToolProgressBuffer = useCallback(() => {
+    const tpBuf = toolProgressBufferRef.current;
+    if (tpBuf.timerId !== null) {
+      clearTimeout(tpBuf.timerId);
+      tpBuf.timerId = null;
+    }
+    const pending = tpBuf.bySession;
+    const sids = Object.keys(pending);
+    if (sids.length === 0) return;
+    tpBuf.bySession = {};
+    tpBuf.lastFlushAt = Date.now();
+
+    const applyUpdates = (
+      prevMap: Record<string, StreamingState>
+    ): Record<string, StreamingState> => {
+      let changed = false;
+      const nextMap = { ...prevMap };
+      for (const sid of sids) {
+        const cur = nextMap[sid];
+        const p = pending[sid];
+        if (!cur || !p) continue;
+        const isFirstForTool = cur.toolProgress?.id !== p.id;
+        nextMap[sid] = {
+          ...cur,
+          toolProgress: {
+            id: p.id,
+            name: p.name,
+            bytes: p.bytes,
+            lines: p.lines,
+            targetLabel: p.targetLabel ?? cur.toolProgress?.targetLabel ?? null,
+            previewTail: p.previewTail ?? cur.toolProgress?.previewTail ?? null,
+            focusCount: isFirstForTool ? 0 : cur.toolProgress?.focusCount ?? 0,
+          },
+        };
+        changed = true;
+      }
+      return changed ? nextMap : prevMap;
+    };
+
+    streamingBySessionRef.current = applyUpdates(streamingBySessionRef.current);
+    setStreamingBySession(applyUpdates);
   }, []);
 
   const selectSession = (id: string | null) => {
     flushDeltaBuffer();
+    if (stopFallbackTimerRef.current) {
+      clearTimeout(stopFallbackTimerRef.current);
+      stopFallbackTimerRef.current = null;
+    }
     activeSessionIdRef.current = id;
     setActiveSessionId(id);
   };
@@ -2411,6 +2536,10 @@ export function App() {
   // Load messages & artifacts on session change
   useEffect(() => {
     flushDeltaBuffer();
+    if (stopFallbackTimerRef.current) {
+      clearTimeout(stopFallbackTimerRef.current);
+      stopFallbackTimerRef.current = null;
+    }
     activeSessionIdRef.current = activeSessionId;
     if (
       activeSessionId &&
@@ -2429,11 +2558,11 @@ export function App() {
       setMessages(browserMessagesRef.current.get(activeSessionId) ?? []);
       return;
     }
-    setStreaming(null);
     setErrorBanner(null);
     setChecklist([]);
     setPendingApproval(null);
     userScrolledUpRef.current = false;
+    prevScrollTopRef.current = 0;
     (async () => {
       try {
         const [msgs, arts] = await Promise.all([
@@ -2622,9 +2751,27 @@ export function App() {
             ? prev
             : { ...prev, personal_session_id: sid }
         );
-        selectSession(sid);
-        setNavView("personal_agent");
-        showSteerNotice("已同步桌面伴侣对话 ✨");
+        if (activeSessionIdRef.current === sid) {
+          api
+            .listMessages(sid)
+            .then((fresh) => {
+              if (activeSessionIdRef.current === sid) {
+                setMessages(fresh);
+              }
+            })
+            .catch(() => {});
+          showSteerNotice("已同步桌面伴侣对话 ✨");
+        }
+      }
+    );
+    const unlistenApprovalResolved = listen<{ approval_id?: string }>(
+      "approval-resolved",
+      (ev) => {
+        const resolvedId = ev.payload?.approval_id;
+        if (!resolvedId) return;
+        setPendingApproval((prev) =>
+          prev?.approval_id === resolvedId ? null : prev
+        );
       }
     );
     const unlistenOpenPersonal = listen<{ session_id: string }>(
@@ -2725,13 +2872,14 @@ export function App() {
     return () => {
       unlistenPetState.then((u) => u());
       unlistenPetQuickAsk.then((u) => u());
+      unlistenApprovalResolved.then((u) => u());
       unlistenOpenPersonal.then((u) => u());
       unlistenProactive.then((u) => u());
       unlistenMaintenance.then((u) => u());
     };
   }, [appendProactiveMessage, openPersonalAgentStudio]);
 
-  // Single persistent UAEP stream subscription (uses activeSessionIdRef so first-message events never drop)
+  // Single persistent UAEP stream subscription (per-session streaming map preserves live deltas across session switches)
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const unlistenPromise = listen<AgentEvent>("agent-event", (ev) => {
@@ -2745,20 +2893,22 @@ export function App() {
         return;
       }
 
-      const currentSid = activeSessionIdRef.current;
-      if ("session_id" in e && e.session_id !== currentSid) {
-        return;
-      }
+      const evSid = "session_id" in e ? e.session_id : activeSessionIdRef.current;
+      const isCurrent = Boolean(evSid && evSid === activeSessionIdRef.current);
 
       switch (e.type) {
-        case "message_start":
+        case "message_start": {
+          if (!evSid) break;
           flushDeltaBuffer();
-          if (stopFallbackTimerRef.current) {
+          delete toolProgressBufferRef.current.bySession[evSid];
+          if (isCurrent && stopFallbackTimerRef.current) {
             clearTimeout(stopFallbackTimerRef.current);
             stopFallbackTimerRef.current = null;
           }
-          setErrorBanner(null);
-          setStreaming((prev) => ({
+          if (isCurrent) {
+            setErrorBanner(null);
+          }
+          updateSessionStreaming(evSid, (prev) => ({
             messageId: e.message_id,
             provider: e.provider,
             model: e.model,
@@ -2769,8 +2919,10 @@ export function App() {
             tools: [],
           }));
           break;
+        }
         case "harness_status":
-          setStreaming((prev) =>
+          if (!evSid) break;
+          updateSessionStreaming(evSid, (prev) =>
             prev
               ? {
                   ...prev,
@@ -2783,48 +2935,47 @@ export function App() {
                 }
               : prev
           );
-          setTrajectory((prev) => {
-            const nextSeq = (prev[prev.length - 1]?.seq ?? 0) + 1;
-            return [
-              ...prev.slice(-59),
-              {
-                seq: nextSeq,
-                session_id: e.session_id,
-                turn: e.turn,
-                step: e.step,
-                kind: e.kind,
-                summary: e.summary,
-                meta: {},
-                timestamp: new Date().toISOString(),
-              },
-            ];
-          });
+          if (isCurrent) {
+            setTrajectory((prev) => {
+              const nextSeq = (prev[prev.length - 1]?.seq ?? 0) + 1;
+              return [
+                ...prev.slice(-59),
+                {
+                  seq: nextSeq,
+                  session_id: e.session_id,
+                  turn: e.turn,
+                  step: e.step,
+                  kind: e.kind,
+                  summary: e.summary,
+                  meta: {},
+                  timestamp: new Date().toISOString(),
+                },
+              ];
+            });
+          }
           break;
         case "text_delta": {
+          if (!evSid) break;
           const buf = deltaBufferRef.current;
-          if (buf.sessionId !== null && buf.sessionId !== currentSid) {
-            flushDeltaBuffer();
-          }
-          buf.sessionId = currentSid;
-          buf.text += e.delta;
+          const entry = buf.bySession[evSid] ?? (buf.bySession[evSid] = { text: "", thinking: "" });
+          entry.text += e.delta;
           if (buf.rafId === null) {
             buf.rafId = requestAnimationFrame(flushDeltaBuffer);
           }
           break;
         }
         case "thinking_delta": {
+          if (!evSid) break;
           const buf = deltaBufferRef.current;
-          if (buf.sessionId !== null && buf.sessionId !== currentSid) {
-            flushDeltaBuffer();
-          }
-          buf.sessionId = currentSid;
-          buf.thinking += e.delta;
+          const entry = buf.bySession[evSid] ?? (buf.bySession[evSid] = { text: "", thinking: "" });
+          entry.thinking += e.delta;
           if (buf.rafId === null) {
             buf.rafId = requestAnimationFrame(flushDeltaBuffer);
           }
           break;
         }
         case "tool_call_progress": {
+          if (!evSid) break;
           const isVisualWork =
             e.name === "artifact_upsert" ||
             e.name === "office_create_docx" ||
@@ -2840,32 +2991,49 @@ export function App() {
             e.name.startsWith("whiteboard") ||
             e.name === "workspace_write_file" ||
             e.name === "workspace_edit_file";
-          setStreaming((prev) => {
-            if (!prev) return prev;
-            const isFirstProgressForTool = prev.toolProgress?.id !== e.tool_use_id;
-            if (isVisualWork && isFirstProgressForTool) {
-              queueMicrotask(() => setWorkbenchOpen(true));
-            }
-            return {
-              ...prev,
-              toolProgress: {
-                id: e.tool_use_id,
-                name: e.name,
-                bytes: e.bytes,
-                lines: e.lines,
-                targetLabel: e.target_label ?? prev.toolProgress?.targetLabel ?? null,
-                previewTail: e.preview_tail ?? prev.toolProgress?.previewTail ?? null,
-                focusCount: isFirstProgressForTool
-                  ? 0
-                  : prev.toolProgress?.focusCount ?? 0,
-              },
-            };
-          });
+          const tpBuf = toolProgressBufferRef.current;
+          const prevQueued = tpBuf.bySession[evSid];
+          const prevState = streamingBySessionRef.current[evSid];
+          const isFirstProgressForTool =
+            prevState?.toolProgress?.id !== e.tool_use_id &&
+            prevQueued?.id !== e.tool_use_id;
+          if (isCurrent && isVisualWork && isFirstProgressForTool) {
+            setWorkbenchOpen(true);
+          }
+          tpBuf.bySession[evSid] = {
+            id: e.tool_use_id,
+            name: e.name,
+            bytes: e.bytes,
+            lines: e.lines,
+            targetLabel:
+              e.target_label ??
+              (prevQueued?.id === e.tool_use_id ? prevQueued.targetLabel : null) ??
+              (prevState?.toolProgress?.id === e.tool_use_id
+                ? prevState.toolProgress.targetLabel
+                : null),
+            previewTail:
+              e.preview_tail ??
+              (prevQueued?.id === e.tool_use_id ? prevQueued.previewTail : null) ??
+              (prevState?.toolProgress?.id === e.tool_use_id
+                ? prevState.toolProgress.previewTail
+                : null),
+          };
+          const elapsedMs = Date.now() - tpBuf.lastFlushAt;
+          if (isFirstProgressForTool || elapsedMs >= 80) {
+            flushToolProgressBuffer();
+          } else if (tpBuf.timerId === null) {
+            tpBuf.timerId = setTimeout(
+              flushToolProgressBuffer,
+              Math.max(16, 80 - elapsedMs)
+            );
+          }
           break;
         }
         case "tool_call_start":
+          if (!evSid) break;
           flushDeltaBuffer();
-          setStreaming((prev) =>
+          delete toolProgressBufferRef.current.bySession[evSid];
+          updateSessionStreaming(evSid, (prev) =>
             prev
               ? {
                   ...prev,
@@ -2879,8 +3047,9 @@ export function App() {
           );
           break;
         case "tool_call_result":
+          if (!evSid) break;
           flushDeltaBuffer();
-          setStreaming((prev) =>
+          updateSessionStreaming(evSid, (prev) =>
             prev
               ? {
                   ...prev,
@@ -2897,6 +3066,13 @@ export function App() {
                 }
               : prev
           );
+          if (isCurrent) {
+            setPendingApproval((prev) =>
+              prev && prev.session_id === evSid && prev.tool_name === e.name
+                ? null
+                : prev
+            );
+          }
           if (
             !e.is_error &&
             isTauriRuntime() &&
@@ -2910,76 +3086,88 @@ export function App() {
           }
           break;
         case "approval_required":
-          setPendingApproval({
-            approval_id: e.approval_id,
-            session_id: e.session_id,
-            tool_name: e.tool_name,
-            summary: e.summary,
-            details: e.details,
-            diff: e.diff,
-          });
+          if (isCurrent) {
+            setPendingApproval({
+              approval_id: e.approval_id,
+              session_id: e.session_id,
+              tool_name: e.tool_name,
+              summary: e.summary,
+              details: e.details,
+              diff: e.diff,
+            });
+          }
           break;
         case "browser_update":
-          if (e.url) setPendingBrowserUrl(e.url);
-          setActiveArtifactId(`browser-${e.session_id}`);
-          setArtifactSelectNonce((n) => n + 1);
-          setBrowserForceNativeNonce((n) => n + 1);
-          setWorkbenchOpen(true);
+          if (isCurrent) {
+            if (e.url) setPendingBrowserUrl(e.url);
+            setActiveArtifactId(`browser-${e.session_id}`);
+            setArtifactSelectNonce((n) => n + 1);
+            setBrowserForceNativeNonce((n) => n + 1);
+            setWorkbenchOpen(true);
+          }
           break;
         case "artifact_upsert":
-          setArtifacts((prev) => {
-            const exists = prev.some((a) => a.id === e.artifact.id);
-            return exists
-              ? prev.map((a) => (a.id === e.artifact.id ? e.artifact : a))
-              : [e.artifact, ...prev];
-          });
           setAllArtifacts((prev) => {
             const exists = prev.some((a) => a.id === e.artifact.id);
             return exists
               ? prev.map((a) => (a.id === e.artifact.id ? e.artifact : a))
               : [e.artifact, ...prev];
           });
-          setActiveArtifactId(e.artifact.id);
-          if (e.artifact.kind === "browser") {
-            setArtifactSelectNonce((n) => n + 1);
+          if (isCurrent) {
+            setArtifacts((prev) => {
+              const exists = prev.some((a) => a.id === e.artifact.id);
+              return exists
+                ? prev.map((a) => (a.id === e.artifact.id ? e.artifact : a))
+                : [e.artifact, ...prev];
+            });
+            setActiveArtifactId(e.artifact.id);
+            if (e.artifact.kind === "browser") {
+              setArtifactSelectNonce((n) => n + 1);
+            }
+            setWorkbenchOpen(true);
           }
-          setWorkbenchOpen(true);
           break;
         case "checklist_update":
-          setChecklist(e.items);
+          if (isCurrent) {
+            setChecklist(e.items);
+          }
           break;
         case "message_done": {
+          if (!evSid) break;
           flushDeltaBuffer();
-          if (stopFallbackTimerRef.current) {
+          delete toolProgressBufferRef.current.bySession[evSid];
+          if (isCurrent && stopFallbackTimerRef.current) {
             clearTimeout(stopFallbackTimerRef.current);
             stopFallbackTimerRef.current = null;
           }
           const doneMsgId = e.message_id;
-          const sid = activeSessionIdRef.current;
-          if (sid) {
+          const clearDoneStream = () =>
+            updateSessionStreaming(evSid, (prev) =>
+              prev && (prev.messageId === doneMsgId || prev.messageId === "__pending__")
+                ? null
+                : prev
+            );
+          if (isCurrent) {
+            setPendingApproval((prev) =>
+              prev?.session_id === evSid ? null : prev
+            );
             api
-              .listMessages(sid)
+              .listMessages(evSid)
               .then((fresh) => {
-                if (activeSessionIdRef.current === sid) {
+                if (activeSessionIdRef.current === evSid) {
                   setMessages(fresh);
-                  setStreaming((prev) =>
-                    prev && prev.messageId === doneMsgId ? null : prev
-                  );
                 }
+                clearDoneStream();
               })
               .catch((err) => {
                 console.error("Failed to refresh messages after turn:", err);
-                if (activeSessionIdRef.current === sid) {
-                  setStreaming((prev) =>
-                    prev && prev.messageId === doneMsgId ? null : prev
-                  );
-                }
+                clearDoneStream();
               });
             if (trajectoryDrawerOpenRef.current) {
               api
-                .getSessionTrajectory(sid, 60)
+                .getSessionTrajectory(evSid, 60)
                 .then((items) => {
-                  if (activeSessionIdRef.current === sid) {
+                  if (activeSessionIdRef.current === evSid) {
                     setTrajectory(items);
                   }
                 })
@@ -2993,20 +3181,25 @@ export function App() {
             }
             playCompletionChime();
           } else {
-            setStreaming((prev) =>
-              prev && prev.messageId === doneMsgId ? null : prev
-            );
+            clearDoneStream();
           }
           break;
         }
         case "error":
+          if (!evSid) break;
           flushDeltaBuffer();
-          if (stopFallbackTimerRef.current) {
+          delete toolProgressBufferRef.current.bySession[evSid];
+          if (isCurrent && stopFallbackTimerRef.current) {
             clearTimeout(stopFallbackTimerRef.current);
             stopFallbackTimerRef.current = null;
           }
-          setStreaming(null);
-          setErrorBanner(e.message);
+          updateSessionStreaming(evSid, null);
+          if (isCurrent) {
+            setPendingApproval((prev) =>
+              prev?.session_id === evSid ? null : prev
+            );
+            setErrorBanner(e.message);
+          }
           break;
       }
     });
@@ -3016,12 +3209,16 @@ export function App() {
         cancelAnimationFrame(buf.rafId);
         buf.rafId = null;
       }
-      buf.text = "";
-      buf.thinking = "";
-      buf.sessionId = null;
+      buf.bySession = {};
+      const tpBuf = toolProgressBufferRef.current;
+      if (tpBuf.timerId !== null) {
+        clearTimeout(tpBuf.timerId);
+        tpBuf.timerId = null;
+      }
+      tpBuf.bySession = {};
       unlistenPromise.then((u) => u());
     };
-  }, [flushDeltaBuffer]);
+  }, [flushDeltaBuffer, flushToolProgressBuffer, updateSessionStreaming]);
 
   // Smart auto-scroll: only follow bottom when user has not scrolled up to read
   useEffect(() => {
@@ -3030,6 +3227,7 @@ export function App() {
       const el = scrollBoxRef.current;
       if (el && !userScrolledUpRef.current) {
         el.scrollTop = el.scrollHeight;
+        prevScrollTopRef.current = el.scrollTop;
       }
     });
     return () => cancelAnimationFrame(rafId);
@@ -3085,7 +3283,6 @@ export function App() {
       setSessionMenuOpen(false);
       setRenamingSession(null);
       setErrorBanner(null);
-      setStreaming(null);
       setChecklist([]);
       setPendingApproval(null);
       setMessages([]);
@@ -3093,6 +3290,7 @@ export function App() {
       setActiveArtifactId(null);
       setWorkbenchOpen(false);
       userScrolledUpRef.current = false;
+      prevScrollTopRef.current = 0;
       justCreatedSessionIdRef.current = s.id;
       selectSession(s.id);
       return s;
@@ -3111,7 +3309,6 @@ export function App() {
     setSessionMenuOpen(false);
     setRenamingSession(null);
     setErrorBanner(null);
-    setStreaming(null);
     setChecklist([]);
     setPendingApproval(null);
     setMessages([]);
@@ -3119,6 +3316,7 @@ export function App() {
     setActiveArtifactId(null);
     setWorkbenchOpen(false);
     userScrolledUpRef.current = false;
+    prevScrollTopRef.current = 0;
     justCreatedSessionIdRef.current = s.id;
     selectSession(s.id);
     return s;
@@ -3281,10 +3479,14 @@ export function App() {
     overrideSessionId?: string
   ) => {
     const text = (overrideText ?? composerText).trim();
-    if ((!text && pendingImages.length === 0) || streaming) {
+    const initialSid = overrideSessionId ?? activeSessionIdRef.current;
+    if (
+      (!text && pendingImages.length === 0) ||
+      (initialSid && streamingBySessionRef.current[initialSid])
+    ) {
       return;
     }
-    let sid = overrideSessionId ?? activeSessionIdRef.current;
+    let sid = initialSid;
     if (!sid) {
       if (isTauriRuntime()) {
         try {
@@ -3337,12 +3539,14 @@ export function App() {
       ],
       created_at: new Date().toISOString(),
     };
-    setMessages((prev) => [...prev, tempUser]);
+    if (activeSessionIdRef.current === sid) {
+      setMessages((prev) => [...prev, tempUser]);
+    }
 
     if (!isTauriRuntime()) return;
 
     // Optimistic zero-gap waiting state before first token arrives
-    setStreaming({
+    updateSessionStreaming(sid, {
       messageId: "__pending__",
       provider:
         activeSession?.provider ?? settings?.default_provider ?? "openai",
@@ -3355,18 +3559,22 @@ export function App() {
 
     try {
       await api.sendMessage(sid, text, imgs);
+      if (activeSessionIdRef.current !== sid) return;
     } catch (e) {
-      setStreaming(null);
+      updateSessionStreaming(sid, null);
+      if (activeSessionIdRef.current !== sid) return;
       setErrorBanner(String(e));
     }
   };
+  handleSendRef.current = handleSend;
 
   const handleSteer = async () => {
     const text = composerText.trim();
     const sid = activeSessionIdRef.current;
+    const activeStream = sid ? streamingBySessionRef.current[sid] : null;
     if (
       (!text && pendingImages.length === 0) ||
-      !streaming ||
+      !activeStream ||
       !sid ||
       steeringBusy
     ) {
@@ -3393,8 +3601,8 @@ export function App() {
           {
             seq: (prev[prev.length - 1]?.seq ?? 0) + 1,
             session_id: sid,
-            turn: streaming.harnessStatus?.turn ?? 1,
-            step: streaming.harnessStatus?.step ?? 1,
+            turn: activeStream.harnessStatus?.turn ?? 1,
+            step: activeStream.harnessStatus?.step ?? 1,
             kind: "steering_injected",
             summary: text || "附带图片纠偏指令",
             meta: {},
@@ -3402,7 +3610,7 @@ export function App() {
           },
         ]);
       }
-      setStreaming((prev) =>
+      updateSessionStreaming(sid, (prev) =>
         prev
           ? {
               ...prev,
@@ -3418,13 +3626,17 @@ export function App() {
             }
           : prev
       );
-      showSteerNotice(
-        pendingCount > 1
-          ? `已注入下一步纠偏指令（队列 ${pendingCount}）`
-          : "已注入下一步纠偏指令"
-      );
+      if (activeSessionIdRef.current === sid) {
+        showSteerNotice(
+          pendingCount > 1
+            ? `已注入下一步纠偏指令（队列 ${pendingCount}）`
+            : "已注入下一步纠偏指令"
+        );
+      }
     } catch (e) {
-      setErrorBanner(`中途纠偏注入失败：${String(e)}`);
+      if (activeSessionIdRef.current === sid) {
+        setErrorBanner(`中途纠偏注入失败：${String(e)}`);
+      }
     } finally {
       setSteeringBusy(false);
     }
@@ -3432,8 +3644,11 @@ export function App() {
 
   const handleStopGeneration = async () => {
     const sid = activeSessionIdRef.current;
-    if (!sid || !streaming) return;
-    const partial = streaming;
+    if (!sid) return;
+    flushDeltaBuffer();
+    const partial = streamingBySessionRef.current[sid];
+    if (!partial) return;
+    const targetMessageId = partial.messageId;
     if (isTauriRuntime()) {
       api.stopGeneration(sid).catch(() => {});
     }
@@ -3442,43 +3657,43 @@ export function App() {
       clearTimeout(stopFallbackTimerRef.current);
     }
     stopFallbackTimerRef.current = setTimeout(() => {
-      setStreaming((cur) => {
-        if (!cur || cur.messageId !== partial.messageId) return cur;
-        const blocks: ContentBlock[] = [];
-        if (cur.thinking) {
-          blocks.push({ type: "thinking", thinking: cur.thinking });
-        }
-        for (const t of cur.tools) {
-          blocks.push({
-            type: "tool_use",
-            id: t.id,
-            name: t.name,
-            input: t.input,
-          });
-        }
-        if (cur.text) {
-          blocks.push({ type: "text", text: cur.text });
-        }
-        if (blocks.length > 0) {
-          setMessages((prev) => [
-            ...prev,
-            {
-              id:
-                cur.messageId === "__pending__"
-                  ? `stopped-${Date.now()}`
-                  : cur.messageId,
-              session_id: sid,
-              role: "assistant",
-              blocks,
-              provider: cur.provider,
-              model: cur.model,
-              created_at: new Date().toISOString(),
-            },
-          ]);
-        }
-        return null;
-      });
       stopFallbackTimerRef.current = null;
+      flushDeltaBuffer();
+      const cur = streamingBySessionRef.current[sid];
+      if (!cur || cur.messageId !== targetMessageId) return;
+      const blocks: ContentBlock[] = [];
+      if (cur.thinking) {
+        blocks.push({ type: "thinking", thinking: cur.thinking });
+      }
+      for (const t of cur.tools) {
+        blocks.push({
+          type: "tool_use",
+          id: t.id,
+          name: t.name,
+          input: t.input,
+        });
+      }
+      if (cur.text) {
+        blocks.push({ type: "text", text: cur.text });
+      }
+      updateSessionStreaming(sid, null);
+      if (blocks.length > 0 && activeSessionIdRef.current === sid) {
+        const stoppedMsg: Message = {
+          id:
+            cur.messageId === "__pending__"
+              ? `stopped-${Date.now()}`
+              : cur.messageId,
+          session_id: sid,
+          role: "assistant",
+          blocks,
+          provider: cur.provider,
+          model: cur.model,
+          created_at: new Date().toISOString(),
+        };
+        setMessages((prev) =>
+          prev.some((m) => m.id === stoppedMsg.id) ? prev : [...prev, stoppedMsg]
+        );
+      }
     }, 800);
   };
 
@@ -3506,7 +3721,9 @@ export function App() {
     if (!sid || !text) return;
     if (isTauriRuntime()) {
       await api.deleteMessagesFrom(sid, msgId);
+      if (activeSessionIdRef.current !== sid) return;
       const fresh = await api.listMessages(sid);
+      if (activeSessionIdRef.current !== sid) return;
       setMessages(fresh);
     } else {
       setMessages((prev) => {
@@ -3521,15 +3738,17 @@ export function App() {
 
   const handleRegenerateAssistant = async (assistantMsgId: string) => {
     const sid = activeSessionIdRef.current;
-    if (!sid || streaming) return;
+    if (!sid || streamingBySessionRef.current[sid]) return;
     if (!isTauriRuntime()) {
       showToast("重新生成仅在桌面端连接模型时可用");
       return;
     }
     await api.deleteMessagesFrom(sid, assistantMsgId);
+    if (activeSessionIdRef.current !== sid) return;
     const fresh = await api.listMessages(sid);
+    if (activeSessionIdRef.current !== sid) return;
     setMessages(fresh);
-    setStreaming({
+    updateSessionStreaming(sid, {
       messageId: "__pending__",
       provider:
         activeSession?.provider ?? settings?.default_provider ?? "openai",
@@ -3541,14 +3760,17 @@ export function App() {
     });
     try {
       await api.sendMessage(sid, "", []);
+      if (activeSessionIdRef.current !== sid) return;
     } catch (e) {
-      setStreaming(null);
+      updateSessionStreaming(sid, null);
+      if (activeSessionIdRef.current !== sid) return;
       setErrorBanner(String(e));
     }
   };
 
-  const handleOpenCodeAsArtifact = async (lang: string, code: string) => {
-    if (!activeSessionId) return;
+  const handleOpenCodeAsArtifact = useCallback(async (lang: string, code: string) => {
+    const sid = activeSessionIdRef.current;
+    if (!sid) return;
     const kind =
       lang === "html"
         ? "html"
@@ -3562,7 +3784,7 @@ export function App() {
     const now = new Date().toISOString();
     const art: Artifact = {
       id: `code-art-${Date.now()}`,
-      session_id: activeSessionId,
+      session_id: sid,
       title: `${kind.toUpperCase()} 实时预览`,
       kind,
       language: lang,
@@ -3573,11 +3795,48 @@ export function App() {
       updated_at: now,
     };
     const saved = isTauriRuntime() ? await api.saveArtifact(art) : art;
+    if (activeSessionIdRef.current !== sid) return;
     setArtifacts((prev) => [saved, ...prev]);
     setAllArtifacts((prev) => [saved, ...prev]);
     setActiveArtifactId(saved.id);
     setWorkbenchOpen(true);
-  };
+  }, []);
+
+  const openPptWorkbench = useCallback(() => {
+    const curArtifacts = artifactsRef.current;
+    const pptArt = curArtifacts.find((a) => a.kind === "pptx");
+    if (pptArt) {
+      setActiveArtifactId(pptArt.id);
+      setWorkbenchOpen(true);
+    } else if (curArtifacts.length > 0) {
+      setActiveArtifactId(curArtifacts[0].id);
+      setWorkbenchOpen(true);
+    }
+  }, []);
+
+  const handleWorkbenchArtifactSaved = useCallback((saved: Artifact) => {
+    setArtifacts((prev) => {
+      const exists = prev.some((a) => a.id === saved.id);
+      return exists
+        ? prev.map((a) => (a.id === saved.id ? saved : a))
+        : [saved, ...prev];
+    });
+    setAllArtifacts((prev) => {
+      const exists = prev.some((a) => a.id === saved.id);
+      return exists
+        ? prev.map((a) => (a.id === saved.id ? saved : a))
+        : [saved, ...prev];
+    });
+    setActiveArtifactId(saved.id);
+  }, []);
+
+  const handleWorkbenchSurgicalEdit = useCallback((prompt: string) => {
+    void handleSendRef.current(prompt);
+  }, []);
+
+  const handleWorkbenchClose = useCallback(() => {
+    setWorkbenchOpen(false);
+  }, []);
 
   const handleCopyConversationMarkdown = async () => {
     setShareMenuOpen(false);
@@ -3698,10 +3957,14 @@ export function App() {
 
   const updateSettingsImmediate = async (patch: Partial<AppSettings>) => {
     if (!settings) return;
+    const prevTheme = settings.theme;
     const next = { ...settings, ...patch };
     setSettings(next);
     document.documentElement.classList.toggle("dark", next.theme === "dark");
     if (isTauriRuntime()) {
+      if (patch.theme !== undefined && next.theme !== prevTheme) {
+        emit("theme-changed", { theme: next.theme }).catch(() => {});
+      }
       await api.saveSettings(next);
     }
   };
@@ -4840,16 +5103,15 @@ export function App() {
                     <div className="relative w-7 h-7 rounded-full bg-[var(--bg-subtle)] flex items-center justify-center shrink-0 overflow-hidden">
                       <PetAvatar
                         pet={petState}
-                        speciesOverride={petState.species}
                         emotionOverride={petState.emotion}
-                        personalityOverride={petState.personality}
                         pose={livePetPose}
                         size={28}
                         animate={false}
                       />
                       <span
                         className={`absolute bottom-0 right-0 w-1.5 h-1.5 rounded-full ring-1 ring-[var(--bg-sidebar)] ${
-                          streaming && activeSessionId === petState.personal_session_id
+                          petState.personal_session_id &&
+                          streamingBySession[petState.personal_session_id]
                             ? "bg-[var(--accent)] animate-pulse"
                             : "bg-emerald-500/90"
                         }`}
@@ -5545,11 +5807,10 @@ export function App() {
                 >
                   <PetAvatar
                     pet={petState}
-                    speciesOverride={petState.species}
                     emotionOverride={petState.emotion}
-                    personalityOverride={petState.personality}
                     pose={livePetPose}
                     size={22}
+                    animate={false}
                   />
                   <span className="text-[10.5px] font-semibold font-code tabular-nums">
                     Lv.{petState.level}
@@ -6069,8 +6330,15 @@ export function App() {
                 onScroll={() => {
                   const el = scrollBoxRef.current;
                   if (!el) return;
-                  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-                  userScrolledUpRef.current = dist > 80;
+                  const curTop = el.scrollTop;
+                  const prevTop = prevScrollTopRef.current;
+                  prevScrollTopRef.current = curTop;
+                  const dist = el.scrollHeight - curTop - el.clientHeight;
+                  if (curTop < prevTop - 2) {
+                    userScrolledUpRef.current = true;
+                  } else if (dist <= 28) {
+                    userScrolledUpRef.current = false;
+                  }
                   setShowScrollBtn(dist > 140);
                 }}
                 className="flex-1 overflow-y-auto px-6"
@@ -6104,17 +6372,6 @@ export function App() {
                         }
                       }
                     }
-
-                    const openPptWorkbench = () => {
-                      const pptArt = artifacts.find((a) => a.kind === "pptx");
-                      if (pptArt) {
-                        setActiveArtifactId(pptArt.id);
-                        setWorkbenchOpen(true);
-                      } else if (artifacts.length > 0) {
-                        setActiveArtifactId(artifacts[0].id);
-                        setWorkbenchOpen(true);
-                      }
-                    };
 
                     const extractStepToolBlocks = (step: Message) =>
                       step.blocks
@@ -6740,6 +6997,9 @@ export function App() {
                                       setPendingApproval(null);
                                       if (isTauriRuntime()) {
                                         await api.resolveApproval(id, decision);
+                                        emit("approval-resolved", {
+                                          approval_id: id,
+                                        }).catch(() => {});
                                       }
                                     }}
                                   />
@@ -6766,19 +7026,22 @@ export function App() {
                                     targetLabel={streaming.toolProgress.targetLabel}
                                     onOpenWorkbench={() => {
                                       setWorkbenchOpen(true);
-                                      setStreaming((prev) =>
-                                        prev?.toolProgress
-                                          ? {
-                                              ...prev,
-                                              toolProgress: {
-                                                ...prev.toolProgress,
-                                                focusCount:
-                                                  (prev.toolProgress
-                                                    .focusCount ?? 0) + 1,
-                                              },
-                                            }
-                                          : prev
-                                      );
+                                      const curSid = activeSessionIdRef.current;
+                                      if (curSid) {
+                                        updateSessionStreaming(curSid, (prev) =>
+                                          prev?.toolProgress
+                                            ? {
+                                                ...prev,
+                                                toolProgress: {
+                                                  ...prev.toolProgress,
+                                                  focusCount:
+                                                    (prev.toolProgress
+                                                      .focusCount ?? 0) + 1,
+                                                },
+                                              }
+                                            : prev
+                                        );
+                                      }
                                     }}
                                   />
                                 ) : streaming.text ? (
@@ -6959,26 +7222,13 @@ export function App() {
                   showChecklistDrawer ||
                   resizingSplit ||
                   Boolean(exportToast) ||
+                  Boolean(proactiveBanner) ||
                   anyLightboxOpen
                 }
                 onSelectArtifact={setActiveArtifactId}
-                onArtifactSaved={(saved) => {
-                  setArtifacts((prev) => {
-                    const exists = prev.some((a) => a.id === saved.id);
-                    return exists
-                      ? prev.map((a) => (a.id === saved.id ? saved : a))
-                      : [saved, ...prev];
-                  });
-                  setAllArtifacts((prev) => {
-                    const exists = prev.some((a) => a.id === saved.id);
-                    return exists
-                      ? prev.map((a) => (a.id === saved.id ? saved : a))
-                      : [saved, ...prev];
-                  });
-                  setActiveArtifactId(saved.id);
-                }}
-                onSurgicalEdit={(prompt) => handleSend(prompt)}
-                onClose={() => setWorkbenchOpen(false)}
+                onArtifactSaved={handleWorkbenchArtifactSaved}
+                onSurgicalEdit={handleWorkbenchSurgicalEdit}
+                onClose={handleWorkbenchClose}
               />
             </section>
           </>
@@ -7109,11 +7359,15 @@ export function App() {
               );
               if (localCatalog.length > 0) setCatalog(localCatalog);
             }
+            const prevTheme = settings?.theme;
             setSettings(next);
             document.documentElement.classList.toggle(
               "dark",
               next.theme === "dark"
             );
+            if (isTauriRuntime() && next.theme !== prevTheme) {
+              emit("theme-changed", { theme: next.theme }).catch(() => {});
+            }
           }}
           onClose={() => {
             setShowSettings(false);

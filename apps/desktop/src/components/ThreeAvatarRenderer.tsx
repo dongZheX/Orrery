@@ -542,6 +542,8 @@ export default function ThreeAvatarRenderer({
   const framingRef = useRef<FramingMetrics | null>(null);
   const accessoryAnchorRef = useRef<THREE.Group | null>(null);
   const activeAccessoryObjRef = useRef<THREE.Group | null>(null);
+  const renderNowRef = useRef<(() => void) | null>(null);
+  const ensureLoopRef = useRef<(() => void) | null>(null);
 
   emotionRef.current = emotion;
   poseRef.current = pose;
@@ -591,18 +593,37 @@ export default function ThreeAvatarRenderer({
     renderer.setSize(safeSize, safeSize, false);
     cam.aspect = 1;
     cam.updateProjectionMatrix();
+    renderNowRef.current?.();
   }, [size]);
 
   // Update camera framing when offset/zoom changes
   useEffect(() => {
     applyCameraFraming();
+    renderNowRef.current?.();
   }, [cameraOffsetY, cameraZoom]);
 
   // Hot-swap 3D accessory attached to head bone without reloading the WebGL model
   useEffect(() => {
     if (!loaded) return;
     syncAccessoryMesh(accessory);
+    renderNowRef.current?.();
   }, [accessory, loaded]);
+
+  // Redraw immediately when emotion or pose changes in static mode (animate={false})
+  useEffect(() => {
+    if (!loaded) return;
+    renderNowRef.current?.();
+  }, [emotion, pose, loaded]);
+
+  // Resume RAF loop cleanly when animate switches false -> true, or settle static frame on true -> false
+  useEffect(() => {
+    if (!loaded) return;
+    if (animate) {
+      ensureLoopRef.current?.();
+    } else {
+      renderNowRef.current?.();
+    }
+  }, [animate, loaded]);
 
   // Main WebGL + GLTF/VRM lifecycle (re-runs only when modelUrl or kind changes)
   useEffect(() => {
@@ -705,6 +726,17 @@ export default function ThreeAvatarRenderer({
     let elapsed = 0;
     let lastTime = performance.now();
     let staticRendered = false;
+    let modelReady = false;
+    let isDocVisible =
+      typeof document === "undefined" ? true : !document.hidden;
+    let isInViewport = true;
+
+    const canAnimateNow = () =>
+      !cancelled &&
+      modelReady &&
+      animateRef.current &&
+      isDocVisible &&
+      isInViewport;
 
     const loader = new GLTFLoader();
     loader.setCrossOrigin("anonymous");
@@ -712,12 +744,12 @@ export default function ThreeAvatarRenderer({
       loader.register((parser) => new VRMLoaderPlugin(parser));
     }
 
-    const updateFrame = (now: number) => {
+    const renderSceneFrame = (now: number) => {
       if (cancelled) return;
       const rawDelta = (now - lastTime) / 1000;
       lastTime = now;
       const delta = clamp(rawDelta, 0.001, 0.05);
-      const isAnim = animateRef.current;
+      const isAnim = animateRef.current && isDocVisible && isInViewport;
 
       if (isAnim) {
         elapsed += delta;
@@ -726,7 +758,7 @@ export default function ThreeAvatarRenderer({
       const eye = eyeOffsetRef.current;
       const nx = clamp((eye?.x ?? 0) / 3.2, -1, 1);
       const ny = clamp((eye?.y ?? 0) / 2.6, -1, 1);
-      const gazeLerp = 1 - Math.exp(-delta * 6.5);
+      const gazeLerp = isAnim ? 1 - Math.exp(-delta * 6.5) : 1;
       smoothYaw += (nx - smoothYaw) * gazeLerp;
       smoothPitch += (ny - smoothPitch) * gazeLerp;
 
@@ -737,7 +769,7 @@ export default function ThreeAvatarRenderer({
             emotionRef.current,
             poseRef.current
           );
-          const exprLerp = 1 - Math.exp(-delta * 7.5);
+          const exprLerp = isAnim ? 1 - Math.exp(-delta * 7.5) : 1;
 
           for (const key of EXPRESSION_PRESETS) {
             if (key === "blink") continue;
@@ -771,9 +803,11 @@ export default function ThreeAvatarRenderer({
             }
           }
 
-          const blinkLerp = targets.sleepClosed
-            ? 1 - Math.exp(-delta * 6)
-            : 1 - Math.exp(-delta * 26);
+          const blinkLerp = isAnim
+            ? targets.sleepClosed
+              ? 1 - Math.exp(-delta * 6)
+              : 1 - Math.exp(-delta * 26)
+            : 1;
           exprWeights.blink +=
             (clamp(targetBlink, 0, 1) - exprWeights.blink) * blinkLerp;
           expr.setValue("blink", exprWeights.blink);
@@ -842,16 +876,71 @@ export default function ThreeAvatarRenderer({
       }
 
       renderer.render(scene, camera);
+    };
 
-      if (isAnim) {
+    const updateFrame = (now: number) => {
+      rafId = null;
+      if (cancelled) return;
+      renderSceneFrame(now);
+
+      if (canAnimateNow()) {
         rafId = window.requestAnimationFrame(updateFrame);
-      } else if (!staticRendered) {
+      } else if (!animateRef.current && !staticRendered) {
         staticRendered = true;
         rafId = window.requestAnimationFrame(updateFrame);
-      } else {
-        rafId = null;
       }
     };
+
+    const ensureLoop = () => {
+      if (canAnimateNow() && rafId === null) {
+        lastTime = performance.now();
+        rafId = window.requestAnimationFrame(updateFrame);
+      }
+    };
+
+    const renderNow = () => {
+      if (cancelled || !modelReady) return;
+      if (rafId !== null) return;
+      renderSceneFrame(performance.now());
+    };
+
+    renderNowRef.current = renderNow;
+    ensureLoopRef.current = ensureLoop;
+
+    const handleVisibilityChange = () => {
+      isDocVisible = !document.hidden;
+      if (!isDocVisible) {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+      } else {
+        ensureLoop();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+
+    let io: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== "undefined") {
+      io = new IntersectionObserver((entries) => {
+        const entry = entries[entries.length - 1];
+        if (!entry) return;
+        isInViewport = entry.isIntersecting;
+        if (!isInViewport) {
+          if (rafId !== null) {
+            window.cancelAnimationFrame(rafId);
+            rafId = null;
+          }
+        } else if (canAnimateNow()) {
+          ensureLoop();
+        } else if (modelReady) {
+          renderNow();
+        }
+      });
+      io.observe(container);
+    }
 
     const onModelLoaded = (gltf: GLTF) => {
       if (cancelled) {
@@ -1044,6 +1133,7 @@ export default function ThreeAvatarRenderer({
         }
       }
 
+      modelReady = true;
       setLoaded(true);
       lastTime = performance.now();
       rafId = window.requestAnimationFrame(updateFrame);
@@ -1059,6 +1149,19 @@ export default function ThreeAvatarRenderer({
 
     return () => {
       cancelled = true;
+      if (renderNowRef.current === renderNow) {
+        renderNowRef.current = null;
+      }
+      if (ensureLoopRef.current === ensureLoop) {
+        ensureLoopRef.current = null;
+      }
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+      if (io) {
+        io.disconnect();
+        io = null;
+      }
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
         rafId = null;
@@ -1080,6 +1183,7 @@ export default function ThreeAvatarRenderer({
       disposeObject3D(rootGroup);
       scene.clear();
       renderer.dispose();
+      renderer.forceContextLoss();
       if (canvas.parentNode === container) {
         container.removeChild(canvas);
       }

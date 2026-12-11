@@ -41,6 +41,7 @@ import type {
   PetSkin,
   PetSpecies,
   PetState,
+  Preset3DAvatar,
 } from "../types";
 import {
   computePetXpProgress,
@@ -165,6 +166,9 @@ function classifyToolActivity(
 export function DesktopPetWindow() {
   const [pet, setPet] = useState<PetState>(DEFAULT_PET_STATE);
   const customAvatars = useCustomAvatars();
+  const [presetGenderById, setPresetGenderById] = useState<
+    Record<string, Preset3DAvatar["gender"]>
+  >({});
   const [agentPose, setAgentPose] = useState<PetMoodPose | null>(null);
   const [overridePose, setOverridePose] = useState<PetMoodPose | null>(null);
   const [bubble, setBubble] = useState<string | null>(null);
@@ -194,6 +198,8 @@ export function DesktopPetWindow() {
   const mascotAnchorRef = useRef<HTMLDivElement>(null);
   const chatInputRef = useRef<HTMLInputElement>(null);
   const miniChatScrollRef = useRef<HTMLDivElement>(null);
+  const miniUserScrolledUpRef = useRef(false);
+  const miniPrevScrollTopRef = useRef(0);
   const bubbleTimerRef = useRef<number | null>(null);
   const overridePoseTimerRef = useRef<number | null>(null);
   const agentResetTimerRef = useRef<number | null>(null);
@@ -201,8 +207,63 @@ export function DesktopPetWindow() {
   const dragStartRef = useRef<{ x: number; y: number; dragged: boolean } | null>(
     null
   );
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   const clickTimerRef = useRef<number | null>(null);
   const popIdRef = useRef(0);
+  const agentPoseRef = useRef<PetMoodPose | null>(null);
+  const eyePendingRef = useRef<{ x: number; y: number } | null>(null);
+  const eyeRafRef = useRef<number | null>(null);
+  const eyeLastRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const miniDeltaRef = useRef<{
+    delta: string;
+    messageId: string | null;
+    rafId: number | null;
+  }>({ delta: "", messageId: null, rafId: null });
+
+  const updateAgentPose = useCallback((next: PetMoodPose | null) => {
+    agentPoseRef.current = next;
+    setAgentPose(next);
+  }, []);
+
+  const flushMiniDelta = useCallback(() => {
+    const buf = miniDeltaRef.current;
+    if (buf.rafId !== null) {
+      cancelAnimationFrame(buf.rafId);
+      buf.rafId = null;
+    }
+    if (!buf.delta) return;
+    const chunk = buf.delta;
+    const msgId = buf.messageId;
+    buf.delta = "";
+    buf.messageId = null;
+    setMiniTurns((prev) => {
+      const last = prev[prev.length - 1];
+      if (
+        last &&
+        last.role === "assistant" &&
+        (last.streaming || (!last.text.trim() && !last.error))
+      ) {
+        return [
+          ...prev.slice(0, -1),
+          {
+            ...last,
+            text: last.text + chunk,
+            streaming: true,
+            statusText: null,
+          },
+        ];
+      }
+      return [
+        ...prev.slice(-14),
+        {
+          id: msgId || `stream-${Date.now()}`,
+          role: "assistant",
+          text: chunk,
+          streaming: true,
+        },
+      ];
+    });
+  }, []);
 
   // Refs synced with latest state for Tauri event listeners
   const personalityRef = useRef<PetPersonality>(pet.personality);
@@ -253,16 +314,35 @@ export function DesktopPetWindow() {
 
   useEffect(() => {
     if (miniChatOpen) {
+      miniUserScrolledUpRef.current = false;
+      miniPrevScrollTopRef.current = 0;
       void loadMiniChatHistory();
       window.setTimeout(() => chatInputRef.current?.focus(), 60);
     }
   }, [miniChatOpen, loadMiniChatHistory]);
 
+  useEffect(() => {
+    if (!panelOpen || !isTauriRuntime()) return;
+    if (Object.keys(presetGenderById).length > 0) return;
+    api
+      .listPreset3dAvatars()
+      .then((list) => {
+        if (!Array.isArray(list)) return;
+        const map: Record<string, Preset3DAvatar["gender"]> = {};
+        for (const p of list) {
+          map[p.id] = p.gender;
+        }
+        setPresetGenderById(map);
+      })
+      .catch(() => {});
+  }, [panelOpen, presetGenderById]);
+
   // Smoothly auto-scroll mini-chat to bottom whenever messages or streaming deltas update
   useEffect(() => {
     const el = miniChatScrollRef.current;
-    if (el && miniChatOpen) {
+    if (el && miniChatOpen && !miniUserScrolledUpRef.current) {
       el.scrollTop = el.scrollHeight;
+      miniPrevScrollTopRef.current = el.scrollTop;
     }
   }, [miniTurns, miniChatOpen, miniChatExpanded]);
 
@@ -336,6 +416,15 @@ export function DesktopPetWindow() {
     return () => {
       document.documentElement.classList.remove("pet-window-mode");
       document.body.classList.remove("pet-window-mode");
+      dragCleanupRef.current?.();
+      if (eyeRafRef.current !== null) {
+        cancelAnimationFrame(eyeRafRef.current);
+        eyeRafRef.current = null;
+      }
+      if (miniDeltaRef.current.rafId !== null) {
+        cancelAnimationFrame(miniDeltaRef.current.rafId);
+        miniDeltaRef.current.rafId = null;
+      }
       if (bubbleTimerRef.current !== null) {
         window.clearTimeout(bubbleTimerRef.current);
       }
@@ -371,6 +460,22 @@ export function DesktopPetWindow() {
       }
     );
 
+    const unlistenTheme = listen<{ theme?: string }>("theme-changed", (ev) => {
+      const nextTheme = ev.payload?.theme;
+      if (nextTheme === "dark" || nextTheme === "light") {
+        document.documentElement.classList.toggle("dark", nextTheme === "dark");
+      }
+    });
+
+    const unlistenApprovalResolved = listen<{ approval_id?: string }>(
+      "approval-resolved",
+      (ev) => {
+        const resolvedId = ev.payload?.approval_id;
+        if (!resolvedId) return;
+        setApprovals((prev) => prev.filter((a) => a.approval_id !== resolvedId));
+      }
+    );
+
     const unlistenAgent = listen<AgentEvent>("agent-event", (ev) => {
       const e = ev.payload;
       const personality = personalityRef.current;
@@ -391,6 +496,7 @@ export function DesktopPetWindow() {
       // Live stream Personal-Agent multi-turn replies into the persistent mini-chat drawer
       if (isPersonalSession) {
         if (e.type === "message_start") {
+          flushMiniDelta();
           setMiniStreaming(true);
           setMiniTurns((prev) => {
             const last = prev[prev.length - 1];
@@ -415,6 +521,7 @@ export function DesktopPetWindow() {
             ];
           });
         } else if (e.type === "tool_call_start") {
+          flushMiniDelta();
           const toolStatus =
             MINI_TOOL_LABELS[e.name] ?? `正在处理 ${e.name}…`;
           setMiniStreaming(true);
@@ -430,37 +537,17 @@ export function DesktopPetWindow() {
           });
         } else if (e.type === "text_delta") {
           setMiniStreaming(true);
-          setMiniTurns((prev) => {
-            const last = prev[prev.length - 1];
-            if (
-              last &&
-              last.role === "assistant" &&
-              (last.streaming || (!last.text.trim() && !last.error))
-            ) {
-              return [
-                ...prev.slice(0, -1),
-                {
-                  ...last,
-                  text: last.text + e.delta,
-                  streaming: true,
-                  statusText: null,
-                },
-              ];
-            }
-            return [
-              ...prev.slice(-14),
-              {
-                id: e.message_id || `stream-${Date.now()}`,
-                role: "assistant",
-                text: e.delta,
-                streaming: true,
-              },
-            ];
-          });
+          const buf = miniDeltaRef.current;
+          buf.delta += e.delta;
+          if (e.message_id) buf.messageId = e.message_id;
+          if (buf.rafId === null) {
+            buf.rafId = requestAnimationFrame(flushMiniDelta);
+          }
         } else if (
           e.type === "message_done" ||
           (e as { type: string }).type === "message_complete"
         ) {
+          flushMiniDelta();
           setMiniStreaming(false);
           setMiniTurns((prev) =>
             prev
@@ -475,6 +562,7 @@ export function DesktopPetWindow() {
               )
           );
         } else if (e.type === "error") {
+          flushMiniDelta();
           setMiniStreaming(false);
           setMiniTurns((prev) => {
             const last = prev[prev.length - 1];
@@ -501,9 +589,12 @@ export function DesktopPetWindow() {
       switch (e.type) {
         case "message_start":
         case "thinking_delta": {
-          setAgentPose("thinking");
-          if (!miniChatOpenRef.current) {
-            flashBubble(getPersonalityBubble(personality, "thinking"), 4200);
+          const wasThinking = agentPoseRef.current === "thinking";
+          if (!wasThinking) {
+            updateAgentPose("thinking");
+            if (!miniChatOpenRef.current) {
+              flashBubble(getPersonalityBubble(personality, "thinking"), 4200);
+            }
           }
           break;
         }
@@ -514,7 +605,7 @@ export function DesktopPetWindow() {
             personality,
             hint
           );
-          setAgentPose(pose);
+          updateAgentPose(pose);
           if (!miniChatOpenRef.current) flashBubble(msg, 4200);
           break;
         }
@@ -525,8 +616,16 @@ export function DesktopPetWindow() {
             personality,
             hint
           );
-          setAgentPose(pose);
+          updateAgentPose(pose);
           if (!miniChatOpenRef.current) flashBubble(msg, 4200);
+          break;
+        }
+        case "tool_call_result": {
+          setApprovals((prev) =>
+            prev.filter(
+              (a) => !(a.session_id === e.session_id && a.tool_name === e.name)
+            )
+          );
           break;
         }
         case "approval_required": {
@@ -543,41 +642,54 @@ export function DesktopPetWindow() {
               ? prev
               : [...prev, req]
           );
-          setAgentPose("approval");
+          updateAgentPose("approval");
           // Keep mini-chat open when user is already chatting; show approval inline inside the chat drawer!
           setPanelOpen(false);
           break;
         }
         case "error": {
-          setAgentPose("error");
+          setApprovals((prev) =>
+            prev.filter((a) => a.session_id !== e.session_id)
+          );
+          updateAgentPose("error");
           if (!miniChatOpenRef.current) {
             flashBubble(getPersonalityBubble(personality, "error"), 4500);
           }
           agentResetTimerRef.current = window.setTimeout(() => {
-            setAgentPose(null);
+            updateAgentPose(null);
             agentResetTimerRef.current = null;
           }, 5000);
           break;
         }
         case "message_done": {
-          setAgentPose("celebrate");
+          setApprovals((prev) =>
+            prev.filter((a) => a.session_id !== e.session_id)
+          );
+          updateAgentPose("celebrate");
           if (!miniChatOpenRef.current) {
             flashBubble(getPersonalityBubble(personality, "celebrate"), 4500);
           }
           agentResetTimerRef.current = window.setTimeout(() => {
-            setAgentPose(null);
+            updateAgentPose(null);
             agentResetTimerRef.current = null;
           }, 4500);
           break;
         }
         default: {
           if ((e as { type: string }).type === "message_complete") {
-            setAgentPose("celebrate");
+            const doneSid =
+              "session_id" in e ? (e as { session_id?: string }).session_id : null;
+            if (doneSid) {
+              setApprovals((prev) =>
+                prev.filter((a) => a.session_id !== doneSid)
+              );
+            }
+            updateAgentPose("celebrate");
             if (!miniChatOpenRef.current) {
               flashBubble(getPersonalityBubble(personality, "celebrate"), 4500);
             }
             agentResetTimerRef.current = window.setTimeout(() => {
-              setAgentPose(null);
+              updateAgentPose(null);
               agentResetTimerRef.current = null;
             }, 4500);
           }
@@ -633,12 +745,20 @@ export function DesktopPetWindow() {
     );
 
     return () => {
+      if (miniDeltaRef.current.rafId !== null) {
+        cancelAnimationFrame(miniDeltaRef.current.rafId);
+        miniDeltaRef.current.rafId = null;
+      }
+      miniDeltaRef.current.delta = "";
+      miniDeltaRef.current.messageId = null;
       unlistenPet.then((u) => u());
       unlistenQuickAsk.then((u) => u());
+      unlistenTheme.then((u) => u());
+      unlistenApprovalResolved.then((u) => u());
       unlistenAgent.then((u) => u());
       unlistenProactive.then((u) => u());
     };
-  }, [flashBubble, flashOverridePose]);
+  }, [flashBubble, flashOverridePose, flushMiniDelta, updateAgentPose]);
 
   // Idle timer (> 3 minutes without agent/user activity -> sleeping)
   useEffect(() => {
@@ -659,17 +779,40 @@ export function DesktopPetWindow() {
       const cy = rect.top + rect.height / 2;
       const dx = (e.clientX - cx) / 52;
       const dy = (e.clientY - cy) / 52;
-      setEyeOffset({
+      eyePendingRef.current = {
         x: Math.max(-3, Math.min(3, dx * 2.4)),
         y: Math.max(-2.2, Math.min(2.2, dy * 2.1)),
-      });
+      };
+      if (eyeRafRef.current === null) {
+        eyeRafRef.current = requestAnimationFrame(() => {
+          eyeRafRef.current = null;
+          const next = eyePendingRef.current;
+          if (!next) return;
+          const prev = eyeLastRef.current;
+          if (
+            Math.abs(next.x - prev.x) > 0.06 ||
+            Math.abs(next.y - prev.y) > 0.06
+          ) {
+            eyeLastRef.current = next;
+            setEyeOffset(next);
+          }
+        });
+      }
     },
     []
   );
 
   const handleWindowMouseLeave = useCallback(() => {
     setHovered(false);
-    setEyeOffset({ x: 0, y: 0 });
+    if (eyeRafRef.current !== null) {
+      cancelAnimationFrame(eyeRafRef.current);
+      eyeRafRef.current = null;
+    }
+    eyePendingRef.current = null;
+    if (eyeLastRef.current.x !== 0 || eyeLastRef.current.y !== 0) {
+      eyeLastRef.current = { x: 0, y: 0 };
+      setEyeOffset({ x: 0, y: 0 });
+    }
   }, []);
 
   const effectivePose: PetMoodPose = useMemo(() => {
@@ -820,7 +963,17 @@ export function DesktopPetWindow() {
   const handleMascotMouseDown = useCallback(
     (e: ReactMouseEvent<HTMLDivElement>) => {
       if (e.button !== 0) return;
+      dragCleanupRef.current?.();
       dragStartRef.current = { x: e.clientX, y: e.clientY, dragged: false };
+
+      const cleanup = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        window.removeEventListener("blur", onUp);
+        if (dragCleanupRef.current === cleanup) {
+          dragCleanupRef.current = null;
+        }
+      };
 
       const onMove = (ev: MouseEvent) => {
         const start = dragStartRef.current;
@@ -832,6 +985,7 @@ export function DesktopPetWindow() {
             window.clearTimeout(clickTimerRef.current);
             clickTimerRef.current = null;
           }
+          cleanup();
           if (isTauriRuntime()) {
             getCurrentWindow()
               .startDragging()
@@ -841,12 +995,13 @@ export function DesktopPetWindow() {
       };
 
       const onUp = () => {
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
+        cleanup();
       };
 
+      dragCleanupRef.current = cleanup;
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
+      window.addEventListener("blur", onUp);
     },
     []
   );
@@ -887,6 +1042,7 @@ export function DesktopPetWindow() {
       try {
         if (isTauriRuntime()) {
           await api.resolveApproval(targetId, decision);
+          emit("approval-resolved", { approval_id: targetId }).catch(() => {});
         }
         setApprovals((prev) => prev.filter((a) => a.approval_id !== targetId));
         if (decision === "deny") {
@@ -929,6 +1085,7 @@ export function DesktopPetWindow() {
       setMiniChatInput("");
       setPanelOpen(false);
       setMiniChatOpen(true);
+      miniUserScrolledUpRef.current = false;
 
       const userTurnId = `local-user-${Date.now()}`;
       const streamPlaceholderId = `local-stream-${Date.now() + 1}`;
@@ -1177,6 +1334,19 @@ export function DesktopPetWindow() {
             {/* Scrollable Multi-Turn History */}
             <div
               ref={miniChatScrollRef}
+              onScroll={() => {
+                const el = miniChatScrollRef.current;
+                if (!el) return;
+                const curTop = el.scrollTop;
+                const prevTop = miniPrevScrollTopRef.current;
+                miniPrevScrollTopRef.current = curTop;
+                const dist = el.scrollHeight - curTop - el.clientHeight;
+                if (curTop < prevTop - 2) {
+                  miniUserScrolledUpRef.current = true;
+                } else if (dist <= 24) {
+                  miniUserScrolledUpRef.current = false;
+                }
+              }}
               className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-2 select-text"
             >
               {miniChatLoading && miniTurns.length === 0 ? (
@@ -1459,9 +1629,9 @@ export function DesktopPetWindow() {
               {/* Species Quick-Switcher */}
               <div className="space-y-1">
                 <div className="text-[10px] font-medium text-[var(--text-muted)]">
-                  切换形态
+                  基础形象（5 选 1）
                 </div>
-                <div className="grid grid-cols-4 gap-1">
+                <div className="grid grid-cols-5 gap-1">
                   {PET_SPECIES.map((sp) => (
                     <button
                       key={sp.id}
@@ -1476,7 +1646,7 @@ export function DesktopPetWindow() {
                           { pop: sp.label, pose: "happy" }
                         )
                       }
-                      className={`px-1.5 py-1 rounded-lg text-[10px] border truncate transition-colors cursor-pointer ${
+                      className={`px-1 py-1 rounded-lg text-[10px] border truncate transition-colors cursor-pointer ${
                         !pet.custom_avatar_id && pet.species === sp.id
                           ? "bg-[#D97757]/16 border-[#D97757]/45 text-[#D97757] font-semibold"
                           : "bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
@@ -1487,44 +1657,59 @@ export function DesktopPetWindow() {
                   ))}
                 </div>
                 {customAvatars.length > 0 && (
-                  <div className="flex flex-wrap gap-1 pt-0.5">
-                    {customAvatars.map((av) => {
-                      const active = pet.custom_avatar_id === av.id;
-                      const kindTag =
-                        av.kind === "vrm"
-                          ? "VRM"
-                          : av.kind === "glb"
-                          ? "GLB"
-                          : "2D";
-                      return (
-                        <button
-                          key={av.id}
-                          type="button"
-                          onClick={() =>
-                            void handleInteract(
-                              {
-                                action: "customize",
-                                customAvatarId: av.id,
-                              },
-                              { pop: `${av.name} ✨`, pose: "happy" }
-                            )
-                          }
-                          className={`inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full text-[10px] border transition-colors cursor-pointer ${
-                            active
-                              ? "bg-[#D97757]/16 border-[#D97757]/45 text-[#D97757] font-semibold"
-                              : "bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                          }`}
-                          title={`切换到 ${av.name} (${kindTag})`}
-                        >
-                          <span className="truncate max-w-[100px]">
-                            {av.name}
-                          </span>
-                          <span className="font-code text-[8.5px] opacity-75 shrink-0">
-                            {kindTag}
-                          </span>
-                        </button>
-                      );
-                    })}
+                  <div className="space-y-1 pt-1">
+                    <div className="text-[9.5px] font-medium text-[var(--text-muted)]">
+                      已安装 3D / 自定义形象（{customAvatars.length}）
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {customAvatars.map((av) => {
+                        const active = pet.custom_avatar_id === av.id;
+                        const kindTag =
+                          av.kind === "vrm"
+                            ? "VRM"
+                            : av.kind === "glb"
+                            ? "GLB"
+                            : "2D";
+                        const presetGender = presetGenderById[av.id];
+                        const syncedSpecies: PetSpecies | undefined =
+                          presetGender === "male"
+                            ? "anime_prince"
+                            : presetGender === "female"
+                            ? "anime_girl"
+                            : undefined;
+                        return (
+                          <button
+                            key={av.id}
+                            type="button"
+                            onClick={() =>
+                              void handleInteract(
+                                {
+                                  action: "customize",
+                                  ...(syncedSpecies
+                                    ? { species: syncedSpecies }
+                                    : {}),
+                                  customAvatarId: av.id,
+                                },
+                                { pop: `${av.name} ✨`, pose: "happy" }
+                              )
+                            }
+                            className={`inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full text-[10px] border transition-colors cursor-pointer ${
+                              active
+                                ? "bg-[#D97757]/16 border-[#D97757]/45 text-[#D97757] font-semibold"
+                                : "bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                            }`}
+                            title={`切换到 ${av.name} (${kindTag})`}
+                          >
+                            <span className="truncate max-w-[100px]">
+                              {av.name}
+                            </span>
+                            <span className="font-code text-[8.5px] opacity-75 shrink-0">
+                              {kindTag}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
               </div>

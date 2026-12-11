@@ -4700,7 +4700,7 @@ export function PetAvatar({
       matchedCustomAvatar.kind === "vrm" ||
       matchedCustomAvatar.kind === "glb"
     ) {
-      if (size < 52) {
+      if (size <= 56) {
         const monogram = (matchedCustomAvatar.name || pet.name || "3D")
           .trim()
           .slice(0, 1)

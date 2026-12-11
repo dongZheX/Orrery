@@ -45,7 +45,7 @@ fn escape_html(s: &str) -> String {
 
 fn is_dark_hex(hex: &str) -> bool {
     let clean = hex.trim().trim_start_matches('#');
-    if clean.len() != 6 {
+    if clean.len() != 6 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
     let r = u8::from_str_radix(&clean[0..2], 16).unwrap_or(250) as f32;
@@ -839,5 +839,14 @@ mod tests {
         assert!(!md.contains("未命名幻灯片"));
         assert!(md.contains("核心指标 同比 +42%"));
         assert!(!md.contains("ignored"));
+    }
+
+    #[test]
+    fn is_dark_hex_handles_multibyte_utf8_strings_without_panicking() {
+        assert!(!is_dark_hex("深蓝"));
+        assert!(!is_dark_hex("#深蓝"));
+        assert!(!is_dark_hex("FFFFFF"));
+        assert!(is_dark_hex("#111111"));
+        assert!(is_dark_hex("000000"));
     }
 }

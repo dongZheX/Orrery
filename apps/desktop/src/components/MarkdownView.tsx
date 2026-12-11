@@ -536,6 +536,55 @@ function renderTextBlock(body: string, isTrailingStream = false) {
   return elements;
 }
 
+const MathBlock = memo(function MathBlock({
+  body,
+  unclosed = false,
+}: {
+  body: string;
+  unclosed?: boolean;
+}) {
+  const html = useMemo(() => {
+    if (!body || unclosed) return "";
+    return renderKatex(body, true);
+  }, [body, unclosed]);
+
+  return (
+    <div className="my-3 overflow-x-auto py-2 px-3 rounded-xl bg-[var(--bg-card)]/60 text-center relative">
+      {unclosed && (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 mb-1.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-medium">
+          <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse" />
+          公式生成中…
+        </span>
+      )}
+      {body ? (
+        unclosed ? (
+          <pre className="text-left text-xs font-code text-[var(--text-secondary)] whitespace-pre-wrap break-words">
+            {body}
+          </pre>
+        ) : (
+          <div dangerouslySetInnerHTML={{ __html: html }} />
+        )
+      ) : (
+        <div className="text-xs text-[var(--text-muted)]">…</div>
+      )}
+    </div>
+  );
+});
+
+const TextBlock = memo(function TextBlock({
+  body,
+  isTrailingStream = false,
+}: {
+  body: string;
+  isTrailingStream?: boolean;
+}) {
+  const rendered = useMemo(
+    () => renderTextBlock(body, isTrailingStream),
+    [body, isTrailingStream]
+  );
+  return <div className="space-y-2">{rendered}</div>;
+});
+
 export const MarkdownView = memo(function MarkdownView({
   content,
   isStreaming = false,
@@ -569,32 +618,15 @@ export const MarkdownView = memo(function MarkdownView({
         }
         if (seg.kind === "math_block") {
           return (
-            <div
-              key={idx}
-              className="my-3 overflow-x-auto py-2 px-3 rounded-xl bg-[var(--bg-card)]/60 text-center relative"
-            >
-              {seg.unclosed && (
-                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 mb-1.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-medium">
-                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse" />
-                  公式生成中…
-                </span>
-              )}
-              {seg.body ? (
-                <div
-                  dangerouslySetInnerHTML={{
-                    __html: renderKatex(seg.body, true),
-                  }}
-                />
-              ) : (
-                <div className="text-xs text-[var(--text-muted)]">…</div>
-              )}
-            </div>
+            <MathBlock key={idx} body={seg.body} unclosed={seg.unclosed} />
           );
         }
         return (
-          <div key={idx} className="space-y-2">
-            {renderTextBlock(seg.body, isStreaming && isLast)}
-          </div>
+          <TextBlock
+            key={idx}
+            body={seg.body}
+            isTrailingStream={isStreaming && isLast}
+          />
         );
       })}
     </div>

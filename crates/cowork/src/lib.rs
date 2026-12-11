@@ -235,23 +235,40 @@ impl CoworkExecutor {
     pub async fn run_command(&self, command: &str, timeout_secs: u64) -> Result<String> {
         inspect_command_policy(command)?;
         let effective_timeout = timeout_secs.clamp(5, 180);
-        let child = Command::new("/bin/zsh")
-            .arg("-lc")
+        let mut cmd = Command::new("/bin/zsh");
+        cmd.arg("-lc")
             .arg(command)
             .current_dir(&self.workspace_root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+        let child = cmd.spawn()?;
+        #[cfg(unix)]
+        let mut pg_guard = ProcessGroupGuard::new(child.id());
 
-        let output = tokio::time::timeout(
+        let wait_res = tokio::time::timeout(
             Duration::from_secs(effective_timeout),
             child.wait_with_output(),
         )
-        .await
-        .map_err(|_| {
-            CoreError::Tool(format!("Command timed out after {effective_timeout}s"))
-        })??;
+        .await;
+
+        let output = match wait_res {
+            Ok(Ok(output)) => {
+                #[cfg(unix)]
+                pg_guard.disarm();
+                output
+            }
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                return Err(CoreError::Tool(format!(
+                    "Command timed out after {effective_timeout}s"
+                )));
+            }
+        };
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -269,6 +286,39 @@ impl CoworkExecutor {
             combined.push('\n');
         }
         Ok(combined)
+    }
+}
+
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pgid: Option<u32>,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(pgid: Option<u32>) -> Self {
+        Self { pgid }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.pgid.take()
+            && pgid > 0
+        {
+            let target = format!("-{pgid}");
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 
@@ -1000,5 +1050,36 @@ mod tests {
         }
         assert!(clis.iter().any(|c| c.name == "python3"));
         assert!(clis.iter().any(|c| c.name == "rustc"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_drop_kills_entire_process_group() {
+        let dir = std::env::temp_dir().join(format!("cr_cowork_pg_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let exec = CoworkExecutor::new(&dir);
+        let script = format!("sleep 30 & echo $! > '{}' ; wait", pid_file.display());
+
+        let fut = exec.run_command(&script, 30);
+        let res = tokio::time::timeout(Duration::from_millis(300), fut).await;
+        assert!(res.is_err(), "command should be cancelled before completing");
+
+        // Give the OS a moment to reap the killed grandchild
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(pid_str) = fs::read_to_string(&pid_file) {
+            let pid = pid_str.trim();
+            if !pid.is_empty() {
+                let alive = std::process::Command::new("/bin/kill")
+                    .args(["-0", pid])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                assert!(!alive, "grandchild process {pid} should have been killed");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

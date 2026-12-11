@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{Timelike, Utc};
 use cr_browser::{browser_tool_definitions, BrowserController, BrowserPageSnapshot};
 use cr_computer_use::{computer_use_tool_definitions, ComputerActionInput, MacComputerUse};
 use cr_core::{
@@ -51,6 +51,42 @@ pub type ApprovalMap = Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecisio
 pub type EvalCallbackMap = Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>;
 pub type BrowserPaneRect = Arc<Mutex<Option<(f64, f64, f64, f64)>>>;
 
+#[derive(Debug, Default)]
+pub struct CancelHandle {
+    flag: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl CancelHandle {
+    pub fn new() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 pub struct AgentContext {
     pub app: AppHandle,
     pub storage: Storage,
@@ -59,7 +95,7 @@ pub struct AgentContext {
     pub computer_use: MacComputerUse,
     pub inbox: SessionInbox,
     pub trajectory: TrajectoryStore,
-    pub cancel_flag: Arc<AtomicBool>,
+    pub cancel_handle: Arc<CancelHandle>,
     pub pending_approvals: ApprovalMap,
     pub auto_approve_sessions: Arc<Mutex<HashSet<String>>>,
     pub last_cursor_pos: Arc<Mutex<(f64, f64)>>,
@@ -96,22 +132,36 @@ fn pet_usage_metrics(usage: &cr_core::TokenUsage) -> (u64, u32) {
     (total_tokens, cache_hit_pct)
 }
 
-fn record_pet_work(
+fn record_pet_work_batch(
     ctx: &AgentContext,
     tokens: u64,
-    tool_name: Option<&str>,
+    tool_names: &[&str],
     cache_hit_pct: u32,
     completed_turn: bool,
     is_personal_pet_session: bool,
 ) {
-    if let Ok(mut pet) = ctx.storage.load_pet_state() {
-        pet.record_work(tokens, tool_name, cache_hit_pct, completed_turn, Utc::now());
+    if tokens == 0 && tool_names.is_empty() && cache_hit_pct < 50 && !completed_turn {
+        return;
+    }
+    let now = Utc::now();
+    if let Ok(pet) = ctx.storage.update_pet_state(|pet| {
+        if tool_names.is_empty() {
+            pet.record_work(tokens, None, cache_hit_pct, completed_turn, now);
+        } else {
+            for (idx, tool_name) in tool_names.iter().enumerate() {
+                if idx == 0 {
+                    pet.record_work(tokens, Some(tool_name), cache_hit_pct, completed_turn, now);
+                } else {
+                    pet.record_work(0, Some(tool_name), 0, false, now);
+                }
+            }
+        }
         if completed_turn && is_personal_pet_session {
             pet.affection = pet.affection.saturating_add(5).min(1000);
         }
-        if ctx.storage.save_pet_state(&pet).is_ok() {
-            let _ = ctx.app.emit("pet-state-updated", &pet);
-        }
+        Ok(pet.clone())
+    }) {
+        let _ = ctx.app.emit("pet-state-updated", &pet);
     }
 }
 
@@ -225,14 +275,9 @@ async fn request_approval_inner(
         },
     );
 
-    let cancel_watch = ctx.cancel_flag.clone();
     let decision = tokio::select! {
         res = rx => res.unwrap_or(ApprovalDecision::Deny),
-        _ = async move {
-            while !cancel_watch.load(Ordering::SeqCst) {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        } => ApprovalDecision::Deny,
+        _ = ctx.cancel_handle.cancelled() => ApprovalDecision::Deny,
         _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => ApprovalDecision::Deny,
     };
 
@@ -1368,7 +1413,7 @@ async fn run_agent_turn_inner(
                     json!({ "status": status }),
                 );
 
-                if status == "cancelled" || ctx.cancel_flag.load(Ordering::SeqCst) {
+                if status == "cancelled" || ctx.cancel_handle.is_cancelled() {
                     break;
                 }
 
@@ -1556,7 +1601,16 @@ async fn run_single_turn(
         }
         memory_ctx.push_str(&schedule_summary);
 
-        if pet.care.screen_context_awareness {
+        let local_hour = chrono::Local::now().hour() as u8;
+        let orrery_is_focused = ctx
+            .app
+            .webview_windows()
+            .values()
+            .any(|w| w.is_focused().unwrap_or(false));
+        if pet.care.screen_context_awareness
+            && !orrery_is_focused
+            && !pet.care.is_quiet_hour(local_hour)
+        {
             let fg_app = tokio::time::timeout(
                 std::time::Duration::from_millis(1200),
                 tokio::task::spawn_blocking(crate::read_frontmost_app_context),
@@ -1578,7 +1632,7 @@ async fn run_single_turn(
     let mcp_defs = mcp_tools_to_definitions(&mcp_tools);
 
     // If user clicked Stop during pre-flight setup/MCP discovery, exit cleanly.
-    if ctx.cancel_flag.load(Ordering::SeqCst) {
+    if ctx.cancel_handle.is_cancelled() {
         emit_event(
             &ctx.app,
             AgentEvent::MessageDone {
@@ -1650,7 +1704,16 @@ async fn run_single_turn(
     let mut turn_status: &'static str = "max_steps_reached";
 
     for round in 0..max_rounds {
-        if ctx.cancel_flag.load(Ordering::SeqCst) {
+        if ctx.cancel_handle.is_cancelled() {
+            if round == 0 {
+                emit_event(
+                    &ctx.app,
+                    AgentEvent::MessageDone {
+                        session_id: session_id.to_string(),
+                        message_id: initial_msg_id.clone(),
+                    },
+                );
+            }
             turn_status = "cancelled";
             break;
         }
@@ -1677,7 +1740,7 @@ async fn run_single_turn(
                     format!("Step {step} completed"),
                     json!({ "status": "completed" }),
                 );
-                if ctx.cancel_flag.load(Ordering::SeqCst) {
+                if ctx.cancel_handle.is_cancelled() {
                     turn_status = "cancelled";
                     break;
                 }
@@ -1801,7 +1864,7 @@ async fn run_single_step(
     let mut final_completion: Option<CompletionResponse> = None;
     let mut effective_max_tokens = rt.settings.max_output_tokens.clamp(4096, 131_072);
     for attempt in 0..rt.retry_policy.max_attempts {
-        if rt.ctx.cancel_flag.load(Ordering::SeqCst) {
+        if rt.ctx.cancel_handle.is_cancelled() {
             emit_event(
                 &rt.ctx.app,
                 AgentEvent::MessageDone {
@@ -1952,14 +2015,9 @@ async fn run_single_step(
             thinking_budget: rt.settings.thinking_budget_tokens,
         };
 
-        let cancel_watch = rt.ctx.cancel_flag.clone();
         let response = tokio::select! {
             res = rt.router.stream_complete(&req, tx) => Some(res),
-            _ = async move {
-                while !cancel_watch.load(Ordering::SeqCst) {
-                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-                }
-            } => None,
+            _ = rt.ctx.cancel_handle.cancelled() => None,
         };
         let _ = forward_task.await;
 
@@ -1980,7 +2038,7 @@ async fn run_single_step(
                 break;
             }
             Err(err) => {
-                if rt.ctx.cancel_flag.load(Ordering::SeqCst) {
+                if rt.ctx.cancel_handle.is_cancelled() {
                     save_partial_cancelled_message(
                         rt.ctx,
                         rt.session,
@@ -2098,14 +2156,9 @@ async fn run_single_step(
                         },
                     );
 
-                    let cancel_backoff = rt.ctx.cancel_flag.clone();
                     let cancelled = tokio::select! {
                         _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => false,
-                        _ = async move {
-                            while !cancel_backoff.load(Ordering::SeqCst) {
-                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                            }
-                        } => true,
+                        _ = rt.ctx.cancel_handle.cancelled() => true,
                     };
                     if cancelled {
                         emit_event(
@@ -2161,10 +2214,10 @@ async fn run_single_step(
         .collect();
 
     if tool_calls.is_empty() {
-        record_pet_work(
+        record_pet_work_batch(
             rt.ctx,
             step_tokens,
-            None,
+            &[],
             cache_hit_pct,
             true,
             rt.is_personal_pet_session,
@@ -2179,22 +2232,11 @@ async fn run_single_step(
         let steers_injected = drain_step_steers(rt.ctx, session_id, rt.turn, step)?;
         if steers_injected > 0 {
             state.cached_messages = None;
-            if !rt.ctx.cancel_flag.load(Ordering::SeqCst) {
+            if !rt.ctx.cancel_handle.is_cancelled() {
                 return Ok(StepOutcome::Continue);
             }
         }
         return Ok(StepOutcome::Finished("completed"));
-    }
-
-    if step_tokens > 0 || cache_hit_pct >= 50 {
-        record_pet_work(
-            rt.ctx,
-            step_tokens,
-            None,
-            cache_hit_pct,
-            false,
-            rt.is_personal_pet_session,
-        );
     }
 
     // Parallel read-only vs serial mutating tool wave execution
@@ -2239,10 +2281,12 @@ async fn run_single_step(
                 let futs = idxs.iter().map(|&idx| {
                     let (_, ref tool_name, ref input) = tool_calls[idx];
                     async move {
-                        let outcome = if rt.ctx.cancel_flag.load(Ordering::SeqCst) {
-                            ("Cancelled by user.".to_string(), true, None)
-                        } else {
-                            match execute_tool(
+                        let outcome = tokio::select! {
+                            biased;
+                            _ = rt.ctx.cancel_handle.cancelled() => {
+                                ("Cancelled by user.".to_string(), true, None)
+                            }
+                            res = execute_tool(
                                 rt.ctx,
                                 session_id,
                                 rt.turn,
@@ -2253,9 +2297,7 @@ async fn run_single_step(
                                 rt.settings,
                                 tool_name,
                                 input,
-                            )
-                            .await
-                            {
+                            ) => match res {
                                 Ok((out, img)) => (out, false, img),
                                 Err(e) => (format!("Error: {e}"), true, None),
                             }
@@ -2271,10 +2313,12 @@ async fn run_single_step(
             ToolWave::Parallel(idxs) => {
                 for idx in idxs {
                     let (_, ref tool_name, ref input) = tool_calls[idx];
-                    let outcome = if rt.ctx.cancel_flag.load(Ordering::SeqCst) {
-                        ("Cancelled by user.".to_string(), true, None)
-                    } else {
-                        match execute_tool(
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = rt.ctx.cancel_handle.cancelled() => {
+                            ("Cancelled by user.".to_string(), true, None)
+                        }
+                        res = execute_tool(
                             rt.ctx,
                             session_id,
                             rt.turn,
@@ -2285,9 +2329,7 @@ async fn run_single_step(
                             rt.settings,
                             tool_name,
                             input,
-                        )
-                        .await
-                        {
+                        ) => match res {
                             Ok((out, img)) => (out, false, img),
                             Err(e) => (format!("Error: {e}"), true, None),
                         }
@@ -2297,10 +2339,12 @@ async fn run_single_step(
             }
             ToolWave::Serial(idx) => {
                 let (_, ref tool_name, ref input) = tool_calls[idx];
-                let outcome = if rt.ctx.cancel_flag.load(Ordering::SeqCst) {
-                    ("Cancelled by user.".to_string(), true, None)
-                } else {
-                    match execute_tool(
+                let outcome = tokio::select! {
+                    biased;
+                    _ = rt.ctx.cancel_handle.cancelled() => {
+                        ("Cancelled by user.".to_string(), true, None)
+                    }
+                    res = execute_tool(
                         rt.ctx,
                         session_id,
                         rt.turn,
@@ -2311,9 +2355,7 @@ async fn run_single_step(
                         rt.settings,
                         tool_name,
                         input,
-                    )
-                    .await
-                    {
+                    ) => match res {
                         Ok((out, img)) => (out, false, img),
                         Err(e) => (format!("Error: {e}"), true, None),
                     }
@@ -2342,14 +2384,6 @@ async fn run_single_step(
                 image_base64: img_b64.clone(),
             },
         );
-        record_pet_work(
-            rt.ctx,
-            0,
-            Some(&tool_name),
-            0,
-            false,
-            rt.is_personal_pet_session,
-        );
 
         resolved_outputs.push((is_error, output.clone()));
 
@@ -2362,6 +2396,19 @@ async fn run_single_step(
             image_media_type: Some("image/png".into()),
         });
     }
+
+    let step_tool_names: Vec<&str> = tool_calls_pairs
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    record_pet_work_batch(
+        rt.ctx,
+        step_tokens,
+        &step_tool_names,
+        cache_hit_pct,
+        false,
+        rt.is_personal_pet_session,
+    );
 
     let tool_msg = Message::new(session_id, Role::User, tool_result_blocks);
     rt.ctx.storage.save_message(&tool_msg)?;
@@ -2509,14 +2556,13 @@ async fn execute_tool(
         return Ok((out, None));
     }
 
-    // Muse Sentinel High-Risk Guardrail: cannot be bypassed by session auto-approve.
-    let sentinel_enabled = ctx
-        .storage
-        .load_pet_state()
-        .map(|p| p.care.sentinel_guard_enabled)
-        .unwrap_or(true);
-    if sentinel_enabled
-        && let Some(reason) = is_sentinel_high_risk(name, input)
+    // Muse Sentinel High-Risk Guardrail: check risk pattern first to avoid SQLite load on safe tools.
+    if let Some(reason) = is_sentinel_high_risk(name, input)
+        && ctx
+            .storage
+            .load_pet_state()
+            .map(|p| p.care.sentinel_guard_enabled)
+            .unwrap_or(true)
     {
         let allowed = request_approval_force(
             ctx,
@@ -3315,18 +3361,19 @@ async fn execute_tool(
             let daily_time = input.get("daily_time").and_then(|v| v.as_str());
             let note = input.get("note").and_then(|v| v.as_str());
 
-            let mut pet = ctx.storage.load_pet_state()?;
-            let (rem, updated) = crate::upsert_companion_reminder_on_pet(
-                &mut pet,
-                title,
-                kind,
-                interval_minutes,
-                daily_time,
-                delay_minutes,
-                note,
-                Utc::now(),
-            )?;
-            ctx.storage.save_pet_state(&pet)?;
+            let (pet, rem, updated) = ctx.storage.update_pet_state(|pet| {
+                let (rem, updated) = crate::upsert_companion_reminder_on_pet(
+                    pet,
+                    title,
+                    kind,
+                    interval_minutes,
+                    daily_time,
+                    delay_minutes,
+                    note,
+                    Utc::now(),
+                )?;
+                Ok((pet.clone(), rem, updated))
+            })?;
             let _ = ctx.app.emit("pet-state-updated", &pet);
 
             let schedule_desc = if let Some(target) = rem.fire_at {
@@ -3456,11 +3503,12 @@ async fn execute_tool(
                 ));
             }
 
-            let mut pet = ctx.storage.load_pet_state()?;
-            for item in &created {
-                pet.daily_schedule.push(item.clone());
-            }
-            ctx.storage.save_pet_state(&pet)?;
+            let pet = ctx.storage.update_pet_state(|pet| {
+                for item in &created {
+                    pet.daily_schedule.push(item.clone());
+                }
+                Ok(pet.clone())
+            })?;
             let _ = ctx.app.emit("pet-state-updated", &pet);
 
             let lines: Vec<String> = created
@@ -3544,18 +3592,18 @@ async fn execute_tool(
                 .get("remove")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let mut pet = ctx.storage.load_pet_state()?;
-
             if remove {
-                let pos = pet
-                    .daily_schedule
-                    .iter()
-                    .position(|it| it.id == id)
-                    .ok_or_else(|| {
-                        cr_core::CoreError::NotFound(format!("未找到日程项: {id}"))
-                    })?;
-                let removed = pet.daily_schedule.remove(pos);
-                ctx.storage.save_pet_state(&pet)?;
+                let (pet, removed) = ctx.storage.update_pet_state(|pet| {
+                    let pos = pet
+                        .daily_schedule
+                        .iter()
+                        .position(|it| it.id == id)
+                        .ok_or_else(|| {
+                            cr_core::CoreError::NotFound(format!("未找到日程项: {id}"))
+                        })?;
+                    let removed = pet.daily_schedule.remove(pos);
+                    Ok((pet.clone(), removed))
+                })?;
                 let _ = ctx.app.emit("pet-state-updated", &pet);
                 return Ok((
                     format!("已删除日程「{}」(id={})。", removed.title, removed.id),
@@ -3563,25 +3611,20 @@ async fn execute_tool(
                 ));
             }
 
-            let item = pet
-                .daily_schedule
-                .iter_mut()
-                .find(|it| it.id == id)
-                .ok_or_else(|| cr_core::CoreError::NotFound(format!("未找到日程项: {id}")))?;
-
-            if let Some(completed) = input.get("completed").and_then(|v| v.as_bool()) {
-                item.completed = completed;
-            }
-            if let Some(title_raw) = input.get("title").and_then(|v| v.as_str()) {
-                let trimmed = title_raw.trim();
-                if trimmed.is_empty() {
-                    return Err(cr_core::CoreError::Tool(
-                        "daily_schedule_update: 'title' cannot be empty".into(),
-                    ));
+            let new_completed = input.get("completed").and_then(|v| v.as_bool());
+            let new_title = match input.get("title").and_then(|v| v.as_str()) {
+                Some(title_raw) => {
+                    let trimmed = title_raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(cr_core::CoreError::Tool(
+                            "daily_schedule_update: 'title' cannot be empty".into(),
+                        ));
+                    }
+                    Some(trimmed.to_string())
                 }
-                item.title = trimmed.to_string();
-            }
-            if let Some(start_val) = input.get("start_time") {
+                None => None,
+            };
+            let new_start_opt = if let Some(start_val) = input.get("start_time") {
                 let new_start = if start_val.is_null() {
                     None
                 } else if let Some(raw) = start_val.as_str() {
@@ -3600,13 +3643,11 @@ async fn execute_tool(
                         "daily_schedule_update: 'start_time' must be a string or null".into(),
                     ));
                 };
-                if item.start_time != new_start {
-                    item.start_time = new_start;
-                    item.reminded_before = false;
-                    item.reminded_at_start = false;
-                }
-            }
-            if let Some(end_val) = input.get("end_time") {
+                Some(new_start)
+            } else {
+                None
+            };
+            let new_end_opt = if let Some(end_val) = input.get("end_time") {
                 let new_end = if end_val.is_null() {
                     None
                 } else if let Some(raw) = end_val.as_str() {
@@ -3625,39 +3666,70 @@ async fn execute_tool(
                         "daily_schedule_update: 'end_time' must be a string or null".into(),
                     ));
                 };
-                item.end_time = new_end;
-            }
-            if let Some(lead) = input.get("lead_minutes").and_then(|v| v.as_u64()) {
-                let clamped = (lead as u32).clamp(0, 120);
-                if item.lead_minutes != clamped {
+                Some(new_end)
+            } else {
+                None
+            };
+            let new_lead = input
+                .get("lead_minutes")
+                .and_then(|v| v.as_u64())
+                .map(|lead| (lead as u32).clamp(0, 120));
+            let new_note = input
+                .get("note")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string());
+
+            let (pet, summary_line) = ctx.storage.update_pet_state(|pet| {
+                let item = pet
+                    .daily_schedule
+                    .iter_mut()
+                    .find(|it| it.id == id)
+                    .ok_or_else(|| cr_core::CoreError::NotFound(format!("未找到日程项: {id}")))?;
+
+                if let Some(completed) = new_completed {
+                    item.completed = completed;
+                }
+                if let Some(title) = new_title {
+                    item.title = title;
+                }
+                if let Some(new_start) = new_start_opt
+                    && item.start_time != new_start
+                {
+                    item.start_time = new_start;
+                    item.reminded_before = false;
+                    item.reminded_at_start = false;
+                }
+                if let Some(new_end) = new_end_opt {
+                    item.end_time = new_end;
+                }
+                if let Some(clamped) = new_lead
+                    && item.lead_minutes != clamped
+                {
                     item.lead_minutes = clamped;
                     item.reminded_before = false;
                 }
-            }
-            if let Some(note) = input.get("note").and_then(|v| v.as_str()) {
-                item.note = note.trim().to_string();
-            }
+                if let Some(note) = new_note {
+                    item.note = note;
+                }
 
-            let updated_id = item.id.clone();
-            let updated_date = item.date.clone();
-            let updated_title = item.title.clone();
-            let updated_status = if item.completed { "已完成" } else { "待办" };
-            let updated_time = match (&item.start_time, &item.end_time) {
-                (Some(s), Some(e)) => format!("{s}-{e}"),
-                (Some(s), None) => s.clone(),
-                _ => "全天".to_string(),
-            };
-            let updated_lead = item.lead_minutes;
-
-            ctx.storage.save_pet_state(&pet)?;
+                let updated_id = item.id.clone();
+                let updated_date = item.date.clone();
+                let updated_title = item.title.clone();
+                let updated_status = if item.completed { "已完成" } else { "待办" };
+                let updated_time = match (&item.start_time, &item.end_time) {
+                    (Some(s), Some(e)) => format!("{s}-{e}"),
+                    (Some(s), None) => s.clone(),
+                    _ => "全天".to_string(),
+                };
+                let updated_lead = item.lead_minutes;
+                let line = format!(
+                    "已更新日程「{updated_title}」(id={updated_id}, 日期={updated_date}, 时间={updated_time}, 提前提醒={updated_lead}分钟, 状态={updated_status})。"
+                );
+                Ok((pet.clone(), line))
+            })?;
             let _ = ctx.app.emit("pet-state-updated", &pet);
 
-            Ok((
-                format!(
-                    "已更新日程「{updated_title}」(id={updated_id}, 日期={updated_date}, 时间={updated_time}, 提前提醒={updated_lead}分钟, 状态={updated_status})。"
-                ),
-                None,
-            ))
+            Ok((summary_line, None))
         }
         "macos_calendar_today" => {
             let days_ahead = input
@@ -6784,5 +6856,28 @@ mod tests {
                 "browser_interact schema missing property '{required_prop}'"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_handle_wakes_immediately_before_and_after_cancel() {
+        let handle = Arc::new(CancelHandle::new());
+        let h2 = handle.clone();
+        let waiter = tokio::spawn(async move {
+            h2.cancelled().await;
+            true
+        });
+        tokio::task::yield_now().await;
+        handle.cancel();
+        let woke = tokio::time::timeout(std::time::Duration::from_millis(200), waiter)
+            .await
+            .expect("cancel waiter should wake immediately")
+            .unwrap();
+        assert!(woke);
+        assert!(handle.is_cancelled());
+
+        // Already-cancelled handle returns immediately without hanging
+        tokio::time::timeout(std::time::Duration::from_millis(50), handle.cancelled())
+            .await
+            .expect("already-cancelled handle should resolve immediately");
     }
 }

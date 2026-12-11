@@ -278,6 +278,45 @@ impl Storage {
         Ok(())
     }
 
+    /// Atomically loads, mutates, and persists `PetState` inside a single `BEGIN IMMEDIATE`
+    /// SQLite transaction so concurrent updates never suffer lost-update races.
+    pub fn update_pet_state<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut PetState) -> Result<R>,
+    {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let row: Option<String> = tx
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'pet_state'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut pet: PetState = match row.as_deref() {
+            Some(json) => serde_json::from_str(json)?,
+            None => PetState::default(),
+        };
+
+        let result = f(&mut pet)?;
+        let new_json = serde_json::to_string(&pet)?;
+        if row.as_deref() != Some(new_json.as_str()) {
+            tx.execute(
+                "INSERT INTO settings (key, value_json) VALUES ('pet_state', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                params![new_json],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(result)
+    }
+
     // ---- Sessions ----
 
     pub fn create_session(&self, session: &Session) -> Result<()> {
@@ -386,9 +425,22 @@ impl Storage {
         workspace_dir: Option<Option<&str>>,
         pinned: Option<bool>,
     ) -> Result<Session> {
-        let mut s = self
-            .get_session(id)?
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut s = tx
+            .query_row(
+                "SELECT id, title, mode, provider, model, project_id, workspace_dir, pinned, archived, sync_version, created_at, updated_at
+                 FROM sessions WHERE id = ?1",
+                params![id],
+                Self::row_to_session,
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?
             .ok_or_else(|| CoreError::NotFound(format!("session {id}")))?;
+
         if let Some(t) = title {
             s.title = t.to_string();
         }
@@ -409,7 +461,33 @@ impl Storage {
         }
         s.sync_version += 1;
         s.updated_at = Utc::now();
-        self.upsert_session(&s)?;
+
+        tx.execute(
+            "UPDATE sessions SET
+                title = ?1,
+                mode = ?2,
+                provider = ?3,
+                model = ?4,
+                workspace_dir = ?5,
+                pinned = ?6,
+                sync_version = ?7,
+                updated_at = ?8
+             WHERE id = ?9",
+            params![
+                s.title,
+                serde_json::to_string(&s.mode)?,
+                serde_json::to_string(&s.provider)?,
+                s.model,
+                s.workspace_dir,
+                s.pinned as i32,
+                s.sync_version,
+                s.updated_at.to_rfc3339(),
+                s.id,
+            ],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(s)
     }
 
@@ -500,16 +578,105 @@ impl Storage {
     }
 
     pub fn save_message(&self, msg: &Message) -> Result<()> {
-        let conn = self.lock_conn()?;
-        Self::save_message_raw(&conn, msg)?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        Self::save_message_raw(&tx, msg)?;
 
         let now = Utc::now().to_rfc3339();
-        conn.execute(
+        tx.execute(
             "UPDATE sessions SET updated_at = ?1, sync_version = sync_version + 1 WHERE id = ?2",
             params![now, msg.session_id],
         )
         .map_err(|e| CoreError::Storage(e.to_string()))?;
 
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn count_messages(&self, session_id: &str) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Atomically deletes only the specified `older_ids` (and their FTS entries) for `session_id`
+    /// and inserts `summary_msg`, preserving any messages appended concurrently during compaction.
+    pub fn compact_messages_by_ids(
+        &self,
+        session_id: &str,
+        older_ids: &[String],
+        summary_msg: &Message,
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if !exists {
+            return Err(CoreError::NotFound(format!("session {session_id}")));
+        }
+
+        for chunk in older_ids.chunks(400) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let fts_sql = format!(
+                "DELETE FROM messages_fts WHERE session_id = ?1 AND message_id IN ({placeholders})"
+            );
+            let msg_sql = format!(
+                "DELETE FROM messages WHERE session_id = ?1 AND id IN ({placeholders})"
+            );
+            let _ = tx.execute(
+                &fts_sql,
+                rusqlite::params_from_iter(
+                    std::iter::once(session_id).chain(chunk.iter().map(String::as_str)),
+                ),
+            );
+            tx.execute(
+                &msg_sql,
+                rusqlite::params_from_iter(
+                    std::iter::once(session_id).chain(chunk.iter().map(String::as_str)),
+                ),
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+
+        if summary_msg.session_id == session_id {
+            Self::save_message_raw(&tx, summary_msg)?;
+        } else {
+            let mut normalized = summary_msg.clone();
+            normalized.session_id = session_id.to_string();
+            Self::save_message_raw(&tx, &normalized)?;
+        }
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE sessions SET updated_at = ?1, sync_version = sync_version + 1 WHERE id = ?2",
+            params![now, session_id],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -2069,6 +2236,129 @@ mod tests {
             store.replace_session_messages("missing-session", &[]),
             Err(CoreError::NotFound(_))
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_messages_by_ids_preserves_concurrently_appended_messages() {
+        let (dir, store) = temp_storage("compact_by_ids");
+        let s = Session::new(
+            "Eternal Companion",
+            SessionMode::Chat,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            None,
+        );
+        store.create_session(&s).unwrap();
+
+        let t0 = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mk = |id: &str, role: Role, text: &str, secs: i64| {
+            let mut m = Message::new(
+                &s.id,
+                role,
+                vec![ContentBlock::Text {
+                    text: text.to_string(),
+                }],
+            );
+            m.id = id.to_string();
+            m.created_at = t0 + chrono::Duration::seconds(secs);
+            m
+        };
+
+        let old1 = mk("old-1", Role::User, "ancient_alpha_topic", 0);
+        let old2 = mk("old-2", Role::Assistant, "ancient_beta_reply", 10);
+        let recent1 = mk("recent-1", Role::User, "recent_gamma_turn", 20);
+        store.save_message(&old1).unwrap();
+        store.save_message(&old2).unwrap();
+        store.save_message(&recent1).unwrap();
+        assert_eq!(store.count_messages(&s.id).unwrap(), 3);
+
+        // Simulate a concurrent user message arriving while an LLM summary call is in-flight
+        let concurrent_msg = mk(
+            "concurrent-1",
+            Role::User,
+            "brand_new_concurrent_delta_message",
+            30,
+        );
+        store.save_message(&concurrent_msg).unwrap();
+        assert_eq!(store.count_messages(&s.id).unwrap(), 4);
+
+        let ver_before = store.get_session(&s.id).unwrap().unwrap().sync_version;
+        let mut summary = Message::new(
+            &s.id,
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text: "<eternal_memory_summary>compacted_summary_omega</eternal_memory_summary>"
+                    .into(),
+            }],
+        );
+        summary.id = "summary-1".into();
+        summary.created_at = recent1.created_at - chrono::Duration::milliseconds(1);
+
+        store
+            .compact_messages_by_ids(&s.id, &[old1.id.clone(), old2.id.clone()], &summary)
+            .unwrap();
+
+        assert_eq!(store.count_messages(&s.id).unwrap(), 3);
+        let listed = store.list_messages(&s.id).unwrap();
+        let ids: Vec<&str> = listed.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["summary-1", "recent-1", "concurrent-1"]);
+
+        // Old messages removed from FTS; summary + recent + concurrent message remain searchable
+        assert!(store.search_sessions("ancient_alpha_topic").unwrap().is_empty());
+        assert!(store.search_sessions("ancient_beta_reply").unwrap().is_empty());
+        assert_eq!(store.search_sessions("compacted_summary_omega").unwrap().len(), 1);
+        assert_eq!(
+            store
+                .search_sessions("brand_new_concurrent_delta_message")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let ver_after = store.get_session(&s.id).unwrap().unwrap().sync_version;
+        assert_eq!(ver_after, ver_before + 1);
+
+        assert!(matches!(
+            store.compact_messages_by_ids("missing-session", &[], &summary),
+            Err(CoreError::NotFound(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_pet_state_is_atomic_under_concurrent_updates_and_rolls_back_on_error() {
+        let (dir, store) = temp_storage("atomic_pet");
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let st = store.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..10 {
+                    st.update_pet_state(|pet| {
+                        pet.total_pets += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(store.load_pet_state().unwrap().total_pets, 80);
+
+        // Returning Err rolls back mutations cleanly
+        let err_res: Result<()> = store.update_pet_state(|pet| {
+            pet.total_pets = 9999;
+            Err(CoreError::Storage("simulated failure".into()))
+        });
+        assert!(err_res.is_err());
+        assert_eq!(store.load_pet_state().unwrap().total_pets, 80);
 
         let _ = fs::remove_dir_all(&dir);
     }

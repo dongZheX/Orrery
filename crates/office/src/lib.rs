@@ -430,12 +430,13 @@ pub struct SlideInspectionReport {
 }
 
 fn hex_to_rgb(hex: &str) -> Option<(u8, u8, u8)> {
-    if hex.len() != 6 {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() != 6 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
     Some((r, g, b))
 }
 
@@ -2088,5 +2089,13 @@ mod tests {
         assert!(!dense.passed);
         assert!(dense.warnings.iter().any(|w| w.contains("Overly dense slide")));
         assert!(dense.summary.starts_with("NEEDS REVISION"));
+    }
+
+    #[test]
+    fn hex_to_rgb_handles_multibyte_utf8_strings_without_panicking() {
+        assert_eq!(hex_to_rgb("深蓝"), None);
+        assert_eq!(hex_to_rgb("#深蓝"), None);
+        assert_eq!(hex_to_rgb("1a2B3c"), Some((0x1a, 0x2b, 0x3c)));
+        assert_eq!(hex_to_rgb("#FF00AA"), Some((0xff, 0x00, 0xaa)));
     }
 }

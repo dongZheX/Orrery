@@ -2,16 +2,16 @@ mod agent;
 
 use agent::{
     animate_cursor_overlay, run_agent_turn, update_cursor_overlay_window, AgentContext,
-    ApprovalDecision, ApprovalMap, BrowserPaneRect, EvalCallbackMap,
+    ApprovalDecision, ApprovalMap, BrowserPaneRect, CancelHandle, EvalCallbackMap,
 };
 use chrono::Timelike;
 use cr_browser::{BrowserController, BrowserPageSnapshot};
 use cr_computer_use::{AxNodeInfo, MacComputerUse, ScreenInfo, WindowInfo};
 use cr_core::{
-    default_app_data_dir, default_model_catalog, normalize_daily_hhmm, AppSettings, Artifact,
-    ArtifactKind, ArtifactVersion, CompanionCareConfig, CompanionReminder, DailyScheduleItem,
-    FileCheckpoint, ModelDescriptor, PetState, Project, ProviderKind, ScheduledTask, Session,
-    SessionMode,
+    default_app_data_dir, default_model_catalog, normalize_daily_hhmm, AgentEvent, AppSettings,
+    Artifact, ArtifactKind, ArtifactVersion, CompanionCareConfig, CompanionReminder,
+    DailyScheduleItem, FileCheckpoint, ModelDescriptor, PetState, Project, ProviderKind,
+    ScheduledTask, Session, SessionMode,
 };
 use cr_cowork::{detect_local_agent_clis, CoworkExecutor, FileEntry, LocalCliInfo};
 use cr_harness::{SessionInbox, TrajectoryEvent, TrajectoryStore};
@@ -47,7 +47,7 @@ pub struct AppState {
     pub computer_use: MacComputerUse,
     pub inbox: SessionInbox,
     pub trajectory: TrajectoryStore,
-    pub active_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub active_cancels: Arc<Mutex<HashMap<String, Arc<CancelHandle>>>>,
     pub pending_approvals: ApprovalMap,
     pub auto_approve_sessions: Arc<Mutex<HashSet<String>>>,
     pub last_cursor_pos: Arc<Mutex<(f64, f64)>>,
@@ -466,6 +466,41 @@ struct AttachmentPayload {
     data_base64: String,
 }
 
+struct ActiveTurnGuard {
+    app: AppHandle,
+    active_cancels: Arc<Mutex<HashMap<String, Arc<CancelHandle>>>>,
+    cancel_handle: Arc<CancelHandle>,
+    session_id: String,
+    completed: bool,
+}
+
+impl ActiveTurnGuard {
+    fn disarm(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.active_cancels.lock()
+            && map
+                .get(&self.session_id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.cancel_handle))
+        {
+            map.remove(&self.session_id);
+        }
+        if !self.completed {
+            let _ = self.app.emit(
+                "agent-event",
+                &AgentEvent::Error {
+                    session_id: self.session_id.clone(),
+                    message: "Agent task terminated unexpectedly. Please retry.".into(),
+                },
+            );
+        }
+    }
+}
+
 fn dispatch_agent_message(
     app: AppHandle,
     state: &AppState,
@@ -473,18 +508,19 @@ fn dispatch_agent_message(
     text: String,
     att_vec: Vec<(String, String)>,
 ) -> Result<(), String> {
-    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_handle = Arc::new(CancelHandle::new());
     {
         let mut map = state.active_cancels.lock().map_err(err_str)?;
         if let Some(existing) = map.get(&session_id)
-            && !existing.load(Ordering::SeqCst)
+            && !existing.is_cancelled()
         {
             state.inbox.enqueue_steer(&session_id, text, att_vec);
             return Ok(());
         }
-        map.insert(session_id.clone(), cancel_flag.clone());
+        map.insert(session_id.clone(), cancel_handle.clone());
     }
 
+    let app_guard = app.clone();
     let ctx = AgentContext {
         app,
         storage: state.storage.clone(),
@@ -493,7 +529,7 @@ fn dispatch_agent_message(
         computer_use: state.computer_use.clone(),
         inbox: state.inbox.clone(),
         trajectory: state.trajectory.clone(),
-        cancel_flag,
+        cancel_handle,
         pending_approvals: state.pending_approvals.clone(),
         auto_approve_sessions: state.auto_approve_sessions.clone(),
         last_cursor_pos: state.last_cursor_pos.clone(),
@@ -507,20 +543,21 @@ fn dispatch_agent_message(
     };
 
     let cancels_cleanup = state.active_cancels.clone();
-    let cancel_flag_cleanup = ctx.cancel_flag.clone();
+    let cancel_handle_cleanup = ctx.cancel_handle.clone();
     let sid_cleanup = session_id.clone();
 
     tokio::spawn(async move {
+        let mut guard = ActiveTurnGuard {
+            app: app_guard,
+            active_cancels: cancels_cleanup,
+            cancel_handle: cancel_handle_cleanup,
+            session_id: sid_cleanup,
+            completed: false,
+        };
         if let Err(e) = run_agent_turn(ctx, session_id, text, att_vec).await {
             tracing::error!("agent turn error: {e}");
         }
-        if let Ok(mut map) = cancels_cleanup.lock()
-            && map
-                .get(&sid_cleanup)
-                .is_some_and(|existing| Arc::ptr_eq(existing, &cancel_flag_cleanup))
-        {
-            map.remove(&sid_cleanup);
-        }
+        guard.disarm();
     });
 
     Ok(())
@@ -577,8 +614,8 @@ fn clear_session_trajectory(state: State<'_, AppState>, session_id: String) {
 fn stop_generation(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
     state.inbox.clear(&session_id);
     let map = state.active_cancels.lock().map_err(err_str)?;
-    if let Some(flag) = map.get(&session_id) {
-        flag.store(true, Ordering::SeqCst);
+    if let Some(handle) = map.get(&session_id) {
+        handle.cancel();
     }
     Ok(())
 }
@@ -667,10 +704,12 @@ async fn sync_sessions_webdav(
         .map_err(err_str)?;
     let storage = state.storage.clone();
     if let Ok(Ok(pet)) = tauri::async_runtime::spawn_blocking(move || {
-        let mut pet = storage.load_pet_state().map_err(err_str)?;
-        pet.care.last_cloud_backup_at = Some(chrono::Utc::now());
-        storage.save_pet_state(&pet).map_err(err_str)?;
-        Ok::<PetState, String>(pet)
+        storage
+            .update_pet_state(|pet| {
+                pet.care.last_cloud_backup_at = Some(chrono::Utc::now());
+                Ok(pet.clone())
+            })
+            .map_err(err_str)
     })
     .await
     {
@@ -1321,6 +1360,7 @@ pub(crate) async fn ensure_preview_server(
                 let mut header_end: Option<usize> = None;
                 let mut content_length: usize = 0;
                 let mut is_chunked = false;
+                let mut if_none_match: Option<String> = None;
                 let mut decoded_chunked: Option<Vec<u8>> = None;
 
                 loop {
@@ -1350,6 +1390,8 @@ pub(crate) async fn ensure_preview_server(
                                     && v.to_ascii_lowercase().contains("chunked")
                                 {
                                     is_chunked = true;
+                                } else if k.trim().eq_ignore_ascii_case("if-none-match") {
+                                    if_none_match = Some(v.trim().to_string());
                                 }
                             }
                         }
@@ -1444,29 +1486,75 @@ pub(crate) async fn ensure_preview_server(
                         let _ = stream.write_all(body).await;
                         return;
                     };
-                    match resolve_mounted_file(&mount_root, rel_raw) {
-                        Ok(target_path) => match tokio::fs::read(&target_path).await {
-                            Ok(bytes) => {
-                                let mime = mime_type_for_path(&target_path);
+                    let rel_owned = rel_raw.to_string();
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        let target_path = resolve_mounted_file(&mount_root, &rel_owned)?;
+                        let meta = std::fs::metadata(&target_path).map_err(|_| 404u16)?;
+                        let file_len = meta.len();
+                        let mtime_ns = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        Ok::<(PathBuf, u64, u128), u16>((target_path, file_len, mtime_ns))
+                    })
+                    .await
+                    .unwrap_or(Err(404));
+
+                    match resolved {
+                        Ok((target_path, file_len, mtime_ns)) => {
+                            let etag = format!("\"{file_len:x}-{mtime_ns:x}\"");
+                            let cache_control = if mount_id == AVATARS_MOUNT_ID {
+                                "public, max-age=3600"
+                            } else {
+                                "no-cache"
+                            };
+                            let matches_etag = if_none_match.as_deref().is_some_and(|hdr| {
+                                hdr.split(',').any(|part| {
+                                    let tok = part.trim();
+                                    let stripped = tok
+                                        .strip_prefix("W/")
+                                        .or_else(|| tok.strip_prefix("w/"))
+                                        .unwrap_or(tok);
+                                    tok == "*" || stripped == etag
+                                })
+                            });
+                            if matches_etag {
                                 let header = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                    bytes.len()
+                                    "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nCache-Control: {cache_control}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                 );
                                 let _ = stream.write_all(header.as_bytes()).await;
-                                if !method.eq_ignore_ascii_case("HEAD") {
-                                    let _ = stream.write_all(&bytes).await;
+                                return;
+                            }
+                            let mime = mime_type_for_path(&target_path);
+                            if method.eq_ignore_ascii_case("HEAD") {
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nETag: {etag}\r\nCache-Control: {cache_control}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {file_len}\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(header.as_bytes()).await;
+                                return;
+                            }
+                            match tokio::fs::File::open(&target_path).await {
+                                Ok(mut file) => {
+                                    let header = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nETag: {etag}\r\nCache-Control: {cache_control}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {file_len}\r\nConnection: close\r\n\r\n"
+                                    );
+                                    if stream.write_all(header.as_bytes()).await.is_ok() {
+                                        let _ = tokio::io::copy(&mut file, &mut stream).await;
+                                    }
+                                }
+                                Err(_) => {
+                                    let body = b"Not Found";
+                                    let header = format!(
+                                        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(header.as_bytes()).await;
+                                    let _ = stream.write_all(body).await;
                                 }
                             }
-                            Err(_) => {
-                                let body = b"Not Found";
-                                let header = format!(
-                                    "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                    body.len()
-                                );
-                                let _ = stream.write_all(header.as_bytes()).await;
-                                let _ = stream.write_all(body).await;
-                            }
-                        },
+                        }
                         Err(code) => {
                             let (status, body): (&str, &[u8]) = if code == 403 {
                                 ("403 Forbidden", b"Forbidden")
@@ -2889,11 +2977,14 @@ fn pick_pet_session_provider_and_model(settings: &AppSettings) -> (ProviderKind,
 }
 
 fn ensure_pet_personal_session(storage: &Storage, pet: &mut PetState) -> cr_core::Result<Session> {
-    if let Some(sid) = pet
+    let stale_sid = pet
         .personal_session_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if let Some(ref sid) = stale_sid
         && let Some(sess) = storage.get_session(sid)?
     {
         return Ok(sess);
@@ -2911,23 +3002,46 @@ fn ensure_pet_personal_session(storage: &Storage, pet: &mut PetState) -> cr_core
     session.pinned = true;
     storage.create_session(&session)?;
 
-    pet.personal_session_id = Some(session.id.clone());
-    storage.save_pet_state(pet)?;
+    let new_sid = session.id.clone();
+    let persisted_sid = storage.update_pet_state(|latest| {
+        let latest_sid = latest
+            .personal_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if latest_sid.is_none() || latest_sid == stale_sid.as_deref() {
+            latest.personal_session_id = Some(new_sid.clone());
+            Ok(new_sid.clone())
+        } else {
+            Ok(latest_sid.unwrap_or(&new_sid).to_string())
+        }
+    })?;
+    pet.personal_session_id = Some(persisted_sid.clone());
+    if persisted_sid != session.id
+        && let Some(existing_sess) = storage.get_session(&persisted_sid)?
+    {
+        return Ok(existing_sess);
+    }
     Ok(session)
+}
+
+fn ensure_pet_personal_session_atomic(storage: &Storage) -> cr_core::Result<(Session, PetState)> {
+    let mut pet = storage.load_pet_state()?;
+    let session = ensure_pet_personal_session(storage, &mut pet)?;
+    Ok((session, pet))
 }
 
 #[tauri::command]
 async fn get_pet_state(state: State<'_, AppState>) -> Result<PetState, String> {
     let storage = state.storage.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut pet = storage.load_pet_state().map_err(err_str)?;
-        let before = pet.clone();
-        pet.apply_time_decay(chrono::Utc::now());
-        pet.sync_level_and_unlocks();
-        if pet != before {
-            storage.save_pet_state(&pet).map_err(err_str)?;
-        }
-        Ok(pet)
+        storage
+            .update_pet_state(|pet| {
+                pet.apply_time_decay(chrono::Utc::now());
+                pet.sync_level_and_unlocks();
+                Ok(pet.clone())
+            })
+            .map_err(err_str)
     })
     .await
     .map_err(err_str)?
@@ -2949,30 +3063,32 @@ async fn interact_pet(
 ) -> Result<PetState, String> {
     let storage = state.storage.clone();
     let (pet, updated_title_event) = tauri::async_runtime::spawn_blocking(move || {
-        let mut pet = storage.load_pet_state().map_err(err_str)?;
-        let old_name = pet.name.clone();
-        pet.interact(
-            &action,
-            name.as_deref(),
-            species.as_deref(),
-            personality.as_deref(),
-            custom_persona_prompt.as_deref(),
-            skin.as_deref(),
-            accessory.as_deref(),
-            chrono::Utc::now(),
-        )
-        .map_err(err_str)?;
-        if action == "customize"
-            && let Some(raw_avatar_id) = custom_avatar_id.as_deref()
-        {
-            let trimmed = raw_avatar_id.trim();
-            pet.custom_avatar_id = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
-        }
-        storage.save_pet_state(&pet).map_err(err_str)?;
+        let (pet, old_name) = storage
+            .update_pet_state(|pet| {
+                let old_name = pet.name.clone();
+                pet.interact(
+                    &action,
+                    name.as_deref(),
+                    species.as_deref(),
+                    personality.as_deref(),
+                    custom_persona_prompt.as_deref(),
+                    skin.as_deref(),
+                    accessory.as_deref(),
+                    chrono::Utc::now(),
+                )?;
+                if action == "customize"
+                    && let Some(raw_avatar_id) = custom_avatar_id.as_deref()
+                {
+                    let trimmed = raw_avatar_id.trim();
+                    pet.custom_avatar_id = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
+                Ok((pet.clone(), old_name))
+            })
+            .map_err(err_str)?;
 
         let title_update = if action == "customize" && pet.name != old_name {
             if let Some(ref sid) = pet.personal_session_id {
@@ -3957,14 +4073,16 @@ async fn delete_custom_avatar(
     let id_clone = id.clone();
     let updated_pet = tauri::async_runtime::spawn_blocking(move || {
         delete_custom_avatar_in_dir(&avatars_dir, &id_clone)?;
-        let mut pet = storage.load_pet_state().map_err(err_str)?;
-        if pet.custom_avatar_id.as_deref() == Some(id_clone.as_str()) {
-            pet.custom_avatar_id = None;
-            storage.save_pet_state(&pet).map_err(err_str)?;
-            Ok::<Option<PetState>, String>(Some(pet))
-        } else {
-            Ok(None)
-        }
+        storage
+            .update_pet_state(|pet| {
+                if pet.custom_avatar_id.as_deref() == Some(id_clone.as_str()) {
+                    pet.custom_avatar_id = None;
+                    Ok(Some(pet.clone()))
+                } else {
+                    Ok(None)
+                }
+            })
+            .map_err(err_str)
     })
     .await
     .map_err(err_str)??;
@@ -4092,9 +4210,7 @@ async fn get_or_create_pet_session(
 ) -> Result<Session, String> {
     let storage = state.storage.clone();
     let (session, pet) = tauri::async_runtime::spawn_blocking(move || {
-        let mut pet = storage.load_pet_state().map_err(err_str)?;
-        let session = ensure_pet_personal_session(&storage, &mut pet).map_err(err_str)?;
-        Ok::<(Session, PetState), String>((session, pet))
+        ensure_pet_personal_session_atomic(&storage).map_err(err_str)
     })
     .await
     .map_err(err_str)??;
@@ -4154,12 +4270,14 @@ async fn toggle_pet_window(
     ensure_pet_window(&app, show)?;
     let storage = state.storage.clone();
     let pet = tauri::async_runtime::spawn_blocking(move || {
-        let mut pet = storage.load_pet_state().map_err(err_str)?;
-        pet.apply_time_decay(chrono::Utc::now());
-        pet.enabled = show;
-        pet.sync_level_and_unlocks();
-        storage.save_pet_state(&pet).map_err(err_str)?;
-        Ok::<PetState, String>(pet)
+        storage
+            .update_pet_state(|pet| {
+                pet.apply_time_decay(chrono::Utc::now());
+                pet.enabled = show;
+                pet.sync_level_and_unlocks();
+                Ok(pet.clone())
+            })
+            .map_err(err_str)
     })
     .await
     .map_err(err_str)??;
@@ -4193,12 +4311,15 @@ async fn pet_quick_ask(
 
     let storage = state.storage.clone();
     let (sid, pet) = tauri::async_runtime::spawn_blocking(move || {
-        let mut pet = storage.load_pet_state().map_err(err_str)?;
-        pet.apply_time_decay(chrono::Utc::now());
-        let session = ensure_pet_personal_session(&storage, &mut pet).map_err(err_str)?;
-        pet.affection = pet.affection.saturating_add(3).min(1000);
-        pet.sync_level_and_unlocks();
-        storage.save_pet_state(&pet).map_err(err_str)?;
+        let (session, _) = ensure_pet_personal_session_atomic(&storage).map_err(err_str)?;
+        let pet = storage
+            .update_pet_state(|pet| {
+                pet.apply_time_decay(chrono::Utc::now());
+                pet.affection = pet.affection.saturating_add(3).min(1000);
+                pet.sync_level_and_unlocks();
+                Ok(pet.clone())
+            })
+            .map_err(err_str)?;
         Ok::<(String, PetState), String>((session.id, pet))
     })
     .await
@@ -4976,22 +5097,41 @@ async fn push_to_remote_channels(pet: &PetState, title: &str, text: &str) {
 }
 
 async fn poll_remote_inboxes(app: &AppHandle, state: &AppState, poll_jianguoyun: bool) {
-    let pet_opt = {
+    let bridge_cfg_opt = {
         let storage = state.storage.clone();
-        tauri::async_runtime::spawn_blocking(move || storage.load_pet_state().ok())
-            .await
-            .ok()
-            .flatten()
+        tauri::async_runtime::spawn_blocking(move || {
+            storage.load_pet_state().ok().map(|pet| {
+                (
+                    pet.name,
+                    pet.care.remote_bridge.telegram_enabled,
+                    pet.care.remote_bridge.telegram_bot_token,
+                    pet.care.remote_bridge.telegram_last_update_id,
+                    pet.care.remote_bridge.telegram_chat_id,
+                    pet.care.remote_bridge.jianguoyun_inbox_enabled,
+                )
+            })
+        })
+        .await
+        .ok()
+        .flatten()
     };
-    let Some(mut pet) = pet_opt else {
+    let Some((
+        pet_name,
+        telegram_enabled,
+        raw_token,
+        initial_last_uid,
+        mut expected_chat_id,
+        jianguoyun_inbox_enabled,
+    )) = bridge_cfg_opt
+    else {
         return;
     };
 
     // 1. Telegram Bot Offline Queue
-    if pet.care.remote_bridge.telegram_enabled {
-        let token = pet.care.remote_bridge.telegram_bot_token.trim().to_string();
+    if telegram_enabled {
+        let token = raw_token.trim().to_string();
         if !token.is_empty() {
-            let offset = pet.care.remote_bridge.telegram_last_update_id.saturating_add(1);
+            let offset = initial_last_uid.saturating_add(1);
             let url = format!(
                 "https://api.telegram.org/bot{token}/getUpdates?offset={offset}&timeout=0&limit=5"
             );
@@ -5002,7 +5142,8 @@ async fn poll_remote_inboxes(app: &AppHandle, state: &AppState, poll_jianguoyun:
                 && let Some(updates) = parsed.get("result").and_then(|v| v.as_array())
                 && !updates.is_empty()
             {
-                let mut max_uid = pet.care.remote_bridge.telegram_last_update_id;
+                let mut max_uid = initial_last_uid;
+                let mut newly_bound_chat_id: Option<String> = None;
                 let mut incoming: Vec<(String, String)> = Vec::new();
                 let mut state_dirty = false;
 
@@ -5032,35 +5173,42 @@ async fn poll_remote_inboxes(app: &AppHandle, state: &AppState, poll_jianguoyun:
                     if chat_id_str.is_empty() {
                         continue;
                     }
-                    if pet.care.remote_bridge.telegram_chat_id.trim().is_empty() {
-                        pet.care.remote_bridge.telegram_chat_id = chat_id_str.clone();
+                    if expected_chat_id.trim().is_empty() {
+                        expected_chat_id = chat_id_str.clone();
+                        newly_bound_chat_id = Some(chat_id_str.clone());
                         state_dirty = true;
                     }
-                    if pet.care.remote_bridge.telegram_chat_id.trim() == chat_id_str {
+                    if expected_chat_id.trim() == chat_id_str {
                         incoming.push((chat_id_str, text.to_string()));
                     }
                 }
 
                 if state_dirty {
-                    pet.care.remote_bridge.telegram_last_update_id = max_uid;
                     let storage_save = state.storage.clone();
-                    let pet_save = pet.clone();
-                    let _ = tauri::async_runtime::spawn_blocking(move || {
-                        storage_save.save_pet_state(&pet_save)
+                    if let Ok(Ok(updated_pet)) = tauri::async_runtime::spawn_blocking(move || {
+                        storage_save.update_pet_state(|pet| {
+                            pet.care.remote_bridge.telegram_last_update_id =
+                                pet.care.remote_bridge.telegram_last_update_id.max(max_uid);
+                            if let Some(ref cid) = newly_bound_chat_id
+                                && pet.care.remote_bridge.telegram_chat_id.trim().is_empty()
+                            {
+                                pet.care.remote_bridge.telegram_chat_id = cid.clone();
+                            }
+                            Ok(pet.clone())
+                        })
                     })
-                    .await;
-                    let _ = app.emit("pet-state-updated", &pet);
+                    .await
+                    {
+                        let _ = app.emit("pet-state-updated", &updated_pet);
+                    }
                 }
 
                 for (chat_id, incoming_text) in incoming {
                     let storage_sess = state.storage.clone();
                     let session_res = tauri::async_runtime::spawn_blocking(move || {
-                        let mut p = storage_sess.load_pet_state().map_err(err_str)?;
-                        let s = ensure_pet_personal_session(&storage_sess, &mut p).map_err(err_str)?;
-                        let before_count = storage_sess
-                            .list_messages(&s.id)
-                            .map(|m| m.len())
-                            .unwrap_or(0);
+                        let (s, _) =
+                            ensure_pet_personal_session_atomic(&storage_sess).map_err(err_str)?;
+                        let before_count = storage_sess.count_messages(&s.id).unwrap_or(0);
                         Ok::<(Session, usize), String>((s, before_count))
                     })
                     .await;
@@ -5087,7 +5235,7 @@ async fn poll_remote_inboxes(app: &AppHandle, state: &AppState, poll_jianguoyun:
                             let sid_watch = session.id.clone();
                             let token_watch = token.clone();
                             let chat_watch = chat_id.clone();
-                            let pet_name = pet.name.clone();
+                            let pet_name_watch = pet_name.clone();
                             tauri::async_runtime::spawn(async move {
                                 // Wait for the spawned agent turn to finish (up to 90s)
                                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -5123,7 +5271,7 @@ async fn poll_remote_inboxes(app: &AppHandle, state: &AppState, poll_jianguoyun:
 
                                 let reply_text = reply_opt.unwrap_or_else(|| {
                                     format!(
-                                        "{pet_name}已收到你的消息并同步到本地私人伴侣会话。"
+                                        "{pet_name_watch}已收到你的消息并同步到本地私人伴侣会话。"
                                     )
                                 });
                                 let _ = send_telegram_message(&token_watch, &chat_watch, &reply_text)
@@ -5137,7 +5285,7 @@ async fn poll_remote_inboxes(app: &AppHandle, state: &AppState, poll_jianguoyun:
     }
 
     // 2. Jianguoyun WebDAV Offline Inbox
-    if poll_jianguoyun && pet.care.remote_bridge.jianguoyun_inbox_enabled {
+    if poll_jianguoyun && jianguoyun_inbox_enabled {
         let settings_opt = {
             let storage = state.storage.clone();
             tauri::async_runtime::spawn_blocking(move || storage.load_settings().ok())
@@ -5154,9 +5302,8 @@ async fn poll_remote_inboxes(app: &AppHandle, state: &AppState, poll_jianguoyun:
             && !commands.is_empty()
         {
             let storage_sess = state.storage.clone();
-            if let Ok(Ok(session)) = tauri::async_runtime::spawn_blocking(move || {
-                let mut p = storage_sess.load_pet_state().map_err(err_str)?;
-                ensure_pet_personal_session(&storage_sess, &mut p).map_err(err_str)
+            if let Ok(Ok((session, _))) = tauri::async_runtime::spawn_blocking(move || {
+                ensure_pet_personal_session_atomic(&storage_sess).map_err(err_str)
             })
             .await
             {
@@ -5360,14 +5507,13 @@ fn find_safe_compaction_split(msgs: &[cr_core::Message], target_split: usize) ->
     split_idx
 }
 
-fn apply_eternal_compaction_with_summary(
+fn apply_eternal_compaction_atomic(
     storage: &Storage,
-    pet: &mut PetState,
     session_id: &str,
-    older: &[cr_core::Message],
-    recent: &[cr_core::Message],
+    older_ids: &[String],
+    anchor_ts: chrono::DateTime<chrono::Utc>,
     summary_body: String,
-) -> Result<(usize, usize), String> {
+) -> Result<(usize, usize, PetState), String> {
     let wrapped = if summary_body.contains("<eternal_memory_summary>") {
         summary_body
     } else {
@@ -5376,11 +5522,6 @@ fn apply_eternal_compaction_with_summary(
             summary_body.trim()
         )
     };
-
-    let anchor_ts = recent
-        .first()
-        .map(|m| m.created_at - chrono::Duration::milliseconds(1))
-        .unwrap_or_else(chrono::Utc::now);
 
     let summary_msg = cr_core::Message {
         id: uuid::Uuid::new_v4().to_string(),
@@ -5393,26 +5534,48 @@ fn apply_eternal_compaction_with_summary(
         created_at: anchor_ts,
     };
 
-    let mut new_msgs = Vec::with_capacity(recent.len() + 1);
-    new_msgs.push(summary_msg);
-    new_msgs.extend(recent.iter().cloned());
-
     storage
-        .replace_session_messages(session_id, &new_msgs)
+        .compact_messages_by_ids(session_id, older_ids, &summary_msg)
         .map_err(err_str)?;
 
-    let archived_count = older.len();
-    pet.care.last_compacted_at = Some(chrono::Utc::now());
-    pet.care.total_compactions = pet.care.total_compactions.saturating_add(1);
-    pet.care.total_archived_messages = pet
-        .care
-        .total_archived_messages
-        .saturating_add(archived_count as u64);
-    storage.save_pet_state(pet).map_err(err_str)?;
+    let remaining = storage.count_messages(session_id).map_err(err_str)?;
+    let archived_count = older_ids.len();
+    let updated_pet = storage
+        .update_pet_state(|pet| {
+            pet.care.last_compacted_at = Some(chrono::Utc::now());
+            pet.care.total_compactions = pet.care.total_compactions.saturating_add(1);
+            pet.care.total_archived_messages = pet
+                .care
+                .total_archived_messages
+                .saturating_add(archived_count as u64);
+            Ok(pet.clone())
+        })
+        .map_err(err_str)?;
 
-    Ok((archived_count, new_msgs.len()))
+    Ok((archived_count, remaining, updated_pet))
 }
 
+#[cfg(test)]
+fn apply_eternal_compaction_with_summary(
+    storage: &Storage,
+    pet: &mut PetState,
+    session_id: &str,
+    older: &[cr_core::Message],
+    recent: &[cr_core::Message],
+    summary_body: String,
+) -> Result<(usize, usize), String> {
+    let anchor_ts = recent
+        .first()
+        .map(|m| m.created_at - chrono::Duration::milliseconds(1))
+        .unwrap_or_else(chrono::Utc::now);
+    let older_ids: Vec<String> = older.iter().map(|m| m.id.clone()).collect();
+    let (archived_count, remaining, updated_pet) =
+        apply_eternal_compaction_atomic(storage, session_id, &older_ids, anchor_ts, summary_body)?;
+    *pet = updated_pet;
+    Ok((archived_count, remaining))
+}
+
+#[cfg(test)]
 fn compact_eternal_session_offline(
     storage: &Storage,
     pet: &mut PetState,
@@ -5447,39 +5610,22 @@ fn compact_eternal_session_offline(
 
 async fn compact_eternal_session_with_optional_llm(
     storage: &Storage,
-    pet: &mut PetState,
     settings: &AppSettings,
     force_compact: bool,
 ) -> Result<(bool, usize, usize), String> {
     let storage_pre = storage.clone();
-    let mut pet_pre = pet.clone();
-    let (session, msgs) = tauri::async_runtime::spawn_blocking(move || {
-        let session = ensure_pet_personal_session(&storage_pre, &mut pet_pre).map_err(err_str)?;
+    let (session, msgs, keep, threshold) = tauri::async_runtime::spawn_blocking(move || {
+        let (session, pet) = ensure_pet_personal_session_atomic(&storage_pre).map_err(err_str)?;
         let msgs = storage_pre.list_messages(&session.id).map_err(err_str)?;
-        Ok::<(Session, Vec<cr_core::Message>), String>((session, msgs))
+        let keep = (pet.care.compact_keep_recent as usize).clamp(6, 40);
+        let threshold = (pet.care.compact_message_threshold as usize).clamp(12, 200);
+        Ok::<(Session, Vec<cr_core::Message>, usize, usize), String>((
+            session, msgs, keep, threshold,
+        ))
     })
     .await
     .map_err(err_str)??;
 
-    pet.personal_session_id = Some(session.id.clone());
-
-    let Some((provider, model)) = pick_proactive_provider_and_model(settings, &session) else {
-        let storage_off = storage.clone();
-        let mut pet_off = pet.clone();
-        let (compacted, archived, remaining, updated_pet) =
-            tauri::async_runtime::spawn_blocking(move || {
-                let (c, a, r) =
-                    compact_eternal_session_offline(&storage_off, &mut pet_off, force_compact)?;
-                Ok::<(bool, usize, usize, PetState), String>((c, a, r, pet_off))
-            })
-            .await
-            .map_err(err_str)??;
-        *pet = updated_pet;
-        return Ok((compacted, archived, remaining));
-    };
-
-    let keep = (pet.care.compact_keep_recent as usize).clamp(6, 40);
-    let threshold = (pet.care.compact_message_threshold as usize).clamp(12, 200);
     if !(msgs.len() > keep + 2 && (force_compact || msgs.len() >= threshold)) {
         return Ok((false, 0, msgs.len()));
     }
@@ -5490,66 +5636,73 @@ async fn compact_eternal_session_with_optional_llm(
     }
     let older = &msgs[..split_idx];
     let recent = &msgs[split_idx..];
+    let older_ids: Vec<String> = older.iter().map(|m| m.id.clone()).collect();
+    let anchor_ts = recent
+        .first()
+        .map(|m| m.created_at - chrono::Duration::milliseconds(1))
+        .unwrap_or_else(chrono::Utc::now);
 
     let mut llm_summary: Option<String> = None;
-    let transcript: String = older
-        .iter()
-        .filter_map(|m| {
-            let txt = m.plain_text();
-            let t = txt.trim();
-            if t.is_empty() {
-                return None;
-            }
-            let role = match m.role {
-                cr_core::Role::User => "User",
-                cr_core::Role::Assistant => "Companion",
-                cr_core::Role::System => "System",
-            };
-            let clipped: String = t.chars().take(280).collect();
-            Some(format!("{role}: {clipped}"))
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    if let Some((provider, model)) = pick_proactive_provider_and_model(settings, &session) {
+        let transcript: String = older
+            .iter()
+            .filter_map(|m| {
+                let txt = m.plain_text();
+                let t = txt.trim();
+                if t.is_empty() {
+                    return None;
+                }
+                let role = match m.role {
+                    cr_core::Role::User => "User",
+                    cr_core::Role::Assistant => "Companion",
+                    cr_core::Role::System => "System",
+                };
+                let clipped: String = t.chars().take(280).collect();
+                Some(format!("{role}: {clipped}"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
 
-    if !transcript.trim().is_empty() {
-        let capped_transcript: String = transcript.chars().take(8000).collect();
-        let prompt = format!(
-            "请将以下较早的私人伴侣历史对话压缩为一份高密度、结构化的长期延续摘要（中文，保留用户偏好、重要事实、约定、待办与情感脉络；如有旧的 <eternal_memory_summary> 也一并整合精简）。输出 6-12 条要点，不要闲聊：\n\n{capped_transcript}"
-        );
-        let req = CompletionRequest {
-            provider,
-            model,
-            system_prompt: "You are a concise, lossless long-term conversation memory compactor."
-                .into(),
-            messages: vec![cr_core::Message::new(
-                "eternal-compactor",
-                cr_core::Role::User,
-                vec![cr_core::ContentBlock::Text { text: prompt }],
-            )],
-            tools: Vec::new(),
-            max_tokens: 600,
-            enable_thinking: false,
-            thinking_budget: 0,
-        };
-        let router = UnifiedRouter::new(settings.clone());
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        if let Ok(Ok(resp)) = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            router.stream_complete(&req, tx),
-        )
-        .await
-        {
-            let text = resp
-                .blocks
-                .iter()
-                .filter_map(|b| match b {
-                    cr_core::ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !text.trim().is_empty() {
-                llm_summary = Some(text.trim().to_string());
+        if !transcript.trim().is_empty() {
+            let capped_transcript: String = transcript.chars().take(8000).collect();
+            let prompt = format!(
+                "请将以下较早的私人伴侣历史对话压缩为一份高密度、结构化的长期延续摘要（中文，保留用户偏好、重要事实、约定、待办与情感脉络；如有旧的 <eternal_memory_summary> 也一并整合精简）。输出 6-12 条要点，不要闲聊：\n\n{capped_transcript}"
+            );
+            let req = CompletionRequest {
+                provider,
+                model,
+                system_prompt:
+                    "You are a concise, lossless long-term conversation memory compactor.".into(),
+                messages: vec![cr_core::Message::new(
+                    "eternal-compactor",
+                    cr_core::Role::User,
+                    vec![cr_core::ContentBlock::Text { text: prompt }],
+                )],
+                tools: Vec::new(),
+                max_tokens: 600,
+                enable_thinking: false,
+                thinking_budget: 0,
+            };
+            let router = UnifiedRouter::new(settings.clone());
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            if let Ok(Ok(resp)) = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                router.stream_complete(&req, tx),
+            )
+            .await
+            {
+                let text = resp
+                    .blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        cr_core::ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.trim().is_empty() {
+                    llm_summary = Some(text.trim().to_string());
+                }
             }
         }
     }
@@ -5558,25 +5711,13 @@ async fn compact_eternal_session_with_optional_llm(
         llm_summary.unwrap_or_else(|| build_deterministic_eternal_summary(older));
 
     let storage_post = storage.clone();
-    let mut pet_post = pet.clone();
-    let older_owned = older.to_vec();
-    let recent_owned = recent.to_vec();
     let sid = session.id.clone();
-    let (archived, remaining, updated_pet) = tauri::async_runtime::spawn_blocking(move || {
-        let (archived, remaining) = apply_eternal_compaction_with_summary(
-            &storage_post,
-            &mut pet_post,
-            &sid,
-            &older_owned,
-            &recent_owned,
-            final_summary,
-        )?;
-        Ok::<(usize, usize, PetState), String>((archived, remaining, pet_post))
+    let (archived, remaining, _) = tauri::async_runtime::spawn_blocking(move || {
+        apply_eternal_compaction_atomic(&storage_post, &sid, &older_ids, anchor_ts, final_summary)
     })
     .await
     .map_err(err_str)??;
 
-    *pet = updated_pet;
     Ok((true, archived, remaining))
 }
 
@@ -5840,12 +5981,14 @@ async fn run_eternal_companion_maintenance(
     do_backup: bool,
 ) -> Result<CompanionMaintenanceReport, String> {
     let storage_init = state.storage.clone();
-    let (mut pet, settings, session) = tauri::async_runtime::spawn_blocking(move || {
-        let mut pet = storage_init.load_pet_state().map_err(err_str)?;
-        pet.apply_time_decay(chrono::Utc::now());
+    let (persona_prompt, settings, session) = tauri::async_runtime::spawn_blocking(move || {
+        let (session, pet) = ensure_pet_personal_session_atomic(&storage_init).map_err(err_str)?;
         let settings = storage_init.load_settings().map_err(err_str)?;
-        let session = ensure_pet_personal_session(&storage_init, &mut pet).map_err(err_str)?;
-        Ok::<(PetState, AppSettings, Session), String>((pet, settings, session))
+        Ok::<(String, AppSettings, Session), String>((
+            pet.personal_agent_persona_prompt(),
+            settings,
+            session,
+        ))
     })
     .await
     .map_err(err_str)??;
@@ -5911,7 +6054,7 @@ async fn run_eternal_companion_maintenance(
                 let req = CompletionRequest {
                     provider,
                     model,
-                    system_prompt: pet.personal_agent_persona_prompt(),
+                    system_prompt: persona_prompt.clone(),
                     messages: vec![cr_core::Message::new(
                         "companion-dream-distill",
                         cr_core::Role::User,
@@ -6001,11 +6144,12 @@ async fn run_eternal_companion_maintenance(
             }
         }
 
-        pet.care.last_dreamed_at = Some(chrono::Utc::now());
         let storage_stamp = state.storage.clone();
-        let pet_stamp = pet.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || {
-            storage_stamp.save_pet_state(&pet_stamp)
+            storage_stamp.update_pet_state(|pet| {
+                pet.care.last_dreamed_at = Some(chrono::Utc::now());
+                Ok(())
+            })
         })
         .await;
     }
@@ -6017,10 +6161,7 @@ async fn run_eternal_companion_maintenance(
         let storage_cnt = state.storage.clone();
         let sid_cnt = session.id.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            storage_cnt
-                .list_messages(&sid_cnt)
-                .map(|m| m.len())
-                .unwrap_or(0)
+            storage_cnt.count_messages(&sid_cnt).unwrap_or(0)
         })
         .await
         .unwrap_or(0)
@@ -6033,12 +6174,11 @@ async fn run_eternal_companion_maintenance(
             .ok()
             .is_some_and(|map| {
                 map.get(&session.id)
-                    .is_some_and(|flag| !flag.load(Ordering::SeqCst))
+                    .is_some_and(|handle| !handle.is_cancelled())
             });
         if !is_streaming {
             let (did_compact, archived, remaining) = compact_eternal_session_with_optional_llm(
                 &state.storage,
-                &mut pet,
                 &settings,
                 force_compact,
             )
@@ -6062,30 +6202,14 @@ async fn run_eternal_companion_maintenance(
                     Ok(sync_rep) => {
                         backed_up_cloud = true;
                         backup_summary = sync_rep.message;
-                        // Reload merged pet state from storage, preserving newly stamped timestamps
-                        let last_dreamed = pet.care.last_dreamed_at;
-                        let last_compacted = pet.care.last_compacted_at;
-                        let total_compactions = pet.care.total_compactions;
-                        let total_archived = pet.care.total_archived_messages;
-                        let storage_reload = state.storage.clone();
-                        if let Ok(Ok(mut reloaded)) = tauri::async_runtime::spawn_blocking(move || {
-                            storage_reload.load_pet_state().map_err(err_str)
+                        let storage_stamp = state.storage.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            storage_stamp.update_pet_state(|pet| {
+                                pet.care.last_cloud_backup_at = Some(chrono::Utc::now());
+                                Ok(())
+                            })
                         })
-                        .await
-                        {
-                            reloaded.care.last_dreamed_at =
-                                reloaded.care.last_dreamed_at.max(last_dreamed);
-                            reloaded.care.last_compacted_at =
-                                reloaded.care.last_compacted_at.max(last_compacted);
-                            reloaded.care.total_compactions =
-                                reloaded.care.total_compactions.max(total_compactions);
-                            reloaded.care.total_archived_messages =
-                                reloaded.care.total_archived_messages.max(total_archived);
-                            reloaded.care.last_cloud_backup_at = Some(chrono::Utc::now());
-                            pet = reloaded;
-                        } else {
-                            pet.care.last_cloud_backup_at = Some(chrono::Utc::now());
-                        }
+                        .await;
                     }
                     Err(err) => {
                         backup_summary = format!("云端备份失败：{err}");
@@ -6100,10 +6224,9 @@ async fn run_eternal_companion_maintenance(
         backup_summary = "本次未开启云端备份".to_string();
     }
 
-    let storage_final = state.storage.clone();
-    let pet_final = pet.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        storage_final.save_pet_state(&pet_final).map_err(err_str)
+    let storage_latest = state.storage.clone();
+    let latest_pet = tauri::async_runtime::spawn_blocking(move || {
+        storage_latest.load_pet_state().map_err(err_str)
     })
     .await
     .map_err(err_str)??;
@@ -6142,7 +6265,7 @@ async fn run_eternal_companion_maintenance(
         summary,
     };
 
-    let _ = app.emit("pet-state-updated", &pet);
+    let _ = app.emit("pet-state-updated", &latest_pet);
     let _ = app.emit("companion-maintenance-completed", &report);
     Ok(report)
 }
@@ -6389,18 +6512,20 @@ async fn generate_and_persist_companion_proactive_message_with_fallback(
     if pet.care.use_llm_generation
         && let Some((provider, model)) = pick_proactive_provider_and_model(&settings, &session)
     {
-        let frontmost_app = if pet.care.screen_context_awareness {
-            tokio::time::timeout(
-                std::time::Duration::from_millis(1200),
-                tauri::async_runtime::spawn_blocking(read_frontmost_app_context),
-            )
-            .await
-            .ok()
-            .and_then(|res| res.ok())
-            .flatten()
-        } else {
-            None
-        };
+        let local_hour = chrono::Local::now().hour() as u8;
+        let frontmost_app =
+            if pet.care.screen_context_awareness && !pet.care.is_quiet_hour(local_hour) {
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(1200),
+                    tauri::async_runtime::spawn_blocking(read_frontmost_app_context),
+                )
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .flatten()
+            } else {
+                None
+            };
         let local_time_str = chrono::Local::now().format("%Y-%m-%d %H:%M (%A)").to_string();
         let trigger_prompt = build_proactive_trigger_prompt(
             &pet,
@@ -6491,14 +6616,16 @@ async fn generate_and_persist_companion_proactive_message_with_fallback(
     let session_id_for_pet = session.id.clone();
     let pet = tauri::async_runtime::spawn_blocking(move || {
         storage_post.save_message(&msg_to_save).map_err(err_str)?;
-        let mut latest_pet = storage_post.load_pet_state().map_err(err_str)?;
-        if latest_pet.personal_session_id.is_none() {
-            latest_pet.personal_session_id = Some(session_id_for_pet);
-        }
-        latest_pet.last_interaction_line = interaction_line;
-        latest_pet.last_interaction_at = chrono::Utc::now();
-        storage_post.save_pet_state(&latest_pet).map_err(err_str)?;
-        Ok::<PetState, String>(latest_pet)
+        storage_post
+            .update_pet_state(|latest_pet| {
+                if latest_pet.personal_session_id.is_none() {
+                    latest_pet.personal_session_id = Some(session_id_for_pet);
+                }
+                latest_pet.last_interaction_line = interaction_line;
+                latest_pet.last_interaction_at = chrono::Utc::now();
+                Ok(latest_pet.clone())
+            })
+            .map_err(err_str)
     })
     .await
     .map_err(err_str)??;
@@ -6707,26 +6834,28 @@ fn upsert_daily_schedule_item_core(
         item.source = "user".into();
     }
 
-    let mut pet = storage.load_pet_state().map_err(err_str)?;
-    if let Some(existing) = pet.daily_schedule.iter_mut().find(|it| it.id == item.id) {
-        let time_changed = existing.start_time != item.start_time || existing.date != item.date;
-        item.created_at = existing.created_at;
-        if time_changed {
-            item.reminded_before = false;
-            item.reminded_at_start = false;
-        } else {
-            item.reminded_before = existing.reminded_before;
-            item.reminded_at_start = existing.reminded_at_start;
-        }
-        *existing = item;
-    } else {
-        item.reminded_before = false;
-        item.reminded_at_start = false;
-        pet.daily_schedule.push(item);
-    }
-
-    storage.save_pet_state(&pet).map_err(err_str)?;
-    Ok(pet)
+    storage
+        .update_pet_state(|pet| {
+            if let Some(existing) = pet.daily_schedule.iter_mut().find(|it| it.id == item.id) {
+                let time_changed =
+                    existing.start_time != item.start_time || existing.date != item.date;
+                item.created_at = existing.created_at;
+                if time_changed {
+                    item.reminded_before = false;
+                    item.reminded_at_start = false;
+                } else {
+                    item.reminded_before = existing.reminded_before;
+                    item.reminded_at_start = existing.reminded_at_start;
+                }
+                *existing = item;
+            } else {
+                item.reminded_before = false;
+                item.reminded_at_start = false;
+                pet.daily_schedule.push(item);
+            }
+            Ok(pet.clone())
+        })
+        .map_err(err_str)
 }
 
 fn toggle_daily_schedule_item_core(
@@ -6735,23 +6864,38 @@ fn toggle_daily_schedule_item_core(
     completed: bool,
 ) -> Result<PetState, String> {
     let clean_id = id.trim();
-    let mut pet = storage.load_pet_state().map_err(err_str)?;
-    let item = pet
-        .daily_schedule
-        .iter_mut()
-        .find(|it| it.id == clean_id)
-        .ok_or_else(|| format!("Schedule item not found: {clean_id}"))?;
-    item.completed = completed;
-    storage.save_pet_state(&pet).map_err(err_str)?;
-    Ok(pet)
+    storage
+        .update_pet_state(|pet| {
+            let item = pet
+                .daily_schedule
+                .iter_mut()
+                .find(|it| it.id == clean_id)
+                .ok_or_else(|| {
+                    cr_core::CoreError::NotFound(format!("Schedule item not found: {clean_id}"))
+                })?;
+            item.completed = completed;
+            Ok(pet.clone())
+        })
+        .map_err(err_str)
 }
 
 fn delete_daily_schedule_item_core(storage: &Storage, id: &str) -> Result<PetState, String> {
     let clean_id = id.trim();
-    let mut pet = storage.load_pet_state().map_err(err_str)?;
-    pet.daily_schedule.retain(|it| it.id != clean_id);
-    storage.save_pet_state(&pet).map_err(err_str)?;
-    Ok(pet)
+    storage
+        .update_pet_state(|pet| {
+            pet.daily_schedule.retain(|it| it.id != clean_id);
+            Ok(pet.clone())
+        })
+        .map_err(err_str)
+}
+
+struct CompanionDaemonTickSnapshot {
+    due_reminder: Option<(String, String, String)>,
+    sched_triggers: DueDailyScheduleTriggers,
+    updated_pet_for_sched: Option<PetState>,
+    maint_plan: Option<(bool, bool, bool)>,
+    webdav: cr_core::WebDavSyncConfig,
+    should_poll_calendar: bool,
 }
 
 fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: MemoryStore) {
@@ -6770,31 +6914,117 @@ fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: Me
             ticker.tick().await;
             tick_count = tick_count.saturating_add(1);
             let now_utc = chrono::Utc::now();
+            let check_maint = (now_utc - boot_time).num_minutes() >= 5;
+            let check_calendar_tick = tick_count % 10 == 1;
 
-            // 1. Existing proactive care reminders (water, stretch, morning, night, checkin, custom)
+            // Single consolidated SQLite snapshot + atomic reminder/schedule state transition per tick
             let storage_tick = storage.clone();
-            let due = tauri::async_runtime::spawn_blocking(move || {
-                let mut pet = storage_tick.load_pet_state().ok()?;
+            let tick_snap = tauri::async_runtime::spawn_blocking(move || {
                 let local_now = chrono::Local::now();
                 let local_hour = local_now.hour() as u8;
                 let local_hhmm = local_now.format("%H:%M").to_string();
                 let local_date_ymd = local_now.format("%Y-%m-%d").to_string();
-                let picked = pick_due_companion_reminder(
-                    &mut pet,
-                    now_utc,
-                    local_hour,
-                    &local_hhmm,
-                    &local_date_ymd,
-                    boot_time,
-                )?;
-                let _ = storage_tick.save_pet_state(&pet);
-                Some(picked)
+
+                let (
+                    due_reminder,
+                    sched_triggers,
+                    updated_pet_for_sched,
+                    personal_sid,
+                    care_snapshot,
+                    quiet_hour,
+                ) = storage_tick
+                    .update_pet_state(|pet| {
+                        let due_rem = pick_due_companion_reminder(
+                            pet,
+                            now_utc,
+                            local_hour,
+                            &local_hhmm,
+                            &local_date_ymd,
+                            boot_time,
+                        );
+                        let triggers = collect_due_daily_schedule_triggers(
+                            pet,
+                            local_hour,
+                            &local_date_ymd,
+                            &local_hhmm,
+                        );
+                        let updated_sched_pet =
+                            if triggers.ask_daily_plan || !triggers.due_items.is_empty() {
+                                Some(pet.clone())
+                            } else {
+                                None
+                            };
+                        let quiet = pet.care.is_quiet_hour(local_hour);
+                        Ok((
+                            due_rem,
+                            triggers,
+                            updated_sched_pet,
+                            pet.personal_session_id.clone(),
+                            pet.care.clone(),
+                            quiet,
+                        ))
+                    })
+                    .ok()?;
+
+                let maint_plan = if check_maint
+                    && (care_snapshot.auto_dream_enabled || care_snapshot.auto_compact_enabled)
+                {
+                    let personal_msg_count = personal_sid
+                        .as_deref()
+                        .and_then(|sid| storage_tick.count_messages(sid).ok())
+                        .unwrap_or(0);
+
+                    let dream_hours = care_snapshot.dream_interval_hours.clamp(1, 168) as i64;
+                    let due_dream = care_snapshot.auto_dream_enabled
+                        && personal_msg_count >= 4
+                        && care_snapshot
+                            .last_dreamed_at
+                            .is_none_or(|last| (now_utc - last).num_hours() >= dream_hours);
+
+                    let compact_hours = care_snapshot.compact_interval_hours.clamp(1, 168) as i64;
+                    let threshold = care_snapshot.compact_message_threshold.clamp(12, 200) as usize;
+                    let due_compact = care_snapshot.auto_compact_enabled
+                        && personal_msg_count >= threshold
+                        && care_snapshot
+                            .last_compacted_at
+                            .is_none_or(|last| (now_utc - last).num_hours() >= compact_hours);
+
+                    let backup_after_dream = due_dream && care_snapshot.auto_backup_after_dream;
+                    Some((due_dream, due_compact, backup_after_dream))
+                } else {
+                    None
+                };
+
+                let webdav = storage_tick
+                    .load_settings()
+                    .ok()
+                    .map(|s| s.webdav)
+                    .unwrap_or_default();
+
+                let should_poll_calendar = check_calendar_tick
+                    && !quiet_hour
+                    && care_snapshot.proactive_enabled
+                    && care_snapshot.calendar_meeting_alerts;
+
+                Some(CompanionDaemonTickSnapshot {
+                    due_reminder,
+                    sched_triggers,
+                    updated_pet_for_sched,
+                    maint_plan,
+                    webdav,
+                    should_poll_calendar,
+                })
             })
             .await
             .ok()
             .flatten();
 
-            if let Some((kind, title, note)) = due
+            let Some(snap) = tick_snap else {
+                continue;
+            };
+
+            // 1. Existing proactive care reminders (water, stretch, morning, night, checkin, custom)
+            if let Some((kind, title, note)) = snap.due_reminder
                 && let Err(err) =
                     deliver_companion_proactive_message(&app, &storage, &memory, &kind, &title, &note)
                         .await
@@ -6803,33 +7033,9 @@ fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: Me
             }
 
             // 1b. Daily empty-schedule proactive prompt & schedule item advance/on-time reminders
-            let storage_sched = storage.clone();
-            let sched_tick = tauri::async_runtime::spawn_blocking(move || {
-                let mut pet = storage_sched.load_pet_state().ok()?;
-                let local_now = chrono::Local::now();
-                let local_hour = local_now.hour() as u8;
-                let local_hhmm = local_now.format("%H:%M").to_string();
-                let local_date_ymd = local_now.format("%Y-%m-%d").to_string();
-                let triggers = collect_due_daily_schedule_triggers(
-                    &mut pet,
-                    local_hour,
-                    &local_date_ymd,
-                    &local_hhmm,
-                );
-                if triggers.ask_daily_plan || !triggers.due_items.is_empty() {
-                    let _ = storage_sched.save_pet_state(&pet);
-                    Some((pet, triggers))
-                } else {
-                    None
-                }
-            })
-            .await
-            .ok()
-            .flatten();
-
-            if let Some((updated_pet, triggers)) = sched_tick {
+            if let Some(updated_pet) = snap.updated_pet_for_sched {
                 let _ = app.emit("pet-state-updated", &updated_pet);
-                if triggers.ask_daily_plan
+                if snap.sched_triggers.ask_daily_plan
                     && let Err(err) = deliver_companion_proactive_message(
                         &app,
                         &storage,
@@ -6842,7 +7048,7 @@ fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: Me
                 {
                     tracing::warn!("daily plan prompt delivery failed: {err}");
                 }
-                for (item, stage, fallback) in triggers.due_items {
+                for (item, stage, fallback) in snap.sched_triggers.due_items {
                     let kind = if stage == "before" {
                         "schedule_before"
                     } else {
@@ -6891,71 +7097,28 @@ fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: Me
             let app_state = app.state::<AppState>();
 
             // 2. Auto-Dreaming & Auto-Compaction (at least 5 minutes after boot)
-            if (now_utc - boot_time).num_minutes() >= 5 {
-                let storage_maint = storage.clone();
-                let maint_plan = tauri::async_runtime::spawn_blocking(move || {
-                    let pet = storage_maint.load_pet_state().ok()?;
-                    let personal_msg_count = pet
-                        .personal_session_id
-                        .as_deref()
-                        .and_then(|sid| storage_maint.list_messages(sid).ok())
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-
-                    let dream_hours = pet.care.dream_interval_hours.clamp(1, 168) as i64;
-                    let due_dream = pet.care.auto_dream_enabled
-                        && personal_msg_count >= 4
-                        && pet
-                            .care
-                            .last_dreamed_at
-                            .is_none_or(|last| (now_utc - last).num_hours() >= dream_hours);
-
-                    let compact_hours = pet.care.compact_interval_hours.clamp(1, 168) as i64;
-                    let threshold = pet.care.compact_message_threshold.clamp(12, 200) as usize;
-                    let due_compact = pet.care.auto_compact_enabled
-                        && personal_msg_count >= threshold
-                        && pet
-                            .care
-                            .last_compacted_at
-                            .is_none_or(|last| (now_utc - last).num_hours() >= compact_hours);
-
-                    let backup_after_dream = due_dream && pet.care.auto_backup_after_dream;
-                    Some((due_dream, due_compact, backup_after_dream))
-                })
+            if let Some((due_dream, due_compact, do_backup)) = snap.maint_plan
+                && (due_dream || due_compact)
+            {
+                if let Err(err) = run_eternal_companion_maintenance(
+                    &app,
+                    &app_state,
+                    due_dream,
+                    due_compact,
+                    false,
+                    do_backup,
+                )
                 .await
-                .ok()
-                .flatten();
-
-                if let Some((due_dream, due_compact, do_backup)) = maint_plan
-                    && (due_dream || due_compact)
                 {
-                    if let Err(err) = run_eternal_companion_maintenance(
-                        &app,
-                        &app_state,
-                        due_dream,
-                        due_compact,
-                        false,
-                        do_backup,
-                    )
-                    .await
-                    {
-                        tracing::warn!("auto companion maintenance failed: {err}");
-                    } else if do_backup {
-                        last_auto_sync = Some(chrono::Utc::now());
-                    }
+                    tracing::warn!("auto companion maintenance failed: {err}");
+                } else if do_backup {
+                    last_auto_sync = Some(chrono::Utc::now());
                 }
             }
 
             // 3. Periodic Auto Jianguoyun Cloud Sync
-            let storage_sync = storage.clone();
-            let sync_cfg_opt = tauri::async_runtime::spawn_blocking(move || {
-                storage_sync.load_settings().ok().map(|s| s.webdav)
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some(webdav) = sync_cfg_opt
-                && webdav.enabled
+            let webdav = snap.webdav;
+            if webdav.enabled
                 && webdav.auto_sync
                 && !webdav.username.trim().is_empty()
                 && !webdav.password.trim().is_empty()
@@ -6968,10 +7131,13 @@ fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: Me
                             Ok(_) => {
                                 let storage_stamp = storage.clone();
                                 if let Ok(Ok(pet)) = tauri::async_runtime::spawn_blocking(move || {
-                                    let mut pet = storage_stamp.load_pet_state().map_err(err_str)?;
-                                    pet.care.last_cloud_backup_at = Some(chrono::Utc::now());
-                                    storage_stamp.save_pet_state(&pet).map_err(err_str)?;
-                                    Ok::<PetState, String>(pet)
+                                    storage_stamp
+                                        .update_pet_state(|pet| {
+                                            pet.care.last_cloud_backup_at =
+                                                Some(chrono::Utc::now());
+                                            Ok(pet.clone())
+                                        })
+                                        .map_err(err_str)
                                 })
                                 .await
                                 {
@@ -6986,50 +7152,37 @@ fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: Me
                 }
             }
 
-            // 4. macOS Calendar Meeting Pre-Alert (~10 minutes before meeting, every ~5 minutes)
-            if tick_count % 10 == 1 {
-                let storage_cal = storage.clone();
-                let cal_enabled = tauri::async_runtime::spawn_blocking(move || {
-                    storage_cal
-                        .load_pet_state()
-                        .ok()
-                        .is_some_and(|p| p.care.proactive_enabled && p.care.calendar_meeting_alerts)
-                })
-                .await
-                .unwrap_or(false);
-
-                if cal_enabled
-                    && let Ok(Ok(events)) =
-                        tauri::async_runtime::spawn_blocking(|| fetch_macos_calendar_events(1))
-                            .await
-                {
-                    if alerted_meetings.len() > 200 {
-                        alerted_meetings.clear();
-                    }
-                    for ev in events {
-                        let Ok(start_dt) = chrono::DateTime::parse_from_rfc3339(&ev.start) else {
-                            continue;
-                        };
-                        let mins_until =
-                            (start_dt.with_timezone(&chrono::Utc) - now_utc).num_minutes();
-                        if (1..=12).contains(&mins_until) {
-                            let dedup_key = format!("{}|{}", ev.title, ev.start);
-                            if alerted_meetings.insert(dedup_key) {
-                                let title = format!("日程提醒 · {}", ev.title);
-                                let loc_suffix = if ev.location.trim().is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("（地点：{}）", ev.location.trim())
-                                };
-                                let note = format!(
-                                    "距离「{}」还有约 {} 分钟{}，提前准备一下吧。",
-                                    ev.title, mins_until, loc_suffix
-                                );
-                                let _ = deliver_companion_proactive_message(
-                                    &app, &storage, &memory, "custom", &title, &note,
-                                )
-                                .await;
-                            }
+            // 4. macOS Calendar Meeting Pre-Alert (~10 minutes before meeting, every ~5 minutes, outside quiet hours)
+            if snap.should_poll_calendar
+                && let Ok(Ok(events)) =
+                    tauri::async_runtime::spawn_blocking(|| fetch_macos_calendar_events(1)).await
+            {
+                if alerted_meetings.len() > 200 {
+                    alerted_meetings.clear();
+                }
+                for ev in events {
+                    let Ok(start_dt) = chrono::DateTime::parse_from_rfc3339(&ev.start) else {
+                        continue;
+                    };
+                    let mins_until =
+                        (start_dt.with_timezone(&chrono::Utc) - now_utc).num_minutes();
+                    if (1..=12).contains(&mins_until) {
+                        let dedup_key = format!("{}|{}", ev.title, ev.start);
+                        if alerted_meetings.insert(dedup_key) {
+                            let title = format!("日程提醒 · {}", ev.title);
+                            let loc_suffix = if ev.location.trim().is_empty() {
+                                String::new()
+                            } else {
+                                format!("（地点：{}）", ev.location.trim())
+                            };
+                            let note = format!(
+                                "距离「{}」还有约 {} 分钟{}，提前准备一下吧。",
+                                ev.title, mins_until, loc_suffix
+                            );
+                            let _ = deliver_companion_proactive_message(
+                                &app, &storage, &memory, "custom", &title, &note,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -7050,28 +7203,33 @@ async fn update_companion_care(
 ) -> Result<PetState, String> {
     let storage = state.storage.clone();
     let pet = tauri::async_runtime::spawn_blocking(move || {
-        let mut pet = storage.load_pet_state().map_err(err_str)?;
-        let mut merged_care = sanitize_care_config(care);
-        merged_care.last_compacted_at = merged_care.last_compacted_at.or(pet.care.last_compacted_at);
-        merged_care.last_dreamed_at = merged_care.last_dreamed_at.or(pet.care.last_dreamed_at);
-        merged_care.last_cloud_backup_at =
-            merged_care.last_cloud_backup_at.or(pet.care.last_cloud_backup_at);
-        merged_care.total_compactions =
-            merged_care.total_compactions.max(pet.care.total_compactions);
-        merged_care.total_archived_messages = merged_care
-            .total_archived_messages
-            .max(pet.care.total_archived_messages);
-        merged_care.remote_bridge.telegram_last_update_id = merged_care
-            .remote_bridge
-            .telegram_last_update_id
-            .max(pet.care.remote_bridge.telegram_last_update_id);
-        merged_care.last_daily_plan_asked_date = merged_care
-            .last_daily_plan_asked_date
-            .or_else(|| pet.care.last_daily_plan_asked_date.clone());
-        pet.care = merged_care;
-        pet.reminders = reminders;
-        storage.save_pet_state(&pet).map_err(err_str)?;
-        Ok::<PetState, String>(pet)
+        storage
+            .update_pet_state(|pet| {
+                let mut merged_care = sanitize_care_config(care);
+                merged_care.last_compacted_at =
+                    merged_care.last_compacted_at.or(pet.care.last_compacted_at);
+                merged_care.last_dreamed_at =
+                    merged_care.last_dreamed_at.or(pet.care.last_dreamed_at);
+                merged_care.last_cloud_backup_at = merged_care
+                    .last_cloud_backup_at
+                    .or(pet.care.last_cloud_backup_at);
+                merged_care.total_compactions =
+                    merged_care.total_compactions.max(pet.care.total_compactions);
+                merged_care.total_archived_messages = merged_care
+                    .total_archived_messages
+                    .max(pet.care.total_archived_messages);
+                merged_care.remote_bridge.telegram_last_update_id = merged_care
+                    .remote_bridge
+                    .telegram_last_update_id
+                    .max(pet.care.remote_bridge.telegram_last_update_id);
+                merged_care.last_daily_plan_asked_date = merged_care
+                    .last_daily_plan_asked_date
+                    .or_else(|| pet.care.last_daily_plan_asked_date.clone());
+                pet.care = merged_care;
+                pet.reminders = reminders;
+                Ok(pet.clone())
+            })
+            .map_err(err_str)
     })
     .await
     .map_err(err_str)??;
@@ -7094,20 +7252,21 @@ async fn add_companion_reminder(
 ) -> Result<PetState, String> {
     let storage = state.storage.clone();
     let pet = tauri::async_runtime::spawn_blocking(move || {
-        let mut pet = storage.load_pet_state().map_err(err_str)?;
-        upsert_companion_reminder_on_pet(
-            &mut pet,
-            &title,
-            &kind,
-            interval_minutes,
-            daily_time.as_deref(),
-            delay_minutes,
-            note.as_deref(),
-            chrono::Utc::now(),
-        )
-        .map_err(err_str)?;
-        storage.save_pet_state(&pet).map_err(err_str)?;
-        Ok::<PetState, String>(pet)
+        storage
+            .update_pet_state(|pet| {
+                upsert_companion_reminder_on_pet(
+                    pet,
+                    &title,
+                    &kind,
+                    interval_minutes,
+                    daily_time.as_deref(),
+                    delay_minutes,
+                    note.as_deref(),
+                    chrono::Utc::now(),
+                )?;
+                Ok(pet.clone())
+            })
+            .map_err(err_str)
     })
     .await
     .map_err(err_str)??;
@@ -7124,10 +7283,12 @@ async fn delete_companion_reminder(
 ) -> Result<PetState, String> {
     let storage = state.storage.clone();
     let pet = tauri::async_runtime::spawn_blocking(move || {
-        let mut pet = storage.load_pet_state().map_err(err_str)?;
-        pet.reminders.retain(|r| r.id != reminder_id);
-        storage.save_pet_state(&pet).map_err(err_str)?;
-        Ok::<PetState, String>(pet)
+        storage
+            .update_pet_state(|pet| {
+                pet.reminders.retain(|r| r.id != reminder_id);
+                Ok(pet.clone())
+            })
+            .map_err(err_str)
     })
     .await
     .map_err(err_str)??;
@@ -7235,10 +7396,12 @@ async fn trigger_daily_plan_checkin_now(
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let storage = state.storage.clone();
     let pet = tauri::async_runtime::spawn_blocking(move || {
-        let mut pet = storage.load_pet_state().map_err(err_str)?;
-        pet.care.last_daily_plan_asked_date = Some(today);
-        storage.save_pet_state(&pet).map_err(err_str)?;
-        Ok::<PetState, String>(pet)
+        storage
+            .update_pet_state(|pet| {
+                pet.care.last_daily_plan_asked_date = Some(today);
+                Ok(pet.clone())
+            })
+            .map_err(err_str)
     })
     .await
     .map_err(err_str)??;
@@ -8196,6 +8359,53 @@ mod tests {
             "unexpected status: {resp_trav1}"
         );
         assert!(!resp_trav1.contains("SHOULD_NEVER_LEAK"));
+
+        // ETag + 304 Not Modified + HEAD without body + Cache-Control for orrery-avatars
+        let etag_line = resp_js
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("etag:"))
+            .expect("ETag header should be present");
+        let etag_val = etag_line.split_once(':').unwrap().1.trim();
+
+        let mut s_304 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req_304 = format!(
+            "GET /local/{mount_id}/app.js HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: {etag_val}\r\n\r\n"
+        );
+        s_304.write_all(req_304.as_bytes()).await.unwrap();
+        let mut buf_304 = Vec::new();
+        s_304.read_to_end(&mut buf_304).await.unwrap();
+        let resp_304 = String::from_utf8_lossy(&buf_304);
+        assert!(resp_304.starts_with("HTTP/1.1 304 Not Modified"), "{resp_304}");
+        assert!(!resp_304.contains("orrery-ok"));
+
+        let mut s_head = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req_head = format!("HEAD /local/{mount_id}/app.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        s_head.write_all(req_head.as_bytes()).await.unwrap();
+        let mut buf_head = Vec::new();
+        s_head.read_to_end(&mut buf_head).await.unwrap();
+        let resp_head = String::from_utf8_lossy(&buf_head);
+        assert!(resp_head.starts_with("HTTP/1.1 200 OK"), "{resp_head}");
+        assert!(resp_head.contains("Content-Length: 25"), "{resp_head}");
+        assert!(!resp_head.contains("orrery-ok"));
+
+        {
+            let mut m = mounted_dirs.lock().unwrap();
+            m.insert(AVATARS_MOUNT_ID.to_string(), site.clone());
+        }
+        let resp_avatar = http_get(port, "/local/orrery-avatars/app.js").await;
+        assert!(resp_avatar.starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            resp_avatar.contains("Cache-Control: public, max-age=3600"),
+            "{resp_avatar}"
+        );
+        {
+            let mut m = mounted_dirs.lock().unwrap();
+            m.remove(AVATARS_MOUNT_ID);
+        }
 
         // Percent-encoded `%2e%2e` traversal blocked with 403/404
         let resp_trav2 = http_get(port, &format!("/local/{mount_id}/%2e%2e/secret.txt")).await;

@@ -91,6 +91,7 @@ export function BrowserStudio({
   const [history, setHistory] = useState<string[]>(() => (url ? [url] : []));
   const [historyIdx, setHistoryIdx] = useState(0);
   const stageRef = useRef<HTMLDivElement>(null);
+  const fetchSeqRef = useRef(0);
 
   useEffect(() => {
     setDraftUrl(url);
@@ -256,14 +257,19 @@ export function BrowserStudio({
     }
 
     if (isTauriRuntime()) {
+      const seq = ++fetchSeqRef.current;
       setLoading(true);
       try {
         const snap = await api.browserFetch(normalized);
-        onSnapshotChange(snap);
+        if (seq === fetchSeqRef.current) {
+          onSnapshotChange(snap);
+        }
       } catch {
         // 原生 WKWebView 仍可独立渲染动态站点
       } finally {
-        setLoading(false);
+        if (seq === fetchSeqRef.current) {
+          setLoading(false);
+        }
       }
     } else if (mode === "reader") {
       onSnapshotChange(buildPreviewSnapshot(normalized));
@@ -321,14 +327,19 @@ export function BrowserStudio({
     if (!targetUrl) return;
     if (!snapshot || snapshot.url !== targetUrl) {
       if (isTauriRuntime()) {
+        const seq = ++fetchSeqRef.current;
         setLoading(true);
         try {
           const snap = await api.browserFetch(targetUrl);
-          onSnapshotChange(snap);
+          if (seq === fetchSeqRef.current) {
+            onSnapshotChange(snap);
+          }
         } catch {
           // ignore
         } finally {
-          setLoading(false);
+          if (seq === fetchSeqRef.current) {
+            setLoading(false);
+          }
         }
       } else {
         onSnapshotChange(buildPreviewSnapshot(targetUrl));
