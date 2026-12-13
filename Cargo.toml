@@ -12,13 +12,14 @@ members = [
     "crates/browser",
     "crates/computer_use",
     "crates/mcp",
+    "crates/acp",
     "crates/harness",
     "crates/gate",
     "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [workspace.dependencies]
@@ -60,6 +61,7 @@ cr-office = { path = "crates/office" }
 cr-browser = { path = "crates/browser" }
 cr-computer-use = { path = "crates/computer_use" }
 cr-mcp = { path = "crates/mcp" }
+cr-acp = { path = "crates/acp" }
 cr-harness = { path = "crates/harness" }
 
 [profile.dev]

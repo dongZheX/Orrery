@@ -42,6 +42,7 @@ import type {
   ArtifactKind,
   ArtifactVersion,
   BrowserPageSnapshot,
+  DesignCanvasDocument,
   DesignCritiqueReport,
   DesignDirection,
   PanelistScore,
@@ -49,6 +50,11 @@ import type {
 import { ArtifactPreview } from "./ArtifactPreview";
 import { BrowserStudio } from "./BrowserStudio";
 import { CoworkPanel } from "./CoworkPanel";
+import {
+  createStarterDesignCanvas,
+  DesignStudio,
+  parseDesignCanvasDocument,
+} from "./DesignStudio";
 import { LiveBuildStage } from "./LiveBuildStage";
 import {
   exportOfficeDocumentWithDialog,
@@ -109,6 +115,12 @@ function streamingToolTargetTab(toolName: string): StudioTab | null {
     return "office";
   }
   if (
+    toolName === "design_canvas_upsert" ||
+    toolName === "design_artboard_patch"
+  ) {
+    return "design";
+  }
+  if (
     toolName === "whiteboard_update" ||
     toolName === "whiteboard_upsert" ||
     toolName.startsWith("whiteboard")
@@ -137,6 +149,8 @@ function artifactBadgeMeta(kind: ArtifactKind) {
       return { label: "Word", Icon: FileText, color: "text-blue-500" };
     case "whiteboard":
       return { label: "白板", Icon: LayoutGrid, color: "text-[var(--accent)]" };
+    case "design":
+      return { label: "Design", Icon: Palette, color: "text-violet-500" };
     case "browser":
       return { label: "网页", Icon: Globe, color: "text-indigo-500" };
     case "html":
@@ -154,7 +168,7 @@ function artifactBadgeMeta(kind: ArtifactKind) {
   }
 }
 
-type StudioTab = "artifact" | "whiteboard" | "office" | "browser" | "files";
+type StudioTab = "artifact" | "design" | "whiteboard" | "office" | "browser" | "files";
 
 const STARTER_ARTIFACTS: Record<
   "react" | "html" | "svg" | "mermaid",
@@ -277,6 +291,7 @@ ${shouldFixSection}${directionSection}
 
 const NON_CREATIVE_ARTIFACT_KINDS = new Set<ArtifactKind>([
   "whiteboard",
+  "design",
   "docx",
   "xlsx",
   "pptx",
@@ -340,6 +355,24 @@ export const Workbench = memo(function Workbench({
     () => artifacts.find((a) => a.kind === "whiteboard") ?? null,
     [artifacts]
   );
+  const designArtifact = useMemo(
+    () =>
+      (activeArtifact?.kind === "design" ? activeArtifact : null) ??
+      artifacts.find((a) => a.kind === "design") ??
+      null,
+    [activeArtifact, artifacts]
+  );
+  const [designDoc, setDesignDoc] = useState<DesignCanvasDocument>(() =>
+    createStarterDesignCanvas("Orrery Design 画布")
+  );
+  const lastDesignSyncKeyRef = useRef<string>("");
+  useEffect(() => {
+    if (!designArtifact) return;
+    const syncKey = `${designArtifact.id}:${designArtifact.version}`;
+    if (lastDesignSyncKeyRef.current === syncKey) return;
+    lastDesignSyncKeyRef.current = syncKey;
+    setDesignDoc(parseDesignCanvasDocument(designArtifact.content, designArtifact.title));
+  }, [designArtifact]);
 
   const [studioTab, setStudioTab] = useState<StudioTab>("artifact");
   const [viewMode, setViewMode] = useState<"preview" | "code">("preview");
@@ -526,6 +559,7 @@ function createEmptyPptx(): PresentationModel {
   useEffect(() => {
     setClosedArtifactIds(new Set());
     setWbData(createEmptyWhiteboard());
+    setDesignDoc(createStarterDesignCanvas("Orrery Design 画布"));
     setDocxData(createEmptyDocx());
     setXlsxData(createEmptyXlsx());
     setPptxData(createEmptyPptx());
@@ -588,8 +622,18 @@ function createEmptyPptx(): PresentationModel {
     };
   }, [worksMenuOpen]);
 
+  const lastLocalOfficeSaveKeyRef = useRef<string>("");
+  const [agentOfficeVer, setAgentOfficeVer] = useState<{
+    docx: number;
+    xlsx: number;
+    pptx: number;
+  }>({ docx: 0, xlsx: 0, pptx: 0 });
+
   const routeArtifactIntoStudio = (art: Artifact) => {
-    if (art.kind === "whiteboard") {
+    if (art.kind === "design") {
+      setStudioTab("design");
+      setDesignDoc(parseDesignCanvasDocument(art.content, art.title));
+    } else if (art.kind === "whiteboard") {
       setStudioTab("whiteboard");
       try {
         const parsed = JSON.parse(art.content);
@@ -608,13 +652,26 @@ function createEmptyPptx(): PresentationModel {
       art.kind === "xlsx" ||
       art.kind === "pptx"
     ) {
+      const saveKey = `${art.id}:${art.version}`;
+      if (lastLocalOfficeSaveKeyRef.current === saveKey) {
+        return;
+      }
       setStudioTab("office");
       setOfficeKind(art.kind);
       try {
         const parsed = JSON.parse(art.content);
-        if (art.kind === "docx") setDocxData(parsed);
-        if (art.kind === "xlsx") setXlsxData(parsed);
-        if (art.kind === "pptx") setPptxData(parsed);
+        if (art.kind === "docx") {
+          setDocxData(parsed);
+          setAgentOfficeVer((v) => ({ ...v, docx: art.version }));
+        }
+        if (art.kind === "xlsx") {
+          setXlsxData(parsed);
+          setAgentOfficeVer((v) => ({ ...v, xlsx: art.version }));
+        }
+        if (art.kind === "pptx") {
+          setPptxData(parsed);
+          setAgentOfficeVer((v) => ({ ...v, pptx: art.version }));
+        }
       } catch {
         // ignore
       }
@@ -853,7 +910,44 @@ function createEmptyPptx(): PresentationModel {
     flashSaved("白板已保存");
   };
 
-  const saveOffice = async () => {
+  const saveDesign = async (docOverride?: DesignCanvasDocument) => {
+    const targetDoc = docOverride ?? designDoc;
+    const now = new Date().toISOString();
+    const existing = artifacts.find(
+      (a) =>
+        (activeArtifact?.kind === "design" && a.id === activeArtifact.id) ||
+        a.id === `design-${sessionId}` ||
+        a.kind === "design"
+    );
+    const art: Artifact = {
+      id: existing?.id ?? `design-${sessionId}`,
+      session_id: sessionId,
+      title: targetDoc.title || existing?.title || "Orrery Design 画布",
+      kind: "design",
+      language: "json",
+      content: JSON.stringify(targetDoc, null, 2),
+      file_path: null,
+      version: (existing?.version ?? 0) + 1,
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+    };
+    const saved = isTauriRuntime() ? await api.saveArtifact(art) : art;
+    onArtifactSaved(saved);
+    flashSaved("设计画布已保存");
+  };
+
+  const createStarterDesign = async () => {
+    setQuickNewOpen(false);
+    const starter = createStarterDesignCanvas("Orrery Design 画布");
+    setDesignDoc(starter);
+    setStudioTab("design");
+    await saveDesign(starter);
+  };
+
+  const officeDirtyKindRef = useRef<"docx" | "xlsx" | "pptx" | null>(null);
+  const officeSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const persistOfficeSnapshot = async (silent = false) => {
     const now = new Date().toISOString();
     const content =
       officeKind === "docx"
@@ -870,12 +964,19 @@ function createEmptyPptx(): PresentationModel {
     const existing = artifacts.find(
       (a) =>
         (activeArtifact?.kind === officeKind && a.id === activeArtifact.id) ||
-        a.id === `${officeKind}-${sessionId}`
+        a.id === `${officeKind}-${sessionId}` ||
+        a.kind === officeKind
     );
+    // Silent auto-save only updates an existing Office artifact; never auto-create
+    // blank ghost artifacts just because the user switched tabs to inspect Word/Excel/Slides.
+    if (silent && !existing) {
+      officeDirtyKindRef.current = null;
+      return;
+    }
     const art: Artifact = {
       id: existing?.id ?? `${officeKind}-${sessionId}`,
       session_id: sessionId,
-      title,
+      title: title || (officeKind === "docx" ? "未命名文档" : officeKind === "xlsx" ? "未命名工作簿" : "未命名演示"),
       kind: officeKind,
       language: "json",
       content,
@@ -885,16 +986,61 @@ function createEmptyPptx(): PresentationModel {
       updated_at: now,
     };
     const saved = isTauriRuntime() ? await api.saveArtifact(art) : art;
+    officeDirtyKindRef.current = null;
+    lastLocalOfficeSaveKeyRef.current = `${saved.id}:${saved.version}`;
     onArtifactSaved(saved);
-    const kindLabel =
-      officeKind === "docx"
-        ? "Word"
-        : officeKind === "xlsx"
-        ? "Excel"
-        : "幻灯片";
-    flashSaved(
-      saved.file_path ? `${kindLabel} 已写入磁盘` : `${kindLabel} 已保存`
-    );
+    if (!silent) {
+      const kindLabel =
+        officeKind === "docx"
+          ? "Word"
+          : officeKind === "xlsx"
+          ? "Excel"
+          : "幻灯片";
+      flashSaved(
+        saved.file_path ? `${kindLabel} 已写入磁盘` : `${kindLabel} 已保存`
+      );
+    }
+  };
+
+  const saveOffice = async () => {
+    if (officeSaveTimerRef.current) {
+      clearTimeout(officeSaveTimerRef.current);
+      officeSaveTimerRef.current = null;
+    }
+    await persistOfficeSnapshot(false);
+  };
+
+  // Debounced auto-save when the user manually edits an existing Word / Excel / PPT artifact
+  useEffect(() => {
+    if (officeDirtyKindRef.current !== officeKind || studioTab !== "office") return;
+    if (officeSaveTimerRef.current) clearTimeout(officeSaveTimerRef.current);
+    officeSaveTimerRef.current = setTimeout(() => {
+      officeSaveTimerRef.current = null;
+      if (officeDirtyKindRef.current === officeKind) {
+        void persistOfficeSnapshot(true);
+      }
+    }, 800);
+    return () => {
+      if (officeSaveTimerRef.current) {
+        clearTimeout(officeSaveTimerRef.current);
+        officeSaveTimerRef.current = null;
+      }
+    };
+  }, [docxData, xlsxData, pptxData, officeKind, studioTab]);
+
+  const handleOfficeAskAssistant = async (prompt: string) => {
+    if (!onSurgicalEdit) return;
+    if (officeSaveTimerRef.current) {
+      clearTimeout(officeSaveTimerRef.current);
+      officeSaveTimerRef.current = null;
+    }
+    // Always flush the current Office canvas into SQLite/disk before asking Agent to co-edit
+    try {
+      await persistOfficeSnapshot(true);
+    } catch {
+      // Non-fatal; still forward prompt
+    }
+    onSurgicalEdit(prompt);
   };
 
   const handleOpenOfficeFile = async () => {
@@ -999,7 +1145,9 @@ function createEmptyPptx(): PresentationModel {
           ? "mmd"
           : targetArtifact.kind === "markdown"
           ? "md"
-          : targetArtifact.kind === "whiteboard" || targetArtifact.kind === "browser"
+          : targetArtifact.kind === "whiteboard" ||
+            targetArtifact.kind === "design" ||
+            targetArtifact.kind === "browser"
           ? "json"
           : targetArtifact.language?.trim() || "txt";
       const mime =
@@ -1009,7 +1157,9 @@ function createEmptyPptx(): PresentationModel {
           ? "image/svg+xml;charset=utf-8"
           : targetArtifact.kind === "markdown"
           ? "text/markdown;charset=utf-8"
-          : targetArtifact.kind === "whiteboard" || targetArtifact.kind === "browser"
+          : targetArtifact.kind === "whiteboard" ||
+            targetArtifact.kind === "design" ||
+            targetArtifact.kind === "browser"
           ? "application/json;charset=utf-8"
           : "text/plain;charset=utf-8";
       const res = await saveTextWithDialog({
@@ -1316,6 +1466,10 @@ function createEmptyPptx(): PresentationModel {
       ? (activeArtifact?.kind === officeKind
           ? activeArtifact
           : artifacts.find((a) => a.kind === officeKind)) ?? officeArtifact
+      : studioTab === "design"
+      ? activeArtifact?.kind === "design"
+        ? activeArtifact
+        : designArtifact
       : studioTab === "whiteboard"
       ? activeArtifact?.kind === "whiteboard"
         ? activeArtifact
@@ -1338,6 +1492,11 @@ function createEmptyPptx(): PresentationModel {
                   id: "artifact",
                   label: creativeArtifact ? creativeArtifact.title : "智能作品",
                   icon: Sparkles,
+                },
+                {
+                  id: "design",
+                  label: designArtifact ? designArtifact.title : "Design 画布",
+                  icon: Palette,
                 },
                 { id: "whiteboard", label: "协作白板", icon: LayoutGrid },
                 {
@@ -1401,6 +1560,13 @@ function createEmptyPptx(): PresentationModel {
                 <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)]">
                   新建工作台标签
                 </div>
+                <button
+                  onClick={() => void createStarterDesign()}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-left cursor-pointer"
+                >
+                  <Palette className="w-3.5 h-3.5 text-violet-500" />
+                  <span>Design 多画板画布</span>
+                </button>
                 <button
                   onClick={() => createStarterArtifact("react")}
                   className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-left cursor-pointer"
@@ -1581,8 +1747,8 @@ function createEmptyPptx(): PresentationModel {
         </div>
       </div>
 
-      {/* Persistent Multi-Work Switcher Bar — always choose or close opened artifacts of this conversation */}
-      {artifacts.length > 0 && (
+      {/* Persistent Multi-Work Switcher Bar — hidden in Office studio to avoid stacking extra chrome above the Univer ribbon */}
+      {artifacts.length > 0 && studioTab !== "office" && (
         <div className="shrink-0 flex items-center gap-1.5 px-2.5 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-main)] relative z-35">
           {(artifacts.length > 1 || openArtifacts.length < artifacts.length) && (
             <div ref={worksMenuRef} className="relative shrink-0">
@@ -2511,6 +2677,16 @@ function createEmptyPptx(): PresentationModel {
             </div>
           ))}
 
+        {studioTab === "design" && (
+          <DesignStudio
+            document={designDoc}
+            onChange={setDesignDoc}
+            onSave={(next) => void saveDesign(next)}
+            onAskAssistant={onSurgicalEdit}
+            onNotify={(msg) => flashSaved(msg)}
+          />
+        )}
+
         {studioTab === "whiteboard" && (
           <WhiteboardStudio
             data={wbData}
@@ -2522,21 +2698,39 @@ function createEmptyPptx(): PresentationModel {
         {studioTab === "office" && (
           <OfficeStudio
             officeKind={officeKind}
-            onChangeKind={setOfficeKind}
+            onChangeKind={(nextKind) => {
+              if (officeSaveTimerRef.current) {
+                clearTimeout(officeSaveTimerRef.current);
+                officeSaveTimerRef.current = null;
+              }
+              officeDirtyKindRef.current = null;
+              setOfficeKind(nextKind);
+            }}
             docxData={docxData}
-            onChangeDocx={setDocxData}
+            onChangeDocx={(next) => {
+              officeDirtyKindRef.current = "docx";
+              setDocxData(next);
+            }}
             xlsxData={xlsxData}
-            onChangeXlsx={setXlsxData}
+            onChangeXlsx={(next) => {
+              officeDirtyKindRef.current = "xlsx";
+              setXlsxData(next);
+            }}
             pptxData={pptxData}
-            onChangePptx={setPptxData}
+            onChangePptx={(next) => {
+              officeDirtyKindRef.current = "pptx";
+              setPptxData(next);
+            }}
             onOpenFile={handleOpenOfficeFile}
             onSave={saveOffice}
-            onAskAssistant={onSurgicalEdit}
-            pptxVersion={
-              activeArtifact?.kind === "pptx"
-                ? activeArtifact.version
+            onAskAssistant={
+              onSurgicalEdit
+                ? (prompt) => void handleOfficeAskAssistant(prompt)
                 : undefined
             }
+            docxVersion={agentOfficeVer.docx || undefined}
+            xlsxVersion={agentOfficeVer.xlsx || undefined}
+            pptxVersion={agentOfficeVer.pptx || undefined}
           />
         )}
 

@@ -294,6 +294,25 @@ impl Default for SearchConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcpHarnessConfig {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_approve: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub anthropic: ProviderConfig,
     pub openai: ProviderConfig,
@@ -312,6 +331,8 @@ pub struct AppSettings {
     pub cowork_require_approval: bool,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    #[serde(default)]
+    pub acp_harnesses: Vec<AcpHarnessConfig>,
     #[serde(default = "default_style")]
     pub writing_style: String,
     #[serde(default = "default_true")]
@@ -364,6 +385,7 @@ impl Default for AppSettings {
             system_prompt_extra: String::new(),
             cowork_require_approval: true,
             mcp_servers: Vec::new(),
+            acp_harnesses: Vec::new(),
             writing_style: "normal".into(),
             web_search_enabled: true,
             search: SearchConfig::default(),
@@ -521,6 +543,8 @@ pub struct Session {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_harness_id: Option<String>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -548,6 +572,7 @@ impl Session {
             model: model.into(),
             project_id: None,
             workspace_dir,
+            acp_harness_id: None,
             pinned: false,
             archived: false,
             sync_version: 1,
@@ -567,6 +592,7 @@ pub enum ArtifactKind {
     Mermaid,
     Markdown,
     Whiteboard,
+    Design,
     Docx,
     Xlsx,
     Pptx,
@@ -945,7 +971,12 @@ impl CompanionReminder {
                 1.0
             };
             let effective_mins = ((mins as f64) * mult).round().max(5.0) as i64;
-            let anchor = self.last_fired_at.unwrap_or(fallback_anchor);
+            // Always anchor interval reminders to the later of `last_fired_at` and
+            // `fallback_anchor` (app launch / wake-from-sleep timestamp) so stale timestamps
+            // from yesterday never cause an immediate startup/wake burst.
+            let anchor = self
+                .last_fired_at
+                .map_or(fallback_anchor, |last| last.max(fallback_anchor));
             return (now_utc - anchor).num_minutes() >= effective_mins;
         }
         false
@@ -1125,7 +1156,7 @@ pub struct CompanionCareConfig {
     pub total_archived_messages: u64,
     #[serde(default = "default_true")]
     pub screen_context_awareness: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub calendar_meeting_alerts: bool,
     #[serde(default = "default_true")]
     pub sentinel_guard_enabled: bool,
@@ -1168,7 +1199,7 @@ impl Default for CompanionCareConfig {
             total_compactions: 0,
             total_archived_messages: 0,
             screen_context_awareness: true,
-            calendar_meeting_alerts: true,
+            calendar_meeting_alerts: false,
             sentinel_guard_enabled: true,
             skip_permissions: false,
             daily_plan_prompt_enabled: true,
@@ -2471,6 +2502,7 @@ mod tests {
             (ArtifactKind::Mermaid, "mermaid"),
             (ArtifactKind::Markdown, "markdown"),
             (ArtifactKind::Whiteboard, "whiteboard"),
+            (ArtifactKind::Design, "design"),
             (ArtifactKind::Docx, "docx"),
             (ArtifactKind::Xlsx, "xlsx"),
             (ArtifactKind::Pptx, "pptx"),
@@ -3394,6 +3426,15 @@ mod tests {
         // Gentle (1.5 * 60 = 90m): 89m false, 90m true
         assert!(!interval.is_due(t0 + chrono::Duration::minutes(89), "09:29", "2026-06-01", 1.5, t0));
         assert!(interval.is_due(t0 + chrono::Duration::minutes(90), "09:30", "2026-06-01", 1.5, t0));
+
+        // 4. Stale last_fired_at from yesterday must NOT fire immediately after boot/wake
+        let stale_interval = CompanionReminder {
+            last_fired_at: Some(t0 - chrono::Duration::hours(10)),
+            ..interval.clone()
+        };
+        assert!(!stale_interval.is_due(t0 + chrono::Duration::minutes(1), "08:01", "2026-06-01", 1.0, t0));
+        assert!(!stale_interval.is_due(t0 + chrono::Duration::minutes(59), "08:59", "2026-06-01", 1.0, t0));
+        assert!(stale_interval.is_due(t0 + chrono::Duration::minutes(60), "09:00", "2026-06-01", 1.0, t0));
     }
 
     #[test]
@@ -3496,7 +3537,7 @@ mod tests {
         assert_eq!(legacy.total_compactions, 0);
         assert_eq!(legacy.total_archived_messages, 0);
         assert!(legacy.screen_context_awareness);
-        assert!(legacy.calendar_meeting_alerts);
+        assert!(!legacy.calendar_meeting_alerts);
         assert!(legacy.sentinel_guard_enabled);
         assert_eq!(legacy.remote_bridge, RemoteBridgeConfig::default());
 

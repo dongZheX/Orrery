@@ -34,6 +34,8 @@ function artifactShortLabel(kind: Artifact["kind"]): string {
       return "Mermaid 图表";
     case "whiteboard":
       return "协作白板";
+    case "design":
+      return "Design 画布";
     case "docx":
       return "Word 文档";
     case "xlsx":

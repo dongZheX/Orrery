@@ -8,10 +8,79 @@ export type ArtifactKind =
   | "mermaid"
   | "markdown"
   | "whiteboard"
+  | "design"
   | "docx"
   | "xlsx"
   | "pptx"
   | "browser";
+
+export interface DesignTweakTokens {
+  accent?: string;
+  background?: string;
+  surface?: string;
+  text?: string;
+  radiusPx?: number;
+  fontScale?: number;
+  paddingScale?: number;
+  theme?: "auto" | "light" | "dark" | "editorial" | "midnight";
+}
+
+export interface DesignCommentPin {
+  id: string;
+  artboardId?: string;
+  x: number;
+  y: number;
+  text: string;
+  resolved?: boolean;
+  createdAt?: string;
+}
+
+export interface DesignOverlayElement {
+  id: string;
+  type: "text" | "rect" | "ellipse" | "sticky" | "stroke";
+  artboardId?: string;
+  x: number;
+  y: number;
+  w?: number;
+  h?: number;
+  text?: string;
+  color?: string;
+  fontSize?: number;
+  points?: [number, number][];
+}
+
+export interface DesignArtboard {
+  id: string;
+  title: string;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  preset?: string;
+  background?: string;
+  html: string;
+  css?: string;
+  tweaks?: DesignTweakTokens;
+}
+
+export interface DesignPage {
+  id: string;
+  name: string;
+  sectionLabel?: string;
+  artboards: DesignArtboard[];
+  comments?: DesignCommentPin[];
+  overlays?: DesignOverlayElement[];
+}
+
+export interface DesignCanvasDocument {
+  version: 1;
+  title: string;
+  subtitle?: string;
+  activePageId?: string;
+  globalCss?: string;
+  tokens?: DesignTweakTokens;
+  pages: DesignPage[];
+}
 
 export interface ModelDescriptor {
   id: string;
@@ -83,6 +152,57 @@ export interface McpToolInfo {
   input_schema?: Record<string, unknown>;
 }
 
+export interface AcpHarnessConfig {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  enabled: boolean;
+  auto_approve: boolean;
+  default_model?: string | null;
+  description?: string | null;
+}
+
+export interface AcpHarnessDescriptor {
+  id: string;
+  name: string;
+  description: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  builtin: boolean;
+  available: boolean;
+  resolved_path?: string | null;
+  enabled: boolean;
+  auto_approve: boolean;
+  default_model?: string | null;
+  install_hint?: string | null;
+}
+
+export interface AcpModelOption {
+  id: string;
+  name: string;
+}
+
+export interface AcpModeOption {
+  id: string;
+  name: string;
+  description?: string | null;
+}
+
+export interface AcpInitializeInfo {
+  protocol_version: number;
+  server_name: string;
+  server_version: string;
+  supports_load_session: boolean;
+  supports_images: boolean;
+  auth_methods: string[];
+  available_models: AcpModelOption[];
+  current_model_id?: string | null;
+  available_modes: AcpModeOption[];
+}
+
 export type SearchEngineKind = "serper" | "tavily" | "brave" | "duckduckgo";
 
 export interface SearchConfig {
@@ -112,6 +232,7 @@ export interface AppSettings {
   system_prompt_extra: string;
   cowork_require_approval: boolean;
   mcp_servers: McpServerConfig[];
+  acp_harnesses?: AcpHarnessConfig[];
   writing_style: "normal" | "concise" | "explanatory" | "formal";
   web_search_enabled: boolean;
   search: SearchConfig;
@@ -152,6 +273,7 @@ export interface Session {
   model: string;
   project_id?: string | null;
   workspace_dir: string | null;
+  acp_harness_id?: string | null;
   pinned: boolean;
   archived: boolean;
   sync_version: number;

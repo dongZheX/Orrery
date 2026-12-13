@@ -6,6 +6,9 @@ use agent::{
     ApprovalDecision, ApprovalMap, BrowserPaneRect, CancelHandle, EvalCallbackMap,
 };
 use chrono::Timelike;
+use cr_acp::{
+    discover_acp_harnesses, AcpHarnessDescriptor, AcpInitializeInfo, AcpSessionPool,
+};
 use cr_browser::{BrowserController, BrowserPageSnapshot};
 use cr_computer_use::{AxNodeInfo, MacComputerUse, ScreenInfo, WindowInfo};
 use cr_core::{
@@ -22,9 +25,9 @@ use cr_memory::{
     MemoryItem, MemoryStore,
 };
 use cr_office::{
-    export_presentation, export_presentation_pptx, read_docx, read_pptx, read_xlsx,
-    render_html_to_pdf, write_docx, write_xlsx, DocxModel, PresentationExportFormat,
-    PresentationModel, WorkbookModel,
+    export_docx, export_presentation, export_presentation_pptx, read_docx, read_pptx, read_xlsx,
+    render_html_to_pdf, write_docx, write_xlsx, DocxExportFormat, DocxModel,
+    PresentationExportFormat, PresentationModel, WorkbookModel,
 };
 use cr_providers::{CompletionRequest, UnifiedRouter};
 use cr_skills::{SkillDescriptor, SkillRegistry};
@@ -48,6 +51,7 @@ pub struct AppState {
     pub computer_use: MacComputerUse,
     pub inbox: SessionInbox,
     pub trajectory: TrajectoryStore,
+    pub acp_pool: Arc<AcpSessionPool>,
     pub active_cancels: Arc<Mutex<HashMap<String, Arc<CancelHandle>>>>,
     pub pending_approvals: ApprovalMap,
     pub auto_approve_sessions: Arc<Mutex<HashSet<String>>>,
@@ -238,12 +242,11 @@ struct CreateSessionInput {
     model: Option<String>,
     project_id: Option<String>,
     workspace_dir: Option<String>,
+    acp_harness_id: Option<String>,
 }
 
 pub(crate) fn default_workspaces_root() -> PathBuf {
-    dirs::document_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Orrery-Workspaces")
+    default_app_data_dir().join("Orrery-Workspaces")
 }
 
 pub(crate) fn default_session_workspace_dir(session_id: &str) -> PathBuf {
@@ -287,6 +290,10 @@ fn create_session(
         session.workspace_dir = Some(isolated_ws.to_string_lossy().to_string());
     }
     session.project_id = input.project_id;
+    session.acp_harness_id = input
+        .acp_harness_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     state.storage.create_session(&session).map_err(err_str)?;
     Ok(session)
 }
@@ -299,6 +306,7 @@ struct UpdateSessionInput {
     provider: Option<ProviderKind>,
     model: Option<String>,
     workspace_dir: Option<String>,
+    acp_harness_id: Option<String>,
     pinned: Option<bool>,
 }
 
@@ -308,7 +316,7 @@ fn update_session(
     input: UpdateSessionInput,
 ) -> Result<Session, String> {
     let ws = input.workspace_dir.as_deref().map(Some);
-    state
+    let mut updated = state
         .storage
         .update_session_meta(
             &input.id,
@@ -319,13 +327,41 @@ fn update_session(
             ws,
             input.pinned,
         )
-        .map_err(err_str)
+        .map_err(err_str)?;
+
+    if let Some(ref acp_raw) = input.acp_harness_id {
+        let next_acp = if acp_raw.trim().is_empty() {
+            None
+        } else {
+            Some(acp_raw.trim())
+        };
+        if updated.acp_harness_id.as_deref() != next_acp {
+            let pool = state.acp_pool.clone();
+            let sid = input.id.clone();
+            tauri::async_runtime::spawn(async move {
+                pool.close_session(&sid).await;
+            });
+        }
+        updated = state
+            .storage
+            .set_session_acp_harness(&input.id, next_acp)
+            .map_err(err_str)?;
+    }
+
+    Ok(updated)
 }
 
 #[tauri::command]
 fn delete_session(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
     state.inbox.clear(&session_id);
     state.trajectory.clear(&session_id);
+    {
+        let pool = state.acp_pool.clone();
+        let sid = session_id.clone();
+        tauri::async_runtime::spawn(async move {
+            pool.close_session(&sid).await;
+        });
+    }
     if let Ok(mut pages) = state.preview_pages.lock() {
         pages.retain(|k, _| !k.contains(&session_id));
     }
@@ -563,6 +599,7 @@ fn dispatch_agent_message(
         computer_use: state.computer_use.clone(),
         inbox: state.inbox.clone(),
         trajectory: state.trajectory.clone(),
+        acp_pool: state.acp_pool.clone(),
         cancel_handle,
         pending_approvals: state.pending_approvals.clone(),
         auto_approve_sessions: state.auto_approve_sessions.clone(),
@@ -597,6 +634,29 @@ fn dispatch_agent_message(
     Ok(())
 }
 
+/// Strips stray non-printable C0 control chars (except `\t`, `\n`, `\r`), DEL (`0x7F`),
+/// and macOS AppKit Function-Key Private-Use-Area chars (`U+F700..=U+F8FF`) that
+/// WKWebView can occasionally leak when pressing arrow/navigation keys in borderless
+/// windows or during IME transitions (e.g. `0x1C`..`0x1F` rendering as `□`).
+fn sanitize_user_text(raw: &str) -> String {
+    if !raw.chars().any(|c| {
+        let code = c as u32;
+        ((code < 0x20) && !matches!(c, '\t' | '\n' | '\r'))
+            || code == 0x7F
+            || (0xF700..=0xF8FF).contains(&code)
+    }) {
+        return raw.to_string();
+    }
+    raw.chars()
+        .filter(|&c| {
+            let code = c as u32;
+            !(((code < 0x20) && !matches!(c, '\t' | '\n' | '\r'))
+                || code == 0x7F
+                || (0xF700..=0xF8FF).contains(&code))
+        })
+        .collect()
+}
+
 #[tauri::command]
 async fn send_message(
     app: AppHandle,
@@ -605,6 +665,7 @@ async fn send_message(
     text: String,
     attachments: Option<Vec<AttachmentPayload>>,
 ) -> Result<(), String> {
+    let text = sanitize_user_text(&text);
     let att_vec: Vec<(String, String)> = attachments
         .unwrap_or_default()
         .into_iter()
@@ -621,6 +682,7 @@ fn steer_session(
     text: String,
     attachments: Option<Vec<AttachmentPayload>>,
 ) -> Result<usize, String> {
+    let text = sanitize_user_text(&text);
     let att_vec: Vec<(String, String)> = attachments
         .unwrap_or_default()
         .into_iter()
@@ -651,6 +713,11 @@ fn stop_generation(state: State<'_, AppState>, session_id: String) -> Result<(),
     if let Some(handle) = map.get(&session_id) {
         handle.cancel();
     }
+    let pool = state.acp_pool.clone();
+    let sid = session_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = pool.cancel_session(&sid).await;
+    });
     Ok(())
 }
 
@@ -714,6 +781,53 @@ async fn detect_local_clis() -> Vec<LocalCliInfo> {
     tauri::async_runtime::spawn_blocking(detect_local_agent_clis)
         .await
         .unwrap_or_default()
+}
+
+// ---- ACP (Agent Client Protocol) ----
+
+#[tauri::command]
+async fn list_acp_harnesses(
+    state: State<'_, AppState>,
+) -> Result<Vec<AcpHarnessDescriptor>, String> {
+    let custom = state
+        .storage
+        .load_settings()
+        .map(|s| s.acp_harnesses)
+        .unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || discover_acp_harnesses(&custom))
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn test_acp_harness(
+    state: State<'_, AppState>,
+    harness_id: String,
+    workspace_dir: Option<String>,
+) -> Result<AcpInitializeInfo, String> {
+    let settings = state.storage.load_settings().map_err(err_str)?;
+    let custom = settings.acp_harnesses.clone();
+    let list = tauri::async_runtime::spawn_blocking(move || discover_acp_harnesses(&custom))
+        .await
+        .map_err(err_str)?;
+    let desc = list
+        .into_iter()
+        .find(|h| h.id == harness_id)
+        .ok_or_else(|| format!("未找到 ACP Harness `{harness_id}`"))?;
+    let cwd = workspace_dir
+        .filter(|w| !w.trim().is_empty())
+        .or_else(|| settings.default_workspace.filter(|w| !w.trim().is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")));
+    AcpSessionPool::probe_harness(&desc, &cwd)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn close_acp_session(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    state.acp_pool.close_session(&session_id).await;
+    Ok(())
 }
 
 // ---- Nutstore / WebDAV Sync ----
@@ -1918,10 +2032,7 @@ async fn resolve_local_preview_url_core(
         {
             roots.push(PathBuf::from(sws));
         }
-        if let Some(doc) = dirs::document_dir() {
-            roots.push(doc.join("Orrery-Workspaces"));
-            roots.push(doc.join("claude-rust-workspace"));
-        }
+        roots.push(default_workspaces_root());
 
         let found = tauri::async_runtime::spawn_blocking(move || {
             for cand in &lookup_candidates {
@@ -2668,6 +2779,161 @@ fn build_session_html(title: &str, messages: &[cr_core::Message]) -> String {
     )
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct DesignExportFile {
+    filename: String,
+    data_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DesignBatchExportReport {
+    dir_path: String,
+    exported_files: Vec<String>,
+    total_bytes: u64,
+}
+
+fn decode_data_or_base64(raw: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let stripped = raw
+        .trim()
+        .split_once(";base64,")
+        .map(|(_, b64)| b64)
+        .unwrap_or(raw.trim());
+    base64::engine::general_purpose::STANDARD
+        .decode(stripped)
+        .map_err(|e| format!("Base64 解码失败: {e}"))
+}
+
+fn guess_image_mime(bytes: &[u8], hint: &str) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return "image/png";
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg";
+    }
+    if bytes.starts_with(b"GIF8") {
+        return "image/gif";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    let lower = hint.to_lowercase();
+    if lower.ends_with(".svg") || bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
+        return "image/svg+xml";
+    }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        return "image/jpeg";
+    }
+    if lower.ends_with(".webp") {
+        return "image/webp";
+    }
+    "image/png"
+}
+
+#[tauri::command]
+fn export_binary_file(output_path: String, data_base64: String) -> Result<ExportReport, String> {
+    let bytes = decode_data_or_base64(&data_base64)?;
+    let path = PathBuf::from(&output_path);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(err_str)?;
+    }
+    std::fs::write(&path, &bytes).map_err(err_str)?;
+    let size_bytes = bytes.len() as u64;
+    let format = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_string();
+    Ok(ExportReport {
+        path: output_path,
+        format,
+        size_bytes,
+    })
+}
+
+#[tauri::command]
+fn export_design_png_batch(
+    dir_path: String,
+    files: Vec<DesignExportFile>,
+) -> Result<DesignBatchExportReport, String> {
+    if files.is_empty() {
+        return Err("没有可导出的画板图片".into());
+    }
+    let dir = PathBuf::from(&dir_path);
+    std::fs::create_dir_all(&dir).map_err(err_str)?;
+    let mut exported_files = Vec::with_capacity(files.len());
+    let mut total_bytes = 0u64;
+    for file in files {
+        let safe_name = PathBuf::from(&file.filename)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("artboard.png")
+            .to_string();
+        let bytes = decode_data_or_base64(&file.data_base64)?;
+        let out_path = dir.join(&safe_name);
+        std::fs::write(&out_path, &bytes).map_err(err_str)?;
+        total_bytes += bytes.len() as u64;
+        exported_files.push(out_path.to_string_lossy().to_string());
+    }
+    Ok(DesignBatchExportReport {
+        dir_path,
+        exported_files,
+        total_bytes,
+    })
+}
+
+#[tauri::command]
+async fn fetch_image_as_data_url(url_or_path: String) -> Result<String, String> {
+    use base64::Engine as _;
+    let trimmed = url_or_path.trim();
+    if trimmed.is_empty() {
+        return Err("空的图片地址".into());
+    }
+    if trimmed.starts_with("data:image/") {
+        return Ok(trimmed.to_string());
+    }
+
+    const MAX_BYTES: usize = 15 * 1024 * 1024;
+
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .user_agent("Orrery-Design/0.2")
+            .build()
+            .map_err(err_str)?;
+        let resp = client.get(trimmed).send().await.map_err(err_str)?;
+        if !resp.status().is_success() {
+            return Err(format!("下载图片失败: HTTP {}", resp.status()));
+        }
+        let header_ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(';').next().unwrap_or("").trim().to_string());
+        let bytes = resp.bytes().await.map_err(err_str)?;
+        if bytes.len() > MAX_BYTES {
+            return Err("图片体积超过 15 MB 上限".into());
+        }
+        let mime = header_ct
+            .filter(|ct| ct.starts_with("image/"))
+            .unwrap_or_else(|| guess_image_mime(&bytes, trimmed).to_string());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        return Ok(format!("data:{mime};base64,{b64}"));
+    }
+
+    let path_str = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let path = PathBuf::from(path_str);
+    let bytes = std::fs::read(&path).map_err(err_str)?;
+    if bytes.len() > MAX_BYTES {
+        return Err("本地图片体积超过 15 MB 上限".into());
+    }
+    let mime = guess_image_mime(&bytes, path_str);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(format!("data:{mime};base64,{b64}"))
+}
+
 #[tauri::command]
 fn export_text_file(output_path: String, content: String) -> Result<ExportReport, String> {
     let path = PathBuf::from(&output_path);
@@ -2730,6 +2996,16 @@ fn export_office_document_core(
             let model: DocxModel = serde_json::from_str(model_json)
                 .map_err(|e| cr_core::CoreError::Tool(format!("Word 数据解析失败: {e}")))?;
             write_docx(&p, &model)?;
+        }
+        "docx_pdf" | "docx_html" | "docx_md" | "docx_markdown" => {
+            let model: DocxModel = serde_json::from_str(model_json)
+                .map_err(|e| cr_core::CoreError::Tool(format!("Word 数据解析失败: {e}")))?;
+            let fmt = match kind.trim().to_ascii_lowercase().as_str() {
+                "docx_pdf" => DocxExportFormat::Pdf,
+                "docx_html" => DocxExportFormat::Html,
+                _ => DocxExportFormat::Markdown,
+            };
+            return export_docx(&model, fmt, &p);
         }
         "xlsx" => {
             let model: WorkbookModel = serde_json::from_str(model_json)
@@ -4456,7 +4732,8 @@ async fn pet_quick_ask(
         .into_iter()
         .map(|a| (a.media_type, a.data_base64))
         .collect();
-    let trimmed = prompt.trim().to_string();
+    let cleaned_prompt = sanitize_user_text(&prompt);
+    let trimmed = cleaned_prompt.trim().to_string();
     if trimmed.is_empty() && att_vec.is_empty() {
         return Err("Prompt cannot be empty".into());
     }
@@ -4471,7 +4748,9 @@ async fn pet_quick_ask(
         let (session, _) = ensure_pet_personal_session_atomic(&storage).map_err(err_str)?;
         let pet = storage
             .update_pet_state(|pet| {
-                pet.apply_time_decay(chrono::Utc::now());
+                let now = chrono::Utc::now();
+                pet.apply_time_decay(now);
+                pet.last_interaction_at = now;
                 pet.affection = pet.affection.saturating_add(3).min(1000);
                 pet.sync_level_and_unlocks();
                 Ok(pet.clone())
@@ -4871,6 +5150,7 @@ function run(argv) {
         ) {
             Ok(out) => out,
             Err(err) => {
+                CALENDAR_AUTOMATION_DENIED.store(true, Ordering::Relaxed);
                 tracing::warn!("macOS Calendar read skipped ({err})");
                 return Ok(Vec::new());
             }
@@ -6684,7 +6964,7 @@ fn build_proactive_trigger_prompt(
         && !app_ctx.trim().is_empty()
     {
         prompt.push_str(&format!(
-            "User current foreground app: {}\n",
+            "User current foreground app (optional light context—only weave in gently if natural; never abruptly scold them for opening an app): {}\n",
             app_ctx.trim()
         ));
     }
@@ -6762,19 +7042,23 @@ async fn generate_and_persist_companion_proactive_message_with_fallback(
         && let Some((provider, model)) = pick_proactive_provider_and_model(&settings, &session)
     {
         let local_hour = chrono::Local::now().hour() as u8;
-        let frontmost_app =
-            if pet.care.screen_context_awareness && !pet.care.is_quiet_hour(local_hour) {
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(1200),
-                    tauri::async_runtime::spawn_blocking(read_frontmost_app_context),
-                )
-                .await
-                .ok()
-                .and_then(|res| res.ok())
-                .flatten()
-            } else {
-                None
-            };
+        // Only include foreground app context for long-session care check-ins
+        // (water/stretch/checkin), never for morning/night/daily_plan/schedule reminders.
+        let frontmost_app = if matches!(kind, "water" | "stretch" | "checkin")
+            && pet.care.screen_context_awareness
+            && !pet.care.is_quiet_hour(local_hour)
+        {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(1200),
+                tauri::async_runtime::spawn_blocking(read_frontmost_app_context),
+            )
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .flatten()
+        } else {
+            None
+        };
         let local_time_str = chrono::Local::now().format("%Y-%m-%d %H:%M (%A)").to_string();
         let trigger_prompt = build_proactive_trigger_prompt(
             &pet,
@@ -6940,42 +7224,133 @@ async fn deliver_companion_proactive_message_with_fallback(
     Ok(msg)
 }
 
+/// Minimum wall-clock jump between 30s daemon ticks treated as macOS sleep/wake.
+const PROACTIVE_WAKE_GAP_MINUTES: i64 = 10;
+/// Calm grace window right after app launch or system wake before non-urgent proactive messages.
+const PROACTIVE_STARTUP_GRACE_MINUTES: i64 = 5;
+/// Minimum spacing between any two non-urgent proactive messages (prevents back-to-back bursts).
+const PROACTIVE_GLOBAL_COOLDOWN_MINUTES: i64 = 20;
+/// Defer non-urgent proactive messages while the user is actively chatting with the companion.
+const PROACTIVE_ACTIVE_CHAT_BACKOFF_MINUTES: i64 = 10;
+
+fn non_urgent_proactive_allowed(
+    pet: &PetState,
+    now_utc: chrono::DateTime<chrono::Utc>,
+    active_since: chrono::DateTime<chrono::Utc>,
+    recent_chat_at: Option<chrono::DateTime<chrono::Utc>>,
+    last_non_urgent_proactive_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> bool {
+    // 1. Startup / wake-from-sleep calm window
+    if now_utc >= active_since
+        && (now_utc - active_since).num_minutes() < PROACTIVE_STARTUP_GRACE_MINUTES
+    {
+        return false;
+    }
+
+    // 2. Do not interrupt an active companion conversation
+    if let Some(chat_ts) = recent_chat_at
+        && now_utc >= chat_ts
+        && (now_utc - chat_ts).num_minutes() < PROACTIVE_ACTIVE_CHAT_BACKOFF_MINUTES
+    {
+        return false;
+    }
+
+    // 3. Enforce minimum global cooldown between non-urgent proactive pushes
+    let latest_recurring_fire = pet
+        .reminders
+        .iter()
+        .filter(|r| r.fire_at.is_none())
+        .filter_map(|r| r.last_fired_at)
+        .max();
+    let effective_last_proactive = match (last_non_urgent_proactive_at, latest_recurring_fire) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(last_ts) = effective_last_proactive
+        && now_utc >= last_ts
+        && (now_utc - last_ts).num_minutes() < PROACTIVE_GLOBAL_COOLDOWN_MINUTES
+    {
+        return false;
+    }
+
+    true
+}
+
+#[cfg(test)]
 fn pick_due_companion_reminder(
     pet: &mut PetState,
     now_utc: chrono::DateTime<chrono::Utc>,
     local_hour: u8,
     local_hhmm: &str,
     local_date_ymd: &str,
-    boot_time: chrono::DateTime<chrono::Utc>,
+    active_since: chrono::DateTime<chrono::Utc>,
 ) -> Option<(String, String, String)> {
+    pick_due_companion_reminder_with_policy(
+        pet,
+        now_utc,
+        local_hour,
+        local_hhmm,
+        local_date_ymd,
+        active_since,
+        None,
+        None,
+    )
+    .map(|(kind, title, note, _is_urgent)| (kind, title, note))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_due_companion_reminder_with_policy(
+    pet: &mut PetState,
+    now_utc: chrono::DateTime<chrono::Utc>,
+    local_hour: u8,
+    local_hhmm: &str,
+    local_date_ymd: &str,
+    active_since: chrono::DateTime<chrono::Utc>,
+    recent_chat_at: Option<chrono::DateTime<chrono::Utc>>,
+    last_non_urgent_proactive_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<(String, String, String, bool)> {
     if !pet.care.proactive_enabled {
         return None;
     }
     let quiet = pet.care.is_quiet_hour(local_hour);
     let cadence_mult = pet.care.cadence_multiplier();
 
-    // 1. Explicit user-scheduled one-shot reminders fire even during quiet hours.
+    // 1. Explicit user-scheduled one-shot reminders fire on time even during quiet hours,
+    // startup grace, or active chat.
     let one_shot_idx = pet.reminders.iter().position(|r| {
-        r.fire_at.is_some() && r.is_due(now_utc, local_hhmm, local_date_ymd, cadence_mult, boot_time)
+        r.fire_at.is_some()
+            && r.is_due(now_utc, local_hhmm, local_date_ymd, cadence_mult, active_since)
     });
 
-    // 2. Recurring & daily reminders fire outside quiet hours (at most one per tick).
-    let chosen_idx = one_shot_idx.or_else(|| {
-        if quiet {
+    // 2. Recurring & daily reminders fire outside quiet hours, subject to startup/wake grace,
+    // active-chat backoff, and global cooldown (at most one per tick).
+    let (chosen_idx, is_urgent) = if let Some(idx) = one_shot_idx {
+        (idx, true)
+    } else {
+        if quiet
+            || !non_urgent_proactive_allowed(
+                pet,
+                now_utc,
+                active_since,
+                recent_chat_at,
+                last_non_urgent_proactive_at,
+            )
+        {
             return None;
         }
-        pet.reminders.iter().position(|r| {
+        let idx = pet.reminders.iter().position(|r| {
             r.fire_at.is_none()
-                && r.is_due(now_utc, local_hhmm, local_date_ymd, cadence_mult, boot_time)
-        })
-    })?;
+                && r.is_due(now_utc, local_hhmm, local_date_ymd, cadence_mult, active_since)
+        })?;
+        (idx, false)
+    };
 
     let rem = &mut pet.reminders[chosen_idx];
     rem.last_fired_at = Some(now_utc);
     if rem.fire_at.is_some() {
         rem.enabled = false;
     }
-    Some((rem.kind.clone(), rem.title.clone(), rem.note.clone()))
+    Some((rem.kind.clone(), rem.title.clone(), rem.note.clone(), is_urgent))
 }
 
 struct DueDailyScheduleTriggers {
@@ -6983,11 +7358,22 @@ struct DueDailyScheduleTriggers {
     due_items: Vec<(DailyScheduleItem, &'static str, String)>,
 }
 
+#[cfg(test)]
 fn collect_due_daily_schedule_triggers(
     pet: &mut PetState,
     local_hour: u8,
     local_date_ymd: &str,
     local_hhmm: &str,
+) -> DueDailyScheduleTriggers {
+    collect_due_daily_schedule_triggers_with_policy(pet, local_hour, local_date_ymd, local_hhmm, true)
+}
+
+fn collect_due_daily_schedule_triggers_with_policy(
+    pet: &mut PetState,
+    local_hour: u8,
+    local_date_ymd: &str,
+    local_hhmm: &str,
+    allow_daily_plan_prompt: bool,
 ) -> DueDailyScheduleTriggers {
     if pet.care.is_quiet_hour(local_hour) {
         return DueDailyScheduleTriggers {
@@ -6996,7 +7382,8 @@ fn collect_due_daily_schedule_triggers(
         };
     }
 
-    let ask_daily_plan = pet.should_ask_daily_plan(local_date_ymd, local_hhmm);
+    let ask_daily_plan =
+        allow_daily_plan_prompt && pet.should_ask_daily_plan(local_date_ymd, local_hhmm);
     if ask_daily_plan {
         pet.care.last_daily_plan_asked_date = Some(local_date_ymd.to_string());
     }
@@ -7139,7 +7526,7 @@ fn delete_daily_schedule_item_core(storage: &Storage, id: &str) -> Result<PetSta
 }
 
 struct CompanionDaemonTickSnapshot {
-    due_reminder: Option<(String, String, String)>,
+    due_reminder: Option<(String, String, String, bool)>,
     sched_triggers: DueDailyScheduleTriggers,
     updated_pet_for_sched: Option<PetState>,
     maint_plan: Option<(bool, bool, bool)>,
@@ -7150,6 +7537,10 @@ struct CompanionDaemonTickSnapshot {
 fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: MemoryStore) {
     tauri::async_runtime::spawn(async move {
         let boot_time = chrono::Utc::now();
+        let mut active_since = boot_time;
+        let mut prev_tick_utc = boot_time;
+        let mut last_non_urgent_proactive_at: Option<chrono::DateTime<chrono::Utc>> = None;
+
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Wait one interval after launch before the first proactive check
@@ -7163,8 +7554,22 @@ fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: Me
             ticker.tick().await;
             tick_count = tick_count.saturating_add(1);
             let now_utc = chrono::Utc::now();
+
+            // Detect system sleep / lid-close wake jumps so interval reminders (water/stretch/checkin)
+            // and startup grace reset cleanly instead of bursting immediately upon waking the Mac.
+            let tick_gap_mins = (now_utc - prev_tick_utc).num_minutes();
+            if tick_gap_mins >= PROACTIVE_WAKE_GAP_MINUTES {
+                tracing::info!(
+                    "companion proactive daemon detected system wake gap ({tick_gap_mins}m); resetting active_since anchor"
+                );
+                active_since = now_utc;
+            }
+            prev_tick_utc = now_utc;
+
             let check_maint = (now_utc - boot_time).num_minutes() >= 5;
             let check_calendar_tick = tick_count % 10 == 1;
+            let active_since_snap = active_since;
+            let last_proactive_snap = last_non_urgent_proactive_at;
 
             // Single consolidated SQLite snapshot + atomic reminder/schedule state transition per tick
             let storage_tick = storage.clone();
@@ -7173,6 +7578,14 @@ fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: Me
                 let local_hour = local_now.hour() as u8;
                 let local_hhmm = local_now.format("%H:%M").to_string();
                 let local_date_ymd = local_now.format("%Y-%m-%d").to_string();
+
+                // Read latest message timestamp in the personal companion session before acquiring
+                // the pet_state update lock so we never interrupt an active conversation.
+                let recent_chat_at = storage_tick
+                    .load_pet_state()
+                    .ok()
+                    .and_then(|p| p.personal_session_id)
+                    .and_then(|sid| storage_tick.latest_message_time(&sid).ok().flatten());
 
                 let (
                     due_reminder,
@@ -7183,19 +7596,32 @@ fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: Me
                     quiet_hour,
                 ) = storage_tick
                     .update_pet_state(|pet| {
-                        let due_rem = pick_due_companion_reminder(
+                        let due_rem = pick_due_companion_reminder_with_policy(
                             pet,
                             now_utc,
                             local_hour,
                             &local_hhmm,
                             &local_date_ymd,
-                            boot_time,
+                            active_since_snap,
+                            recent_chat_at,
+                            last_proactive_snap,
                         );
-                        let triggers = collect_due_daily_schedule_triggers(
+                        // Never fire `daily_plan` on the same tick as another reminder, and apply
+                        // the same startup/wake grace + active-chat backoff + global cooldown.
+                        let allow_daily_plan = due_rem.is_none()
+                            && non_urgent_proactive_allowed(
+                                pet,
+                                now_utc,
+                                active_since_snap,
+                                recent_chat_at,
+                                last_proactive_snap,
+                            );
+                        let triggers = collect_due_daily_schedule_triggers_with_policy(
                             pet,
                             local_hour,
                             &local_date_ymd,
                             &local_hhmm,
+                            allow_daily_plan,
                         );
                         let updated_sched_pet =
                             if triggers.ask_daily_plan || !triggers.due_items.is_empty() {
@@ -7273,19 +7699,25 @@ fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: Me
             };
 
             // 1. Existing proactive care reminders (water, stretch, morning, night, checkin, custom)
-            if let Some((kind, title, note)) = snap.due_reminder
-                && let Err(err) =
-                    deliver_companion_proactive_message(&app, &storage, &memory, &kind, &title, &note)
-                        .await
-            {
-                tracing::warn!("companion proactive delivery failed ({kind}): {err}");
+            if let Some((kind, title, note, is_urgent)) = snap.due_reminder {
+                if !is_urgent {
+                    last_non_urgent_proactive_at = Some(now_utc);
+                }
+                if let Err(err) = deliver_companion_proactive_message(
+                    &app, &storage, &memory, &kind, &title, &note,
+                )
+                .await
+                {
+                    tracing::warn!("companion proactive delivery failed ({kind}): {err}");
+                }
             }
 
             // 1b. Daily empty-schedule proactive prompt & schedule item advance/on-time reminders
             if let Some(updated_pet) = snap.updated_pet_for_sched {
                 let _ = app.emit("pet-state-updated", &updated_pet);
-                if snap.sched_triggers.ask_daily_plan
-                    && let Err(err) = deliver_companion_proactive_message(
+                if snap.sched_triggers.ask_daily_plan {
+                    last_non_urgent_proactive_at = Some(now_utc);
+                    if let Err(err) = deliver_companion_proactive_message(
                         &app,
                         &storage,
                         &memory,
@@ -7294,8 +7726,9 @@ fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: Me
                         "今天日程表还空着，主动询问用户今天打算干嘛，并提示可以直接回复时间和安排以便自动登记与准点提醒。",
                     )
                     .await
-                {
-                    tracing::warn!("daily plan prompt delivery failed: {err}");
+                    {
+                        tracing::warn!("daily plan prompt delivery failed: {err}");
+                    }
                 }
                 for (item, stage, fallback) in snap.sched_triggers.due_items {
                     let kind = if stage == "before" {
@@ -7406,36 +7839,48 @@ fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: Me
             }
 
             // 4. macOS Calendar Meeting Pre-Alert (~10 minutes before meeting, every ~5 minutes, outside quiet hours)
-            if snap.should_poll_calendar
-                && let Ok(Ok(events)) =
-                    tauri::async_runtime::spawn_blocking(|| fetch_macos_calendar_events(1)).await
-            {
-                if alerted_meetings.len() > 200 {
-                    alerted_meetings.clear();
-                }
-                for ev in events {
-                    let Ok(start_dt) = chrono::DateTime::parse_from_rfc3339(&ev.start) else {
-                        continue;
-                    };
-                    let mins_until =
-                        (start_dt.with_timezone(&chrono::Utc) - now_utc).num_minutes();
-                    if (1..=12).contains(&mins_until) {
-                        let dedup_key = format!("{}|{}", ev.title, ev.start);
-                        if alerted_meetings.insert(dedup_key) {
-                            let title = format!("日程提醒 · {}", ev.title);
-                            let loc_suffix = if ev.location.trim().is_empty() {
-                                String::new()
-                            } else {
-                                format!("（地点：{}）", ev.location.trim())
-                            };
-                            let note = format!(
-                                "距离「{}」还有约 {} 分钟{}，提前准备一下吧。",
-                                ev.title, mins_until, loc_suffix
-                            );
-                            let _ = deliver_companion_proactive_message(
-                                &app, &storage, &memory, "custom", &title, &note,
-                            )
-                            .await;
+            // Only runs when the user explicitly opted into `calendar_meeting_alerts`; if macOS TCC denies or times out,
+            // auto-disable the toggle in SQLite so subsequent app launches never re-prompt for Calendar permission.
+            if snap.should_poll_calendar {
+                let cal_res =
+                    tauri::async_runtime::spawn_blocking(|| fetch_macos_calendar_events(1)).await;
+                if CALENDAR_AUTOMATION_DENIED.load(Ordering::Relaxed) {
+                    let storage_disable = storage.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        let _ = storage_disable.update_pet_state(|pet| {
+                            pet.care.calendar_meeting_alerts = false;
+                            Ok(())
+                        });
+                    })
+                    .await;
+                } else if let Ok(Ok(events)) = cal_res {
+                    if alerted_meetings.len() > 200 {
+                        alerted_meetings.clear();
+                    }
+                    for ev in events {
+                        let Ok(start_dt) = chrono::DateTime::parse_from_rfc3339(&ev.start) else {
+                            continue;
+                        };
+                        let mins_until =
+                            (start_dt.with_timezone(&chrono::Utc) - now_utc).num_minutes();
+                        if (1..=12).contains(&mins_until) {
+                            let dedup_key = format!("{}|{}", ev.title, ev.start);
+                            if alerted_meetings.insert(dedup_key) {
+                                let title = format!("日程提醒 · {}", ev.title);
+                                let loc_suffix = if ev.location.trim().is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("（地点：{}）", ev.location.trim())
+                                };
+                                let note = format!(
+                                    "距离「{}」还有约 {} 分钟{}，提前准备一下吧。",
+                                    ev.title, mins_until, loc_suffix
+                                );
+                                let _ = deliver_companion_proactive_message(
+                                    &app, &storage, &memory, "custom", &title, &note,
+                                )
+                                .await;
+                            }
                         }
                     }
                 }
@@ -7478,6 +7923,9 @@ async fn update_companion_care(
                 merged_care.last_daily_plan_asked_date = merged_care
                     .last_daily_plan_asked_date
                     .or_else(|| pet.care.last_daily_plan_asked_date.clone());
+                if merged_care.calendar_meeting_alerts && !pet.care.calendar_meeting_alerts {
+                    CALENDAR_AUTOMATION_DENIED.store(false, Ordering::Relaxed);
+                }
                 pet.care = merged_care;
                 pet.reminders = reminders;
                 Ok(pet.clone())
@@ -7751,6 +8199,7 @@ pub fn run() {
         computer_use: MacComputerUse::new(),
         inbox: SessionInbox::new(),
         trajectory: TrajectoryStore::new(),
+        acp_pool: Arc::new(AcpSessionPool::new()),
         active_cancels: Arc::new(Mutex::new(HashMap::new())),
         pending_approvals: Arc::new(Mutex::new(HashMap::new())),
         auto_approve_sessions: Arc::new(Mutex::new(HashSet::new())),
@@ -7818,6 +8267,9 @@ pub fn run() {
             rollback_checkpoint,
             list_mcp_tools,
             detect_local_clis,
+            list_acp_harnesses,
+            test_acp_harness,
+            close_acp_session,
             test_webdav_connection,
             sync_sessions_webdav,
             list_memories,
@@ -7837,6 +8289,9 @@ pub fn run() {
             open_office_file,
             inspect_ppt_slide,
             export_text_file,
+            export_binary_file,
+            export_design_png_batch,
+            fetch_image_as_data_url,
             export_presentation_file,
             export_office_document,
             export_session_file,
@@ -8254,8 +8709,10 @@ mod tests {
                 },
                 cr_office::DocBlock::Paragraph {
                     text: "Local-first Rust desktop agent.".into(),
+                    align: None,
                 },
             ],
+            ..DocxModel::default()
         };
         let docx_path = dir.join("spec.docx");
         let docx_sz = export_office_document_core(
@@ -8278,6 +8735,7 @@ mod tests {
                     vec!["Q4".into(), "180".into()],
                     vec!["Total".into(), "=SUM(B2:B3)".into()],
                 ],
+                ..cr_office::SheetModel::default()
             }],
         };
         let xlsx_path = dir.join("metrics.xlsx");
@@ -8990,6 +9448,150 @@ mod tests {
             escape_applescript_string("说 \"喝水\" \\ 休息\n马上!"),
             r#"说 \"喝水\" \\ 休息 马上!"#
         );
+    }
+
+    #[test]
+    fn sanitize_user_text_strips_macos_arrow_control_and_pua_leaks() {
+        assert_eq!(
+            sanitize_user_text("下午 2 点开始\x1d\x1d\x1c\x1e\x1f\u{F700}\u{F701}\u{F702}\u{F703}\x7f"),
+            "下午 2 点开始"
+        );
+        // Preserves newlines, tabs, Chinese, ASCII, and emoji
+        assert_eq!(
+            sanitize_user_text("第一行\n\t第二行 ✨\r\nOK"),
+            "第一行\n\t第二行 ✨\r\nOK"
+        );
+    }
+
+    #[test]
+    fn proactive_startup_wake_anti_burst_and_active_chat_policy() {
+        let mut pet = PetState::default();
+        pet.care.proactive_enabled = true;
+        pet.care.quiet_start_hour = 0;
+        pet.care.quiet_end_hour = 7;
+
+        let wake_time = chrono::DateTime::parse_from_rfc3339("2026-12-12T02:56:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let yesterday = wake_time - chrono::Duration::hours(10);
+
+        // Simulate stale last_fired_at from yesterday night on water/stretch/checkin
+        for r in &mut pet.reminders {
+            if r.interval_minutes.is_some() {
+                r.last_fired_at = Some(yesterday);
+            }
+        }
+
+        // 1. 1 minute after boot/wake: none of water/stretch/checkin fire (stale yesterday anchor ignored)
+        assert!(pick_due_companion_reminder_with_policy(
+            &mut pet,
+            wake_time + chrono::Duration::minutes(1),
+            10,
+            "10:57",
+            "2026-12-12",
+            wake_time,
+            None,
+            None,
+        )
+        .is_none());
+
+        // 2. Startup grace (< 5 min): even daily_plan / morning are deferred right after boot/wake
+        assert!(!non_urgent_proactive_allowed(
+            &pet,
+            wake_time + chrono::Duration::minutes(2),
+            wake_time,
+            None,
+            None,
+        ));
+        assert!(non_urgent_proactive_allowed(
+            &pet,
+            wake_time + chrono::Duration::minutes(5),
+            wake_time,
+            None,
+            None,
+        ));
+
+        // 3. Active conversation (< 10 min since last chat): non-urgent proactive deferred
+        let recent_chat = wake_time + chrono::Duration::minutes(55);
+        assert!(pick_due_companion_reminder_with_policy(
+            &mut pet,
+            wake_time + chrono::Duration::minutes(60),
+            11,
+            "11:56",
+            "2026-12-12",
+            wake_time,
+            Some(recent_chat),
+            None,
+        )
+        .is_none());
+
+        // 4. After chat goes quiet (>= 10 min) and >= 60 min active: water fires
+        let picked_water = pick_due_companion_reminder_with_policy(
+            &mut pet,
+            wake_time + chrono::Duration::minutes(75),
+            12,
+            "12:11",
+            "2026-12-12",
+            wake_time,
+            Some(recent_chat),
+            None,
+        )
+        .expect("water should fire after 75m active and 20m quiet chat");
+        assert_eq!(picked_water.0, "water");
+        assert!(!picked_water.3);
+
+        // 5. Global 20m cooldown prevents stretch (due at 75m) from firing 1 minute after water!
+        assert!(pick_due_companion_reminder_with_policy(
+            &mut pet,
+            wake_time + chrono::Duration::minutes(76),
+            12,
+            "12:12",
+            "2026-12-12",
+            wake_time,
+            None,
+            Some(wake_time + chrono::Duration::minutes(75)),
+        )
+        .is_none());
+
+        // 6. After 20m cooldown passes (+95m), stretch can fire cleanly
+        let picked_stretch = pick_due_companion_reminder_with_policy(
+            &mut pet,
+            wake_time + chrono::Duration::minutes(95),
+            12,
+            "12:31",
+            "2026-12-12",
+            wake_time,
+            None,
+            Some(wake_time + chrono::Duration::minutes(75)),
+        )
+        .expect("stretch should fire after 20m global cooldown");
+        assert_eq!(picked_stretch.0, "stretch");
+
+        // 7. Explicit one-shot fire_at STILL fires immediately even during startup grace & active chat!
+        let _ = upsert_companion_reminder_on_pet(
+            &mut pet,
+            "紧急会议",
+            "custom",
+            None,
+            None,
+            Some(1),
+            None,
+            wake_time,
+        )
+        .unwrap();
+        let urgent = pick_due_companion_reminder_with_policy(
+            &mut pet,
+            wake_time + chrono::Duration::minutes(1),
+            10,
+            "10:57",
+            "2026-12-12",
+            wake_time,
+            Some(wake_time),
+            Some(wake_time),
+        )
+        .expect("explicit one-shot must bypass startup grace & cooldown");
+        assert_eq!(urgent.1, "紧急会议");
+        assert!(urgent.3);
     }
 
     #[tokio::test]

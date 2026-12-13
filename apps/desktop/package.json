@@ -1,7 +1,7 @@
 {
   "name": "claude-rust-desktop",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -17,12 +17,18 @@
     "@tauri-apps/api": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.2.1",
     "@tauri-apps/plugin-opener": "^2.2.6",
+    "@univerjs/preset-docs-core": "1.6.3",
+    "@univerjs/preset-sheets-core": "1.6.3",
+    "@univerjs/preset-sheets-filter": "1.6.3",
+    "@univerjs/preset-sheets-sort": "1.6.3",
+    "@univerjs/presets": "1.6.3",
     "highlight.js": "^11.12.0",
     "katex": "^0.19.1",
     "lucide-react": "^0.511.0",
     "mermaid": "^12.4.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
+    "rxjs": "7.8.2",
     "sucrase": "^3.35.1",
     "three": "^0.187.0"
   },
@@ -39,9 +45,15 @@
     "vite": "^6.3.5"
   },
   "pnpm": {
+    "overrides": {
+      "rxjs": "7.8.2"
+    },
     "onlyBuiltDependencies": [
       "esbuild",
       "@tailwindcss/oxide"
+    ],
+    "ignoredBuiltDependencies": [
+      "protobufjs"
     ]
   }
 }

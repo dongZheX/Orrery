@@ -25,6 +25,7 @@ cr-office.workspace = true
 cr-browser.workspace = true
 cr-computer-use.workspace = true
 cr-mcp.workspace = true
+cr-acp.workspace = true
 cr-harness.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -63,9 +63,15 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { sanitizeInputText } from "./utils/inputSanitizer";
 import { api, isTauriRuntime } from "./api";
 import { ArtifactStreamCard } from "./components/ArtifactStreamCard";
-import { ArtifactsView } from "./components/ArtifactsView";
+import { ArtifactsView, type LibraryCreateKind } from "./components/ArtifactsView";
+import {
+  countDesignArtboards,
+  createStarterDesignCanvas,
+  extractDesignArtboardTitles,
+} from "./components/DesignStudio";
 import { CommandPalette } from "./components/CommandPalette";
 import { ComputerUseCard } from "./components/ComputerUseCard";
 import { DesignView, ExploreView, PluginsView } from "./components/HubViews";
@@ -111,6 +117,7 @@ import { PetSanctuaryModal } from "./components/PetSanctuaryModal";
 import { ScheduledView } from "./components/ScheduledView";
 import { Workbench } from "./components/Workbench";
 import type {
+  AcpHarnessDescriptor,
   AgentEvent,
   AppSettings,
   ApprovalRequest,
@@ -135,46 +142,43 @@ function ClaudeStarburst({ className = "w-7 h-7" }: { className?: string }) {
   return (
     <svg viewBox="0 0 36 36" className={className} fill="none">
       <defs>
-        <linearGradient id="agentOrbGrad" x1="4" y1="4" x2="32" y2="32" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#F29E78" />
+        <linearGradient id="orreryRingGrad" x1="6" y1="5" x2="30" y2="31" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#EC8B68" />
           <stop offset="52%" stopColor="#D97757" />
-          <stop offset="100%" stopColor="#B45334" />
+          <stop offset="100%" stopColor="#B85334" />
         </linearGradient>
-        <linearGradient id="agentCoreGrad" x1="12" y1="10" x2="24" y2="26" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#F8C2A2" />
-          <stop offset="100%" stopColor="#D97757" />
+        <linearGradient id="orreryOrbitGrad" x1="3" y1="26" x2="33" y2="10" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#D97757" stopOpacity="0.45" />
+          <stop offset="55%" stopColor="#E69A7B" stopOpacity="0.92" />
+          <stop offset="100%" stopColor="#F5C9AE" stopOpacity="0.98" />
         </linearGradient>
       </defs>
-      {/* Dual precision orbital loops representing autonomous multi-step agent loop & dreaming cycle */}
-      <ellipse
-        cx="18"
-        cy="18"
-        rx="14"
-        ry="6.6"
-        transform="rotate(-32 18 18)"
-        stroke="url(#agentOrbGrad)"
-        strokeWidth="1.9"
-        strokeOpacity="0.92"
-      />
-      <ellipse
-        cx="18"
-        cy="18"
-        rx="14"
-        ry="6.6"
-        transform="rotate(32 18 18)"
-        stroke="url(#agentOrbGrad)"
-        strokeWidth="1.9"
-        strokeOpacity="0.62"
-      />
-      {/* Sculptural 4-point neural prism core */}
+      {/* Back half of tilted planetary orbit */}
       <path
-        d="M18 9.2L20.8 15.2L26.8 18L20.8 20.8L18 26.8L15.2 20.8L9.2 18L15.2 15.2Z"
-        fill="url(#agentCoreGrad)"
+        d="M5.2 24.4C3.5 21.8 7.5 16.5 14.3 12.6C21.1 8.7 28.2 7.6 30.8 10.2"
+        stroke="url(#orreryOrbitGrad)"
+        strokeWidth="1.35"
+        strokeLinecap="round"
+        strokeOpacity="0.65"
       />
-      <circle cx="18" cy="18" r="2.1" fill="#FFFDF9" fillOpacity="0.92" />
-      {/* Active satellite agent nodes */}
-      <circle cx="29.4" cy="11.2" r="2.1" fill="#D97757" />
-      <circle cx="6.6" cy="24.8" r="1.7" fill="#E89474" />
+      {/* Sculptural terracotta Orrery "O" ring */}
+      <circle
+        cx="18"
+        cy="18"
+        r="9.8"
+        stroke="url(#orreryRingGrad)"
+        strokeWidth="4.4"
+      />
+      {/* Front sweep of tilted planetary orbit */}
+      <path
+        d="M30.8 10.2C32.5 12.8 28.5 18.1 21.7 22.0C14.9 25.9 7.8 27.0 5.2 24.4"
+        stroke="url(#orreryOrbitGrad)"
+        strokeWidth="1.55"
+        strokeLinecap="round"
+      />
+      {/* Orbiting ivory-coral satellite sphere */}
+      <circle cx="29.4" cy="12.1" r="2.6" fill="#D97757" />
+      <circle cx="28.8" cy="11.5" r="1.05" fill="#FFF7EE" fillOpacity="0.92" />
     </svg>
   );
 }
@@ -314,6 +318,8 @@ function friendlyToolName(
     office_create_pptx_from_svgs: "生成矢量 PPT",
     design_get_directions: "读取设计方向",
     design_critique_artifact: "Design Jury 评审",
+    design_canvas_upsert: "绘制 Design 多画板画布",
+    design_artboard_patch: "微调 Design 单张画板",
     update_checklist: "更新任务清单",
     browser_open: "打开网页",
     browser_interact: "网页交互",
@@ -675,6 +681,12 @@ function artifactKindMeta(kind: Artifact["kind"]) {
       };
     case "whiteboard":
       return { label: "协作白板", Icon: LayoutGrid, color: "text-[var(--accent)]" };
+    case "design":
+      return {
+        label: "Orrery Design",
+        Icon: Palette,
+        color: "text-violet-600 dark:text-violet-400",
+      };
     case "browser":
       return {
         label: "网页快照",
@@ -1647,6 +1659,7 @@ const FOLDER_COLORS = [
 
 export function App() {
   const [catalog, setCatalog] = useState<ModelDescriptor[]>([]);
+  const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessDescriptor[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -2385,10 +2398,26 @@ export function App() {
   const isChatSurface = navView === "chat" || navView === "personal_agent";
   const isEmptyChat = isChatSurface && messages.length === 0 && !streaming;
 
-  const sessionIdsWithArtifacts = useMemo(
-    () => new Set(allArtifacts.map((a) => a.session_id)),
-    [allArtifacts]
-  );
+  const sessionPrimaryArtifactKind = useMemo(() => {
+    const map = new Map<string, Artifact["kind"]>();
+    const priority = (k: Artifact["kind"]) =>
+      k === "design"
+        ? 5
+        : k === "pptx" || k === "xlsx" || k === "docx"
+        ? 4
+        : k === "whiteboard"
+        ? 3
+        : k === "react" || k === "html" || k === "svg"
+        ? 2
+        : 1;
+    for (const a of allArtifacts) {
+      const prev = map.get(a.session_id);
+      if (!prev || priority(a.kind) > priority(prev)) {
+        map.set(a.session_id, a.kind);
+      }
+    }
+    return map;
+  }, [allArtifacts]);
 
   // Close open popovers on outside click or Escape
   useEffect(() => {
@@ -2501,7 +2530,7 @@ export function App() {
 
     (async () => {
       try {
-        const [cat, cfg, sessList, mems, sks, projs, allArts, scheds, petSt] =
+        const [cat, cfg, sessList, mems, sks, projs, allArts, scheds, petSt, acps] =
           await Promise.all([
             api.getModelCatalog(),
             api.getSettings(),
@@ -2512,8 +2541,10 @@ export function App() {
             api.listAllArtifacts(),
             api.listScheduledTasks(),
             api.getPetState().catch(() => null),
+            api.listAcpHarnesses().catch(() => [] as AcpHarnessDescriptor[]),
           ]);
         setCatalog(cat);
+        setAcpHarnesses(acps);
         setSettings(cfg);
         setMemories(mems);
         setSkills(sks);
@@ -3046,6 +3077,8 @@ export function App() {
             e.name === "whiteboard_update" ||
             e.name === "whiteboard_upsert" ||
             e.name.startsWith("whiteboard") ||
+            e.name === "design_canvas_upsert" ||
+            e.name === "design_artboard_patch" ||
             e.name === "workspace_write_file" ||
             e.name === "workspace_edit_file";
           const tpBuf = toolProgressBufferRef.current;
@@ -3505,6 +3538,70 @@ export function App() {
     setWorkbenchOpen(true);
   };
 
+  const handleLibraryCreateNew = async (kind: LibraryCreateKind) => {
+    const created = await createNewChat();
+    if (kind === "chat") {
+      setTimeout(() => composerRef.current?.focus(), 60);
+      return;
+    }
+    if (kind === "design" && created) {
+      const now = new Date().toISOString();
+      const starterDoc = createStarterDesignCanvas("Orrery Design 画布");
+      const art: Artifact = {
+        id: `design-${created.id}`,
+        session_id: created.id,
+        title: starterDoc.title,
+        kind: "design",
+        language: "json",
+        content: JSON.stringify(starterDoc, null, 2),
+        file_path: null,
+        version: 1,
+        created_at: now,
+        updated_at: now,
+      };
+      const saved = isTauriRuntime() ? await api.saveArtifact(art) : art;
+      setArtifacts([saved]);
+      setAllArtifacts((prev) => [saved, ...prev.filter((x) => x.id !== saved.id)]);
+      setActiveArtifactId(saved.id);
+      setArtifactSelectNonce((n) => n + 1);
+      setWorkbenchOpen(true);
+      setComposerText("帮我用 Orrery Design 多画板画布设计一套配图：");
+      setTimeout(() => composerRef.current?.focus(), 80);
+      return;
+    }
+    if (kind === "whiteboard" && created) {
+      const now = new Date().toISOString();
+      const art: Artifact = {
+        id: `wb-${created.id}`,
+        session_id: created.id,
+        title: "实时协作白板",
+        kind: "whiteboard",
+        language: "json",
+        content: JSON.stringify({ nodes: [], edges: [], strokes: [] }, null, 2),
+        file_path: null,
+        version: 1,
+        created_at: now,
+        updated_at: now,
+      };
+      const saved = isTauriRuntime() ? await api.saveArtifact(art) : art;
+      setArtifacts([saved]);
+      setAllArtifacts((prev) => [saved, ...prev.filter((x) => x.id !== saved.id)]);
+      setActiveArtifactId(saved.id);
+      setArtifactSelectNonce((n) => n + 1);
+      setWorkbenchOpen(true);
+      setTimeout(() => composerRef.current?.focus(), 80);
+      return;
+    }
+    const starterPrompts: Record<string, string> = {
+      doc: "帮我撰写一份结构清晰的文档（使用 Word 文档生成）：",
+      slides: "帮我制作一套高质感演示文稿 PPT：",
+      sheet: "帮我创建一份带公式与图表的 Excel 电子表格：",
+      data: "帮我做一个交互式数据分析可视化看板：",
+    };
+    setComposerText(starterPrompts[kind] ?? "");
+    setTimeout(() => composerRef.current?.focus(), 60);
+  };
+
   const handleModelSelect = async (m: ModelDescriptor) => {
     setModelMenuOpen(false);
     if (!activeSession) return;
@@ -3513,6 +3610,7 @@ export function App() {
         id: activeSession.id,
         provider: m.provider,
         model: m.id,
+        acp_harness_id: "",
       });
       setSessions((prev) =>
         prev.map((s) => (s.id === updated.id ? updated : s))
@@ -3521,8 +3619,35 @@ export function App() {
       setSessions((prev) =>
         prev.map((s) =>
           s.id === activeSession.id
-            ? { ...s, provider: m.provider, model: m.id }
+            ? { ...s, provider: m.provider, model: m.id, acp_harness_id: null }
             : s
+        )
+      );
+    }
+  };
+
+  const handleAcpHarnessSelect = async (h: AcpHarnessDescriptor) => {
+    setModelMenuOpen(false);
+    if (!activeSession) return;
+    if (!h.available) {
+      setSettingsInitialTab("acp");
+      setShowSettings(true);
+      showToast(`${h.name} 尚未在本机检测到，请在设置中查看安装或自定义路径`);
+      return;
+    }
+    if (isTauriRuntime()) {
+      const updated = await api.updateSession({
+        id: activeSession.id,
+        acp_harness_id: h.id,
+      });
+      setSessions((prev) =>
+        prev.map((s) => (s.id === updated.id ? updated : s))
+      );
+      showToast(`已切换当前会话为 ACP 引擎：${h.name}`);
+    } else {
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === activeSession.id ? { ...s, acp_harness_id: h.id } : s
         )
       );
     }
@@ -4417,7 +4542,7 @@ export function App() {
               rows={centered ? 2 : 1}
               value={composerText}
               onChange={(e) => {
-                const v = e.target.value;
+                const v = sanitizeInputText(e.target.value);
                 setComposerText(v);
                 setSkillPopoverOpen(v.endsWith("/") && v.length <= 2);
               }}
@@ -4636,29 +4761,59 @@ export function App() {
           )}
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {/* Model + Effort selector (matches "Opus 5.5 超高" in real Claude Desktop) */}
+            {/* Model + Effort / ACP Harness selector */}
             <div className="relative">
-              <button
-                onClick={() => {
-                  const next = !modelMenuOpen;
-                  closeAllPopovers();
-                  setModelMenuOpen(next);
-                }}
-                className="flex items-center gap-1.5 px-2 py-1 rounded-lg hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] whitespace-nowrap cursor-pointer"
-              >
-                <span className="max-w-[140px] truncate">
-                  {activeModelDesc?.display_name || "qwen4-max"}
-                </span>
-                <span className="font-normal text-[var(--text-secondary)] shrink-0">
-                  {effortLabel}
-                </span>
-              </button>
+              {(() => {
+                const activeAcp = activeSession?.acp_harness_id
+                  ? acpHarnesses.find((h) => h.id === activeSession.acp_harness_id) ?? {
+                      id: activeSession.acp_harness_id,
+                      name: activeSession.acp_harness_id,
+                    }
+                  : null;
+                return (
+                  <button
+                    onClick={() => {
+                      const next = !modelMenuOpen;
+                      closeAllPopovers();
+                      setModelMenuOpen(next);
+                    }}
+                    className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer ${
+                      activeAcp
+                        ? "bg-[#D97757]/12 text-[#B85738] dark:text-[#F09A7B] hover:bg-[#D97757]/20"
+                        : "hover:bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                    }`}
+                    title={
+                      activeAcp
+                        ? `当前会话由 ACP 外部引擎「${activeAcp.name}」驱动`
+                        : "切换模型或 ACP 外部 Harness"
+                    }
+                  >
+                    {activeAcp ? (
+                      <>
+                        <Zap className="w-3 h-3 shrink-0" />
+                        <span className="max-w-[150px] truncate">
+                          ACP · {activeAcp.name}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="max-w-[140px] truncate">
+                          {activeModelDesc?.display_name || "qwen4-max"}
+                        </span>
+                        <span className="font-normal text-[var(--text-secondary)] shrink-0">
+                          {effortLabel}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                );
+              })()}
 
               {modelMenuOpen && (
-                <div className="absolute bottom-full right-0 mb-2 w-64 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] shadow-2xl p-1.5 z-40">
+                <div className="absolute bottom-full right-0 mb-2 w-72 max-h-[65vh] overflow-y-auto rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] shadow-2xl p-1.5 z-40">
                   {catalog.length === 0 ? (
                     <div className="p-2.5 text-xs text-[var(--text-secondary)]">
-                      尚未配置模型
+                      尚未配置内置 API 模型
                     </div>
                   ) : (
                     (["anthropic", "openai", "gemini"] as ProviderKind[])
@@ -4680,6 +4835,7 @@ export function App() {
                                 key={`${m.provider}-${m.id}`}
                                 onClick={() => handleModelSelect(m)}
                                 className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs cursor-pointer ${
+                                  !activeSession?.acp_harness_id &&
                                   activeSession?.model === m.id
                                     ? "bg-[var(--bg-subtle)] font-medium text-[var(--text-primary)]"
                                     : "hover:bg-[var(--bg-hover)]"
@@ -4691,14 +4847,73 @@ export function App() {
                         </div>
                       ))
                   )}
+
+                  {/* ACP External Harnesses section */}
+                  <div className="mt-1.5 pt-1.5 border-t border-[var(--border-subtle)]">
+                    <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] flex items-center justify-between">
+                      <span className="flex items-center gap-1.5">
+                        <Zap className="w-3 h-3 text-[#D97757]" />
+                        ACP 外部 Harness
+                      </span>
+                      <button
+                        onClick={() => {
+                          setModelMenuOpen(false);
+                          setSettingsInitialTab("acp");
+                          setShowSettings(true);
+                        }}
+                        className="text-[10px] font-normal normal-case text-[#D97757] hover:underline cursor-pointer"
+                      >
+                        配置
+                      </button>
+                    </div>
+                    {acpHarnesses
+                      .filter((h) => h.enabled)
+                      .map((h) => {
+                        const isSelected = activeSession?.acp_harness_id === h.id;
+                        return (
+                          <button
+                            key={h.id}
+                            onClick={() => handleAcpHarnessSelect(h)}
+                            className={`w-full flex items-center justify-between gap-2 text-left px-2.5 py-1.5 rounded-lg text-xs cursor-pointer ${
+                              isSelected
+                                ? "bg-[#D97757]/12 font-medium text-[#B85738] dark:text-[#F09A7B]"
+                                : h.available
+                                ? "hover:bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                                : "hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+                            }`}
+                            title={
+                              h.available
+                                ? `${h.command} ${h.args.join(" ")}`
+                                : h.install_hint || "本机未检测到该 CLI"
+                            }
+                          >
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                  h.available
+                                    ? "bg-emerald-500"
+                                    : "bg-[var(--text-muted)]/35"
+                                }`}
+                              />
+                              <span className="truncate">{h.name}</span>
+                            </span>
+                            <span className="text-[10px] shrink-0 opacity-75">
+                              {h.available ? "ACP" : "未安装"}
+                            </span>
+                          </button>
+                        );
+                      })}
+                  </div>
+
                   <button
                     onClick={() => {
                       setModelMenuOpen(false);
+                      setSettingsInitialTab("providers");
                       setShowSettings(true);
                     }}
                     className="w-full mt-1 pt-1.5 border-t border-[var(--border-subtle)] text-left px-2.5 py-1.5 rounded-lg text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
                   >
-                    + 在设置中配置更多模型...
+                    + 在设置中配置更多模型 / ACP...
                   </button>
                 </div>
               )}
@@ -5230,9 +5445,9 @@ export function App() {
               {(
                 [
                   { id: "projects", label: "项目", icon: FolderKanban },
-                  { id: "artifacts", label: "Artifacts", icon: Layers },
+                  { id: "artifacts", label: "您的资料库", icon: Layers },
+                  { id: "design", label: "Design", icon: Palette },
                   { id: "scheduled", label: "定时任务", icon: Clock },
-                  { id: "design", label: "设计工作室", icon: Palette },
                   { id: "explore", label: "探索", icon: Compass, badge: "测试版" },
                   { id: "plugins", label: "插件", icon: Plug },
                 ] as const
@@ -5730,7 +5945,7 @@ export function App() {
                         {ungroupedSessions.map((s) => {
                           const active =
                             navView === "chat" && s.id === activeSessionId;
-                          const hasArt = sessionIdsWithArtifacts.has(s.id);
+                          const primaryArtKind = sessionPrimaryArtifactKind.get(s.id);
                           const isRenamingRow =
                             renamingSession?.id === s.id &&
                             renamingSession.location === "sidebar";
@@ -5807,8 +6022,18 @@ export function App() {
                               )}
                               {!isRenamingRow && (
                                 <div className="flex items-center gap-0.5 shrink-0">
-                                  {hasArt && (
-                                    <Layers className="w-3.5 h-3.5 text-[var(--text-muted)] group-hover:hidden" />
+                                  {primaryArtKind && (
+                                    primaryArtKind === "design" ? (
+                                      <Palette className="w-3.5 h-3.5 text-violet-500/80 group-hover:hidden" />
+                                    ) : primaryArtKind === "pptx" ? (
+                                      <Presentation className="w-3.5 h-3.5 text-orange-500/80 group-hover:hidden" />
+                                    ) : primaryArtKind === "xlsx" ? (
+                                      <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600/80 group-hover:hidden" />
+                                    ) : primaryArtKind === "whiteboard" ? (
+                                      <LayoutGrid className="w-3.5 h-3.5 text-[var(--text-muted)] group-hover:hidden" />
+                                    ) : (
+                                      <FileText className="w-3.5 h-3.5 text-[var(--text-muted)] group-hover:hidden" />
+                                    )
                                   )}
                                   {folders.length > 0 && (
                                     <button
@@ -6344,7 +6569,16 @@ export function App() {
           ) : navView === "artifacts" ? (
             <ArtifactsView
               artifacts={allArtifacts}
+              sessions={sessions}
+              scheduledTasks={scheduledTasks}
+              personalSessionId={petState.personal_session_id}
               onOpenArtifact={openArtifactInWorkbench}
+              onSelectSession={(id) => {
+                selectSession(id);
+                navigateTo("chat");
+              }}
+              onCreateNew={(kind) => void handleLibraryCreateNew(kind)}
+              onOpenScheduledView={() => navigateTo("scheduled")}
             />
           ) : navView === "scheduled" ? (
             <ScheduledView
@@ -6941,50 +7175,90 @@ export function App() {
 
                               {containsLastAssistant &&
                                 !streaming &&
-                                artifacts.length > 0 && (
-                                  <div className="pt-1.5 space-y-2">
-                                    {artifacts.map((art) => {
-                                      const { label, Icon, color } =
-                                        artifactKindMeta(art.kind);
-                                      const isActive =
-                                        workbenchOpen &&
-                                        activeArtifactId === art.id;
-                                      return (
-                                        <button
-                                          key={art.id}
-                                          onClick={() => {
-                                            setActiveArtifactId(art.id);
-                                            setArtifactSelectNonce((n) => n + 1);
-                                            setWorkbenchOpen(true);
-                                          }}
-                                          className={`group/art w-full max-w-md flex items-center gap-3 px-3.5 py-2.5 rounded-2xl border text-left transition-all cursor-pointer ${
-                                            isActive
-                                              ? "border-[var(--accent)]/60 bg-[var(--accent-soft)]/50 shadow-2xs"
-                                              : "border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]/70"
-                                          }`}
-                                        >
-                                          <div className="w-9 h-9 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-center justify-center shrink-0">
-                                            <Icon
-                                              className={`w-4 h-4 ${color}`}
-                                            />
-                                          </div>
-                                          <div className="min-w-0 flex-1">
-                                            <div className="text-[13.5px] font-medium text-[var(--text-primary)] truncate">
-                                              {art.title}
+                                (() => {
+                                  const sid = activeSession?.id ?? "";
+                                  const scratchIds = new Set([
+                                    `docx-${sid}`,
+                                    `xlsx-${sid}`,
+                                    `pptx-${sid}`,
+                                    `wb-${sid}`,
+                                  ]);
+                                  const visibleArts = artifacts.filter(
+                                    (art) => !scratchIds.has(art.id)
+                                  );
+                                  if (visibleArts.length === 0) return null;
+                                  return (
+                                    <div className="pt-1.5 space-y-2">
+                                      {visibleArts.map((art) => {
+                                        const { label, Icon, color } =
+                                          artifactKindMeta(art.kind);
+                                        const isActive =
+                                          workbenchOpen &&
+                                          activeArtifactId === art.id;
+                                        const isDesign = art.kind === "design";
+                                        const designCount = isDesign
+                                          ? countDesignArtboards(art.content)
+                                          : 0;
+                                        const designTitles = isDesign
+                                          ? extractDesignArtboardTitles(art.content, 4)
+                                          : [];
+                                        return (
+                                          <button
+                                            key={art.id}
+                                            onClick={() => {
+                                              setActiveArtifactId(art.id);
+                                              setArtifactSelectNonce(
+                                                (n) => n + 1
+                                              );
+                                              setWorkbenchOpen(true);
+                                            }}
+                                            className={`group/art w-full max-w-md flex items-center gap-3 px-3.5 py-2.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                                              isDesign
+                                                ? isActive
+                                                  ? "border-violet-400/70 bg-violet-500/12 dark:bg-violet-500/18 shadow-2xs"
+                                                  : "border-violet-300/60 dark:border-violet-500/35 bg-violet-50/90 dark:bg-violet-950/35 hover:border-violet-400/80 hover:bg-violet-100/70 dark:hover:bg-violet-950/50"
+                                                : isActive
+                                                ? "border-[var(--accent)]/60 bg-[var(--accent-soft)]/50 shadow-2xs"
+                                                : "border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]/70"
+                                            }`}
+                                          >
+                                            <div
+                                              className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 ${
+                                                isDesign
+                                                  ? "bg-violet-100/90 dark:bg-violet-900/50 border-violet-300/60 dark:border-violet-500/40"
+                                                  : "bg-[var(--bg-elevated)] border-[var(--border-subtle)]"
+                                              }`}
+                                            >
+                                              <Icon
+                                                className={`w-4 h-4 ${color}`}
+                                              />
                                             </div>
-                                            <div className="text-[11px] text-[var(--text-muted)]">
-                                              {label}
+                                            <div className="min-w-0 flex-1">
+                                              <div className="text-[13.5px] font-medium text-[var(--text-primary)] truncate">
+                                                {art.title}
+                                              </div>
+                                              <div className="text-[11px] text-[var(--text-muted)] truncate">
+                                                {isDesign
+                                                  ? `Orrery Design · ${designCount} 张画板${
+                                                      designTitles.length > 0
+                                                        ? ` · ${designTitles.join(" / ")}`
+                                                        : ""
+                                                    }`
+                                                  : label}
+                                              </div>
                                             </div>
-                                          </div>
-                                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)] group-hover/art:text-[var(--text-primary)] shrink-0">
-                                            <span>v{art.version} · 点击查看</span>
-                                            <ChevronRight className="w-3 h-3" />
-                                          </span>
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                )}
+                                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)] group-hover/art:text-[var(--text-primary)] shrink-0">
+                                              <span>
+                                                v{art.version} · 点击查看
+                                              </span>
+                                              <ChevronRight className="w-3 h-3" />
+                                            </span>
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  );
+                                })()}
 
                               {/* Single unified 1:1 Claude Desktop 5-icon footer per turn */}
                               {!isContinuingIntoStream && (
@@ -7582,8 +7856,12 @@ export function App() {
           onSave={async (next) => {
             if (isTauriRuntime()) {
               await api.saveSettings(next);
-              const updatedCatalog = await api.getModelCatalog();
+              const [updatedCatalog, updatedAcps] = await Promise.all([
+                api.getModelCatalog(),
+                api.listAcpHarnesses().catch(() => acpHarnesses),
+              ]);
               setCatalog(updatedCatalog);
+              setAcpHarnesses(updatedAcps);
             } else {
               const localCatalog: ModelDescriptor[] = [];
               (["anthropic", "openai", "gemini"] as ProviderKind[]).forEach(

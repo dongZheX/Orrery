@@ -1,17 +1,19 @@
 pub mod export;
 pub mod svg_pptx;
 pub use export::{
-    export_presentation, export_presentation_html, export_presentation_markdown,
-    export_presentation_pptx, render_html_to_pdf, PresentationExportFormat,
+    export_docx, export_docx_html, export_docx_markdown, export_presentation,
+    export_presentation_html, export_presentation_markdown, export_presentation_pptx,
+    render_html_to_pdf, DocxExportFormat, PresentationExportFormat,
 };
 pub use svg_pptx::write_pptx_from_svgs;
 
 use calamine::{open_workbook_auto, Data, Reader};
 use cr_core::{CoreError, Result, ToolDefinition};
 use quick_xml::events::Event;
-use rust_xlsxwriter::{Format, Workbook};
+use rust_xlsxwriter::{Chart, ChartType, Format, FormatAlign, FormatBorder, Workbook};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -20,21 +22,149 @@ use zip::{ZipArchive, ZipWriter};
 
 // ==================== WORD (.docx) ====================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DocBlock {
-    Heading { level: u8, text: String },
-    Paragraph { text: String },
-    BulletList { items: Vec<String> },
-    Table { headers: Vec<String>, rows: Vec<Vec<String>> },
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Paragraph {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        align: Option<String>,
+    },
+    BulletList {
+        items: Vec<String>,
+    },
+    NumberedList {
+        items: Vec<String>,
+    },
+    Callout {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        text: String,
+    },
+    Quote {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attribution: Option<String>,
+    },
+    CodeBlock {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+        code: String,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Divider,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DocxModel {
     pub title: String,
     #[serde(default)]
     pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer: Option<String>,
+    #[serde(default)]
     pub blocks: Vec<DocBlock>,
+}
+
+/// Parses lightweight inline markdown (`**bold**`, `*italic*`, `` `code` ``) into native OOXML `<w:r>` runs.
+fn render_inline_ooxml_runs(text: &str, base_sz: u32, base_color: Option<&str>) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut plain = String::new();
+
+    let color_xml = base_color
+        .map(|c| format!(r#"<w:color w:val="{}"/>"#, normalize_srgb_hex(c, "1F1E1D")))
+        .unwrap_or_default();
+
+    let flush_plain = |out: &mut String, buf: &mut String| {
+        if !buf.is_empty() {
+            out.push_str(&format!(
+                r#"<w:r><w:rPr><w:sz w:val="{base_sz}"/>{color_xml}</w:rPr><w:t xml:space="preserve">{}</w:t></w:r>"#,
+                xml_escape(buf)
+            ));
+            buf.clear();
+        }
+    };
+
+    while i < n {
+        // Bold: **...**
+        if i + 1 < n && chars[i] == '*' && chars[i + 1] == '*' {
+            if let Some(end_rel) = (i + 2..n.saturating_sub(1))
+                .find(|&j| chars[j] == '*' && chars[j + 1] == '*')
+                && end_rel > i + 2
+            {
+                flush_plain(&mut out, &mut plain);
+                let inner: String = chars[i + 2..end_rel].iter().collect();
+                out.push_str(&format!(
+                    r#"<w:r><w:rPr><w:b/><w:sz w:val="{base_sz}"/>{color_xml}</w:rPr><w:t xml:space="preserve">{}</w:t></w:r>"#,
+                    xml_escape(&inner)
+                ));
+                i = end_rel + 2;
+                continue;
+            }
+        }
+        // Inline code: `...`
+        if chars[i] == '`' {
+            if let Some(end_rel) = (i + 1..n).find(|&j| chars[j] == '`')
+                && end_rel > i + 1
+            {
+                flush_plain(&mut out, &mut plain);
+                let inner: String = chars[i + 1..end_rel].iter().collect();
+                let code_sz = base_sz.saturating_sub(2).max(16);
+                out.push_str(&format!(
+                    r#"<w:r><w:rPr><w:rFonts w:ascii="Menlo" w:hAnsi="Menlo"/><w:sz w:val="{code_sz}"/><w:color w:val="B45309"/><w:shd w:val="clear" w:fill="F4F2EC"/></w:rPr><w:t xml:space="preserve">{}</w:t></w:r>"#,
+                    xml_escape(&inner)
+                ));
+                i = end_rel + 1;
+                continue;
+            }
+        }
+        // Italic: *...*
+        if chars[i] == '*' && (i + 1 >= n || chars[i + 1] != '*') {
+            if let Some(end_rel) = (i + 1..n).find(|&j| chars[j] == '*')
+                && end_rel > i + 1
+            {
+                flush_plain(&mut out, &mut plain);
+                let inner: String = chars[i + 1..end_rel].iter().collect();
+                out.push_str(&format!(
+                    r#"<w:r><w:rPr><w:i/><w:sz w:val="{base_sz}"/>{color_xml}</w:rPr><w:t xml:space="preserve">{}</w:t></w:r>"#,
+                    xml_escape(&inner)
+                ));
+                i = end_rel + 1;
+                continue;
+            }
+        }
+        plain.push(chars[i]);
+        i += 1;
+    }
+    flush_plain(&mut out, &mut plain);
+    out
+}
+
+fn ooxml_align_xml(align: Option<&str>) -> &'static str {
+    match align.map(|a| a.trim().to_lowercase()).as_deref() {
+        Some("center") => r#"<w:jc w:val="center"/>"#,
+        Some("right") => r#"<w:jc w:val="right"/>"#,
+        Some("justify") | Some("both") => r#"<w:jc w:val="both"/>"#,
+        _ => "",
+    }
 }
 
 fn xml_escape(s: &str) -> String {
@@ -92,74 +222,183 @@ pub fn write_docx(path: impl AsRef<Path>, doc: &DocxModel) -> Result<()> {
 </Relationships>"#;
 
     let mut body_xml = String::new();
+    if let Some(hdr) = doc.header.as_deref().filter(|s| !s.trim().is_empty()) {
+        body_xml.push_str(&format!(
+            r#"<w:p><w:pPr><w:jc w:val="right"/><w:spacing w:after="120"/><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="4" w:color="E5E3DC"/></w:pBdr></w:pPr><w:r><w:rPr><w:sz w:val="18"/><w:color w:val="8C8B85"/></w:rPr><w:t>{}</w:t></w:r></w:p>"#,
+            xml_escape(hdr)
+        ));
+    }
     // Title
     body_xml.push_str(&format!(
-        r#"<w:p><w:pPr><w:spacing w:after="160"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="44"/><w:color w:val="1F1E1D"/></w:rPr><w:t>{}</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:spacing w:after="120"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="44"/><w:color w:val="1F1E1D"/></w:rPr><w:t>{}</w:t></w:r></w:p>"#,
         xml_escape(&doc.title)
     ));
     if let Some(sub) = &doc.subtitle
-        && !sub.is_empty()
+        && !sub.trim().is_empty()
     {
         body_xml.push_str(&format!(
-            r#"<w:p><w:pPr><w:spacing w:after="240"/></w:pPr><w:r><w:rPr><w:sz w:val="24"/><w:color w:val="6B6A65"/></w:rPr><w:t>{}</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:spacing w:after="160"/></w:pPr><w:r><w:rPr><w:sz w:val="24"/><w:color w:val="6B6A65"/></w:rPr><w:t>{}</w:t></w:r></w:p>"#,
             xml_escape(sub)
+        ));
+    }
+    let meta_parts: Vec<String> = [
+        doc.author
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|a| format!("作者：{a}")),
+        doc.date
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| format!("日期：{d}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !meta_parts.is_empty() {
+        body_xml.push_str(&format!(
+            r#"<w:p><w:pPr><w:spacing w:after="200"/><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="6" w:color="E5E3DC"/></w:pBdr></w:pPr><w:r><w:rPr><w:sz w:val="19"/><w:color w:val="8C8B85"/></w:rPr><w:t>{}</w:t></w:r></w:p>"#,
+            xml_escape(&meta_parts.join("   ·   "))
         ));
     }
 
     for block in &doc.blocks {
         match block {
             DocBlock::Heading { level, text } => {
-                let sz = match level {
-                    1 => 34,
-                    2 => 28,
-                    _ => 24,
+                let (sz, color, border) = match level {
+                    1 => (
+                        34,
+                        "1F1E1D",
+                        r#"<w:pBdr><w:bottom w:val="single" w:sz="8" w:space="4" w:color="D97757"/></w:pBdr>"#,
+                    ),
+                    2 => (28, "1F1E1D", ""),
+                    _ => (24, "3F3E3B", ""),
                 };
                 body_xml.push_str(&format!(
-                    r#"<w:p><w:pPr><w:spacing w:before="220" w:after="100"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="{sz}"/></w:rPr><w:t>{}</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:pPr><w:spacing w:before="240" w:after="110"/>{border}</w:pPr><w:r><w:rPr><w:b/><w:sz w:val="{sz}"/><w:color w:val="{color}"/></w:rPr><w:t>{}</w:t></w:r></w:p>"#,
                     xml_escape(text)
                 ));
             }
-            DocBlock::Paragraph { text } => {
-                body_xml.push_str(&format!(
-                    r#"<w:p><w:pPr><w:spacing w:after="140"/></w:pPr><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#,
-                    xml_escape(text)
-                ));
-            }
-            DocBlock::BulletList { items } => {
-                for item in items {
+            DocBlock::Paragraph { text, align } => {
+                let jc = ooxml_align_xml(align.as_deref());
+                for line in text.split('\n') {
+                    let runs = render_inline_ooxml_runs(line, 22, Some("1F1E1D"));
                     body_xml.push_str(&format!(
-                        r#"<w:p><w:pPr><w:ind w:left="420"/><w:spacing w:after="80"/></w:pPr><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t xml:space="preserve">•  {}</w:t></w:r></w:p>"#,
-                        xml_escape(item)
+                        r#"<w:p><w:pPr>{jc}<w:spacing w:after="140" w:line="320" w:lineRule="auto"/></w:pPr>{runs}</w:p>"#
                     ));
                 }
             }
+            DocBlock::BulletList { items } => {
+                for item in items {
+                    let runs = render_inline_ooxml_runs(item, 22, Some("1F1E1D"));
+                    body_xml.push_str(&format!(
+                        r#"<w:p><w:pPr><w:ind w:left="420" w:hanging="220"/><w:spacing w:after="80" w:line="300" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="22"/><w:color w:val="D97757"/></w:rPr><w:t xml:space="preserve">•  </w:t></w:r>{runs}</w:p>"#
+                    ));
+                }
+            }
+            DocBlock::NumberedList { items } => {
+                for (i, item) in items.iter().enumerate() {
+                    let runs = render_inline_ooxml_runs(item, 22, Some("1F1E1D"));
+                    body_xml.push_str(&format!(
+                        r#"<w:p><w:pPr><w:ind w:left="460" w:hanging="260"/><w:spacing w:after="80" w:line="300" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="22"/><w:color w:val="6B6A65"/></w:rPr><w:t xml:space="preserve">{}.  </w:t></w:r>{runs}</w:p>"#,
+                        i + 1
+                    ));
+                }
+            }
+            DocBlock::Callout { tone, title, text } => {
+                let (fill, accent) = match tone.as_deref().unwrap_or("info") {
+                    "tip" | "success" => ("ECFDF5", "059669"),
+                    "warn" | "warning" => ("FFFBEB", "D97706"),
+                    "note" => ("F5F3FF", "7C3AED"),
+                    _ => ("F4F6FA", "2563EB"),
+                };
+                body_xml.push_str(&format!(
+                    r#"<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/><w:tblBorders><w:top w:val="none"/><w:right w:val="none"/><w:bottom w:val="none"/><w:left w:val="single" w:sz="24" w:color="{accent}"/></w:tblBorders></w:tblPr><w:tr><w:tc><w:tcPr><w:shd w:val="clear" w:fill="{fill}"/><w:tcMar><w:top w:w="140" w:type="dxa"/><w:bottom w:w="140" w:type="dxa"/><w:left w:w="220" w:type="dxa"/><w:right w:w="180" w:type="dxa"/></w:tcMar></w:tcPr>"#
+                ));
+                if let Some(t) = title.as_deref().filter(|s| !s.trim().is_empty()) {
+                    body_xml.push_str(&format!(
+                        r#"<w:p><w:pPr><w:spacing w:after="60"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="22"/><w:color w:val="{accent}"/></w:rPr><w:t>{}</w:t></w:r></w:p>"#,
+                        xml_escape(t)
+                    ));
+                }
+                let runs = render_inline_ooxml_runs(text, 21, Some("1F1E1D"));
+                body_xml.push_str(&format!(
+                    r#"<w:p><w:pPr><w:spacing w:after="20"/></w:pPr>{runs}</w:p></w:tc></w:tr></w:tbl><w:p><w:pPr><w:spacing w:after="80"/></w:pPr></w:p>"#
+                ));
+            }
+            DocBlock::Quote { text, attribution } => {
+                body_xml.push_str(&format!(
+                    r#"<w:p><w:pPr><w:ind w:left="420"/><w:pBdr><w:left w:val="single" w:sz="18" w:space="10" w:color="D1CFC7"/></w:pBdr><w:spacing w:before="100" w:after="60"/></w:pPr><w:r><w:rPr><w:i/><w:sz w:val="22"/><w:color w:val="52514D"/></w:rPr><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#,
+                    xml_escape(text)
+                ));
+                if let Some(attr) = attribution.as_deref().filter(|s| !s.trim().is_empty()) {
+                    body_xml.push_str(&format!(
+                        r#"<w:p><w:pPr><w:ind w:left="420"/><w:spacing w:after="140"/></w:pPr><w:r><w:rPr><w:sz w:val="19"/><w:color w:val="8C8B85"/></w:rPr><w:t>— {}</w:t></w:r></w:p>"#,
+                        xml_escape(attr)
+                    ));
+                }
+            }
+            DocBlock::CodeBlock { language, code } => {
+                body_xml.push_str(
+                    r#"<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4" w:color="E5E3DC"/><w:bottom w:val="single" w:sz="4" w:color="E5E3DC"/><w:left w:val="single" w:sz="4" w:color="E5E3DC"/><w:right w:val="single" w:sz="4" w:color="E5E3DC"/></w:tblBorders></w:tblPr><w:tr><w:tc><w:tcPr><w:shd w:val="clear" w:fill="F6F5F1"/><w:tcMar><w:top w:w="120" w:type="dxa"/><w:bottom w:w="120" w:type="dxa"/><w:left w:w="180" w:type="dxa"/><w:right w:w="180" w:type="dxa"/></w:tcMar></w:tcPr>"#,
+                );
+                if let Some(lang) = language.as_deref().filter(|s| !s.trim().is_empty()) {
+                    body_xml.push_str(&format!(
+                        r#"<w:p><w:pPr><w:spacing w:after="40"/></w:pPr><w:r><w:rPr><w:b/><w:rFonts w:ascii="Menlo" w:hAnsi="Menlo"/><w:sz w:val="16"/><w:color w:val="8C8B85"/></w:rPr><w:t>{}</w:t></w:r></w:p>"#,
+                        xml_escape(lang)
+                    ));
+                }
+                for line in code.split('\n') {
+                    body_xml.push_str(&format!(
+                        r#"<w:p><w:pPr><w:spacing w:after="20"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Menlo" w:hAnsi="Menlo"/><w:sz w:val="19"/><w:color w:val="1F1E1D"/></w:rPr><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#,
+                        xml_escape(line)
+                    ));
+                }
+                body_xml.push_str("</w:tc></w:tr></w:tbl><w:p><w:pPr><w:spacing w:after=\"80\"/></w:pPr></w:p>");
+            }
             DocBlock::Table { headers, rows } => {
                 body_xml.push_str(
-                    r#"<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:color="D1CFC7"/><w:bottom w:val="single" w:sz="4" w:color="D1CFC7"/><w:insideH w:val="single" w:sz="4" w:color="E5E3DC"/></w:tblBorders></w:tblPr>"#,
+                    r#"<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="6" w:color="C9C6BC"/><w:bottom w:val="single" w:sz="6" w:color="C9C6BC"/><w:left w:val="single" w:sz="4" w:color="E5E3DC"/><w:right w:val="single" w:sz="4" w:color="E5E3DC"/><w:insideH w:val="single" w:sz="4" w:color="E5E3DC"/><w:insideV w:val="single" w:sz="4" w:color="E5E3DC"/></w:tblBorders></w:tblPr>"#,
                 );
                 if !headers.is_empty() {
                     body_xml.push_str("<w:tr>");
                     for h in headers {
                         body_xml.push_str(&format!(
-                            r#"<w:tc><w:tcPr><w:shd w:val="clear" w:fill="F4F2EC"/></w:tcPr><w:p><w:r><w:rPr><w:b/><w:sz w:val="20"/></w:rPr><w:t>{}</w:t></w:r></w:p></w:tc>"#,
+                            r#"<w:tc><w:tcPr><w:shd w:val="clear" w:fill="F4F2EC"/><w:tcMar><w:top w:w="100" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/><w:left w:w="140" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tcMar></w:tcPr><w:p><w:r><w:rPr><w:b/><w:sz w:val="20"/><w:color w:val="1F1E1D"/></w:rPr><w:t>{}</w:t></w:r></w:p></w:tc>"#,
                             xml_escape(h)
                         ));
                     }
                     body_xml.push_str("</w:tr>");
                 }
-                for row in rows {
+                for (ri, row) in rows.iter().enumerate() {
+                    let zebra = if ri % 2 == 1 {
+                        r#"<w:shd w:val="clear" w:fill="FAF9F6"/>"#
+                    } else {
+                        ""
+                    };
                     body_xml.push_str("<w:tr>");
                     for cell in row {
+                        let runs = render_inline_ooxml_runs(cell, 20, Some("1F1E1D"));
                         body_xml.push_str(&format!(
-                            r#"<w:tc><w:p><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>{}</w:t></w:r></w:p></w:tc>"#,
-                            xml_escape(cell)
+                            r#"<w:tc><w:tcPr>{zebra}<w:tcMar><w:top w:w="80" w:type="dxa"/><w:bottom w:w="80" w:type="dxa"/><w:left w:w="140" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tcMar></w:tcPr><w:p>{runs}</w:p></w:tc>"#
                         ));
                     }
                     body_xml.push_str("</w:tr>");
                 }
-                body_xml.push_str("</w:tbl>");
+                body_xml.push_str("</w:tbl><w:p><w:pPr><w:spacing w:after=\"100\"/></w:pPr></w:p>");
+            }
+            DocBlock::Divider => {
+                body_xml.push_str(
+                    r#"<w:p><w:pPr><w:spacing w:before="140" w:after="140"/><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="D8D5CC"/></w:pBdr></w:pPr></w:p>"#,
+                );
             }
         }
+    }
+
+    if let Some(ftr) = doc.footer.as_deref().filter(|s| !s.trim().is_empty()) {
+        body_xml.push_str(&format!(
+            r#"<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="240"/><w:pBdr><w:top w:val="single" w:sz="4" w:space="6" w:color="E5E3DC"/></w:pBdr></w:pPr><w:r><w:rPr><w:sz w:val="18"/><w:color w:val="8C8B85"/></w:rPr><w:t>{}</w:t></w:r></w:p>"#,
+            xml_escape(ftr)
+        ));
     }
 
     let document_xml = format!(
@@ -198,32 +437,128 @@ pub fn read_docx(path: impl AsRef<Path>) -> Result<DocxModel> {
     let mut xml = String::new();
     doc_entry.read_to_string(&mut xml)?;
 
+    #[derive(Debug)]
+    enum RawItem {
+        Para {
+            text: String,
+            style: Option<String>,
+            max_sz: u32,
+            is_bold: bool,
+        },
+        Table(Vec<Vec<String>>),
+    }
+
     let mut reader = quick_xml::Reader::from_str(&xml);
-    let mut paragraphs = Vec::new();
-    let mut current_para = String::new();
+    let mut items: Vec<RawItem> = Vec::new();
+    let mut in_tbl = false;
+    let mut tbl_rows: Vec<Vec<String>> = Vec::new();
+    let mut cur_row: Vec<String> = Vec::new();
+    let mut in_tc = false;
+    let mut cur_cell_paras: Vec<String> = Vec::new();
+
+    let mut cur_para = String::new();
+    let mut cur_style: Option<String> = None;
+    let mut cur_max_sz: u32 = 0;
+    let mut cur_bold = false;
     let mut in_text = false;
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                if e.local_name().as_ref() == b"t" {
-                    in_text = true;
+            Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                b"tbl" => {
+                    in_tbl = true;
+                    tbl_rows.clear();
                 }
-            }
+                b"tr" if in_tbl => cur_row.clear(),
+                b"tc" if in_tbl => {
+                    in_tc = true;
+                    cur_cell_paras.clear();
+                }
+                b"p" => {
+                    cur_para.clear();
+                    cur_style = None;
+                    cur_max_sz = 0;
+                    cur_bold = false;
+                }
+                b"t" => in_text = true,
+                b"b" => cur_bold = true,
+                b"pStyle" => {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"val" {
+                            cur_style = Some(String::from_utf8_lossy(&attr.value).to_string());
+                        }
+                    }
+                }
+                b"sz" => {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"val"
+                            && let Ok(v) = String::from_utf8_lossy(&attr.value).parse::<u32>()
+                        {
+                            cur_max_sz = cur_max_sz.max(v);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                b"b" => cur_bold = true,
+                b"pStyle" => {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"val" {
+                            cur_style = Some(String::from_utf8_lossy(&attr.value).to_string());
+                        }
+                    }
+                }
+                b"sz" => {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"val"
+                            && let Ok(v) = String::from_utf8_lossy(&attr.value).parse::<u32>()
+                        {
+                            cur_max_sz = cur_max_sz.max(v);
+                        }
+                    }
+                }
+                _ => {}
+            },
             Ok(Event::Text(t)) if in_text => {
-                current_para.push_str(&t.unescape().unwrap_or_default());
+                cur_para.push_str(&t.unescape().unwrap_or_default());
             }
             Ok(Event::CData(c)) if in_text => {
-                current_para.push_str(&String::from_utf8_lossy(c.as_ref()));
+                cur_para.push_str(&String::from_utf8_lossy(c.as_ref()));
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
                 b"t" => in_text = false,
                 b"p" => {
-                    let trimmed = current_para.trim().to_string();
-                    if !trimmed.is_empty() {
-                        paragraphs.push(trimmed);
+                    let trimmed = cur_para.trim().to_string();
+                    if in_tc {
+                        if !trimmed.is_empty() {
+                            cur_cell_paras.push(trimmed);
+                        }
+                    } else if !trimmed.is_empty() {
+                        items.push(RawItem::Para {
+                            text: trimmed,
+                            style: cur_style.take(),
+                            max_sz: cur_max_sz,
+                            is_bold: cur_bold,
+                        });
                     }
-                    current_para.clear();
+                    cur_para.clear();
+                }
+                b"tc" if in_tbl => {
+                    in_tc = false;
+                    cur_row.push(cur_cell_paras.join("\n"));
+                    cur_cell_paras.clear();
+                }
+                b"tr" if in_tbl => {
+                    if !cur_row.is_empty() {
+                        tbl_rows.push(std::mem::take(&mut cur_row));
+                    }
+                }
+                b"tbl" => {
+                    in_tbl = false;
+                    if !tbl_rows.is_empty() {
+                        items.push(RawItem::Table(std::mem::take(&mut tbl_rows)));
+                    }
                 }
                 _ => {}
             },
@@ -232,41 +567,508 @@ pub fn read_docx(path: impl AsRef<Path>) -> Result<DocxModel> {
         }
     }
 
-    let title = paragraphs
-        .first()
-        .cloned()
-        .unwrap_or_else(|| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Document")
-                .to_string()
-        });
+    let mut iter = items.into_iter().peekable();
+    let title = match iter.peek() {
+        Some(RawItem::Para { .. }) => {
+            if let Some(RawItem::Para { text, .. }) = iter.next() {
+                text
+            } else {
+                String::new()
+            }
+        }
+        _ => path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Document")
+            .to_string(),
+    };
 
-    let blocks = paragraphs
-        .into_iter()
-        .skip(1)
-        .map(|text| DocBlock::Paragraph { text })
-        .collect();
+    let mut blocks: Vec<DocBlock> = Vec::new();
+    for item in iter {
+        match item {
+            RawItem::Table(rows) => {
+                if rows.len() == 1 && rows[0].len() == 1 {
+                    blocks.push(DocBlock::Callout {
+                        tone: Some("info".into()),
+                        title: None,
+                        text: rows[0][0].clone(),
+                    });
+                } else if !rows.is_empty() {
+                    let mut r_iter = rows.into_iter();
+                    let headers = r_iter.next().unwrap_or_default();
+                    let body_rows: Vec<Vec<String>> = r_iter.collect();
+                    blocks.push(DocBlock::Table {
+                        headers,
+                        rows: body_rows,
+                    });
+                }
+            }
+            RawItem::Para {
+                text,
+                style,
+                max_sz,
+                is_bold,
+            } => {
+                let style_lc = style.as_deref().unwrap_or("").to_lowercase();
+                if style_lc.contains("heading1") || (is_bold && max_sz >= 32) {
+                    blocks.push(DocBlock::Heading { level: 1, text });
+                } else if style_lc.contains("heading2") || (is_bold && max_sz >= 26) {
+                    blocks.push(DocBlock::Heading { level: 2, text });
+                } else if style_lc.contains("heading3") || (is_bold && max_sz >= 24) {
+                    blocks.push(DocBlock::Heading { level: 3, text });
+                } else if let Some(rest) = text
+                    .strip_prefix("•")
+                    .or_else(|| text.strip_prefix("- "))
+                    .or_else(|| text.strip_prefix("* "))
+                {
+                    let clean = rest.trim().to_string();
+                    if let Some(DocBlock::BulletList { items }) = blocks.last_mut() {
+                        items.push(clean);
+                    } else {
+                        blocks.push(DocBlock::BulletList { items: vec![clean] });
+                    }
+                } else if let Some(dot_pos) = text.find(". ")
+                    && dot_pos > 0
+                    && dot_pos <= 3
+                    && text[..dot_pos].chars().all(|c| c.is_ascii_digit())
+                {
+                    let clean = text[dot_pos + 2..].trim().to_string();
+                    if let Some(DocBlock::NumberedList { items }) = blocks.last_mut() {
+                        items.push(clean);
+                    } else {
+                        blocks.push(DocBlock::NumberedList { items: vec![clean] });
+                    }
+                } else {
+                    blocks.push(DocBlock::Paragraph { text, align: None });
+                }
+            }
+        }
+    }
 
     Ok(DocxModel {
         title,
         subtitle: None,
+        author: None,
+        date: None,
+        header: None,
+        footer: None,
         blocks,
     })
 }
 
-// ==================== EXCEL (.xlsx) ====================
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SheetModel {
-    pub name: String,
-    pub rows: Vec<Vec<String>>,
+pub fn format_docx_summary(doc: &DocxModel) -> String {
+    let mut out = format!("Title: {}\n", doc.title);
+    if let Some(sub) = doc.subtitle.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("Subtitle: {sub}\n"));
+    }
+    if let Some(author) = doc.author.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("Author: {author}\n"));
+    }
+    if let Some(date) = doc.date.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("Date: {date}\n"));
+    }
+    out.push_str(&format!("Blocks ({}):\n", doc.blocks.len()));
+    for (idx, b) in doc.blocks.iter().enumerate() {
+        match b {
+            DocBlock::Heading { level, text } => {
+                out.push_str(&format!("  [{idx}] Heading(H{level}): {text}\n"));
+            }
+            DocBlock::Paragraph { text, align } => {
+                let al = align.as_deref().map(|a| format!(", align={a}")).unwrap_or_default();
+                out.push_str(&format!("  [{idx}] Paragraph{al}: {text}\n"));
+            }
+            DocBlock::BulletList { items } => {
+                out.push_str(&format!("  [{idx}] BulletList ({}): {}\n", items.len(), items.join(" | ")));
+            }
+            DocBlock::NumberedList { items } => {
+                out.push_str(&format!("  [{idx}] NumberedList ({}): {}\n", items.len(), items.join(" | ")));
+            }
+            DocBlock::Callout { tone, title, text } => {
+                out.push_str(&format!(
+                    "  [{idx}] Callout(tone={}, title={}): {text}\n",
+                    tone.as_deref().unwrap_or("info"),
+                    title.as_deref().unwrap_or("")
+                ));
+            }
+            DocBlock::Quote { text, attribution } => {
+                out.push_str(&format!(
+                    "  [{idx}] Quote: \"{text}\" {}\n",
+                    attribution.as_deref().map(|a| format!("— {a}")).unwrap_or_default()
+                ));
+            }
+            DocBlock::CodeBlock { language, code } => {
+                let preview: String = code.chars().take(120).collect();
+                out.push_str(&format!(
+                    "  [{idx}] CodeBlock({}): {preview}\n",
+                    language.as_deref().unwrap_or("text")
+                ));
+            }
+            DocBlock::Table { headers, rows } => {
+                out.push_str(&format!(
+                    "  [{idx}] Table ({} cols x {} rows) headers=[{}]\n",
+                    headers.len(),
+                    rows.len(),
+                    headers.join(", ")
+                ));
+                for (ri, r) in rows.iter().take(8).enumerate() {
+                    out.push_str(&format!("        row[{ri}]: [{}]\n", r.join(" | ")));
+                }
+            }
+            DocBlock::Divider => {
+                out.push_str(&format!("  [{idx}] Divider\n"));
+            }
+        }
+    }
+    out
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub fn apply_docx_edit_ops(doc: &mut DocxModel, ops: &[Value]) -> Result<Vec<String>> {
+    let mut log = Vec::new();
+    for op in ops {
+        let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        match kind {
+            "update_meta" => {
+                if let Some(t) = op.get("title").and_then(|v| v.as_str()) {
+                    doc.title = t.to_string();
+                }
+                if let Some(v) = op.get("subtitle") {
+                    doc.subtitle = v.as_str().map(ToString::to_string);
+                }
+                if let Some(v) = op.get("author") {
+                    doc.author = v.as_str().map(ToString::to_string);
+                }
+                if let Some(v) = op.get("date") {
+                    doc.date = v.as_str().map(ToString::to_string);
+                }
+                if let Some(v) = op.get("header") {
+                    doc.header = v.as_str().map(ToString::to_string);
+                }
+                if let Some(v) = op.get("footer") {
+                    doc.footer = v.as_str().map(ToString::to_string);
+                }
+                log.push("updated document metadata".into());
+            }
+            "update_block" => {
+                let idx = op
+                    .get("index")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| CoreError::Tool("update_block requires integer 'index'".into()))?
+                    as usize;
+                let block_val = op
+                    .get("block")
+                    .ok_or_else(|| CoreError::Tool("update_block requires 'block'".into()))?;
+                let block: DocBlock = serde_json::from_value(block_val.clone())?;
+                if idx >= doc.blocks.len() {
+                    return Err(CoreError::Tool(format!(
+                        "block index {idx} out of range (len={})",
+                        doc.blocks.len()
+                    )));
+                }
+                doc.blocks[idx] = block;
+                log.push(format!("updated block[{idx}]"));
+            }
+            "insert_block" => {
+                let idx = op
+                    .get("index")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| (v as usize).min(doc.blocks.len()))
+                    .unwrap_or(doc.blocks.len());
+                let block_val = op
+                    .get("block")
+                    .ok_or_else(|| CoreError::Tool("insert_block requires 'block'".into()))?;
+                let block: DocBlock = serde_json::from_value(block_val.clone())?;
+                doc.blocks.insert(idx, block);
+                log.push(format!("inserted block at [{idx}]"));
+            }
+            "append_block" => {
+                let block_val = op
+                    .get("block")
+                    .ok_or_else(|| CoreError::Tool("append_block requires 'block'".into()))?;
+                let block: DocBlock = serde_json::from_value(block_val.clone())?;
+                doc.blocks.push(block);
+                log.push(format!("appended block[{}]", doc.blocks.len() - 1));
+            }
+            "delete_block" => {
+                let idx = op
+                    .get("index")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| CoreError::Tool("delete_block requires integer 'index'".into()))?
+                    as usize;
+                if idx < doc.blocks.len() {
+                    doc.blocks.remove(idx);
+                    log.push(format!("deleted block[{idx}]"));
+                }
+            }
+            "move_block" => {
+                let from = op
+                    .get("from_index")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| CoreError::Tool("move_block requires 'from_index'".into()))?
+                    as usize;
+                let to = op
+                    .get("to_index")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| CoreError::Tool("move_block requires 'to_index'".into()))?
+                    as usize;
+                if from < doc.blocks.len() {
+                    let b = doc.blocks.remove(from);
+                    let clamped = to.min(doc.blocks.len());
+                    doc.blocks.insert(clamped, b);
+                    log.push(format!("moved block {from} -> {clamped}"));
+                }
+            }
+            "replace_text" => {
+                let find = op
+                    .get("find")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| CoreError::Tool("replace_text requires 'find'".into()))?;
+                let replace = op.get("replace").and_then(|v| v.as_str()).unwrap_or("");
+                let target_idx = op.get("block_index").and_then(|v| v.as_u64()).map(|v| v as usize);
+                let mut hits = 0usize;
+                for (i, b) in doc.blocks.iter_mut().enumerate() {
+                    if target_idx.is_some_and(|t| t != i) {
+                        continue;
+                    }
+                    let mut sub_in = |s: &mut String| {
+                        if s.contains(find) {
+                            *s = s.replace(find, replace);
+                            hits += 1;
+                        }
+                    };
+                    match b {
+                        DocBlock::Heading { text, .. } | DocBlock::Paragraph { text, .. } => sub_in(text),
+                        DocBlock::BulletList { items } | DocBlock::NumberedList { items } => {
+                            for it in items {
+                                sub_in(it);
+                            }
+                        }
+                        DocBlock::Callout { title, text, .. } => {
+                            if let Some(t) = title {
+                                sub_in(t);
+                            }
+                            sub_in(text);
+                        }
+                        DocBlock::Quote { text, attribution } => {
+                            sub_in(text);
+                            if let Some(a) = attribution {
+                                sub_in(a);
+                            }
+                        }
+                        DocBlock::CodeBlock { code, .. } => sub_in(code),
+                        DocBlock::Table { headers, rows } => {
+                            for h in headers {
+                                sub_in(h);
+                            }
+                            for r in rows {
+                                for c in r {
+                                    sub_in(c);
+                                }
+                            }
+                        }
+                        DocBlock::Divider => {}
+                    }
+                }
+                log.push(format!("replaced '{find}' in {hits} field(s)"));
+            }
+            other => {
+                return Err(CoreError::Tool(format!("unknown docx edit op '{other}'")));
+            }
+        }
+    }
+    Ok(log)
+}
+
+// ==================== EXCEL (.xlsx) ====================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SheetCellStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<String>, // "left" | "center" | "right"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<String>, // hex e.g. "#FEF3C7"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<String>, // hex e.g. "#B45309"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_fmt: Option<String>, // "general" | "number" | "integer" | "currency_cny" | "currency_usd" | "percent" | "date"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SheetChartSpec {
+    pub kind: String, // "bar" | "line" | "pie"
+    pub title: String,
+    #[serde(default)]
+    pub label_col: usize,
+    #[serde(default)]
+    pub value_cols: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_row: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_row: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SheetModel {
+    pub name: String,
+    #[serde(default)]
+    pub rows: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub styles: BTreeMap<String, SheetCellStyle>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub col_widths: Vec<f64>,
+    #[serde(default)]
+    pub freeze_header: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chart: Option<SheetChartSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkbookModel {
     pub title: String,
+    #[serde(default)]
     pub sheets: Vec<SheetModel>,
+}
+
+pub fn col_index_to_letters(idx: usize) -> String {
+    let mut s = String::new();
+    let mut n = idx + 1;
+    while n > 0 {
+        let rem = (n - 1) % 26;
+        s.insert(0, (b'A' + rem as u8) as char);
+        n = (n - 1) / 26;
+    }
+    s
+}
+
+pub fn parse_a1_cell(raw: &str) -> Option<(usize, usize)> {
+    let trimmed = raw.trim().to_uppercase();
+    let split = trimmed.find(|c: char| c.is_ascii_digit())?;
+    let col_part = &trimmed[..split];
+    let row_part = &trimmed[split..];
+    if col_part.is_empty() || !col_part.chars().all(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    let row_1based: usize = row_part.parse().ok()?;
+    if row_1based == 0 {
+        return None;
+    }
+    let mut col_idx = 0usize;
+    for ch in col_part.chars() {
+        col_idx = col_idx * 26 + ((ch as u8 - b'A') as usize + 1);
+    }
+    Some((row_1based - 1, col_idx - 1))
+}
+
+pub fn expand_a1_range(raw: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for seg in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((a, b)) = seg.split_once(':') {
+            if let (Some((r1, c1)), Some((r2, c2))) = (parse_a1_cell(a), parse_a1_cell(b)) {
+                let r_lo = r1.min(r2);
+                let r_hi = r1.max(r2).min(r_lo.saturating_add(500));
+                let c_lo = c1.min(c2);
+                let c_hi = c1.max(c2).min(c_lo.saturating_add(64));
+                for r in r_lo..=r_hi {
+                    for c in c_lo..=c_hi {
+                        out.push((r, c));
+                    }
+                }
+            }
+        } else if let Some(pt) = parse_a1_cell(seg) {
+            out.push(pt);
+        }
+    }
+    out
+}
+
+fn parse_hex_rgb(raw: &str) -> Option<u32> {
+    let clean = normalize_srgb_hex(raw, "");
+    if clean.len() == 6 {
+        u32::from_str_radix(&clean, 16).ok()
+    } else {
+        None
+    }
+}
+
+fn build_xlsx_format(is_header: bool, style: Option<&SheetCellStyle>) -> Format {
+    let mut fmt = Format::new();
+    if is_header {
+        fmt = fmt
+            .set_bold()
+            .set_background_color(0xF4F2EC)
+            .set_border_bottom(FormatBorder::Thin);
+    }
+    if let Some(st) = style {
+        if st.bold == Some(true) {
+            fmt = fmt.set_bold();
+        }
+        if st.italic == Some(true) {
+            fmt = fmt.set_italic();
+        }
+        if let Some(align) = st.align.as_deref() {
+            match align.to_lowercase().as_str() {
+                "center" => fmt = fmt.set_align(FormatAlign::Center),
+                "right" => fmt = fmt.set_align(FormatAlign::Right),
+                "left" => fmt = fmt.set_align(FormatAlign::Left),
+                _ => {}
+            }
+        }
+        if let Some(bg) = st.bg.as_deref().and_then(parse_hex_rgb) {
+            fmt = fmt.set_background_color(bg);
+        }
+        if let Some(fg) = st.fg.as_deref().and_then(parse_hex_rgb) {
+            fmt = fmt.set_font_color(fg);
+        }
+        if let Some(nf) = st.num_fmt.as_deref() {
+            match nf {
+                "currency_cny" => fmt = fmt.set_num_format("¥#,##0.00"),
+                "currency_usd" => fmt = fmt.set_num_format("$#,##0.00"),
+                "percent" => fmt = fmt.set_num_format("0.0%"),
+                "number" => fmt = fmt.set_num_format("#,##0.00"),
+                "integer" => fmt = fmt.set_num_format("#,##0"),
+                "date" => fmt = fmt.set_num_format("yyyy-mm-dd"),
+                _ => {}
+            }
+        }
+    }
+    fmt
+}
+
+fn resolve_cell_style(sheet: &SheetModel, r: usize, c: usize) -> Option<SheetCellStyle> {
+    let a1 = format!("{}{}", col_index_to_letters(c), r + 1);
+    let col_key = format!("col:{}", col_index_to_letters(c));
+    let row_key = format!("row:{r}");
+    let col_st = sheet.styles.get(&col_key);
+    let row_st = sheet.styles.get(&row_key);
+    let cell_st = sheet.styles.get(&a1);
+    if col_st.is_none() && row_st.is_none() && cell_st.is_none() {
+        return None;
+    }
+    let mut merged = SheetCellStyle::default();
+    for layer in [col_st, row_st, cell_st].into_iter().flatten() {
+        if layer.bold.is_some() {
+            merged.bold = layer.bold;
+        }
+        if layer.italic.is_some() {
+            merged.italic = layer.italic;
+        }
+        if layer.align.is_some() {
+            merged.align = layer.align.clone();
+        }
+        if layer.bg.is_some() {
+            merged.bg = layer.bg.clone();
+        }
+        if layer.fg.is_some() {
+            merged.fg = layer.fg.clone();
+        }
+        if layer.num_fmt.is_some() {
+            merged.num_fmt = layer.num_fmt.clone();
+        }
+    }
+    Some(merged)
 }
 
 pub fn write_xlsx(path: impl AsRef<Path>, wb: &WorkbookModel) -> Result<()> {
@@ -278,7 +1080,6 @@ pub fn write_xlsx(path: impl AsRef<Path>, wb: &WorkbookModel) -> Result<()> {
     }
 
     let mut workbook = Workbook::new();
-    let header_fmt = Format::new().set_bold().set_background_color(0xF4F2EC);
 
     if wb.sheets.is_empty() {
         let ws = workbook.add_worksheet();
@@ -294,28 +1095,57 @@ pub fn write_xlsx(path: impl AsRef<Path>, wb: &WorkbookModel) -> Result<()> {
             .take(31)
             .collect();
         let fallback_name = format!("Sheet{}", s_idx + 1);
-        let _ = ws.set_name(if clean_name.is_empty() {
-            &fallback_name
+        let sheet_name = if clean_name.is_empty() {
+            fallback_name.as_str()
         } else {
-            &clean_name
-        });
+            clean_name.as_str()
+        };
+        let _ = ws.set_name(sheet_name);
 
+        if sheet.freeze_header {
+            let _ = ws.set_freeze_panes(1, 0);
+        }
+
+        let mut max_cols = 0usize;
         for (r_idx, row) in sheet.rows.iter().enumerate() {
+            max_cols = max_cols.max(row.len());
             for (c_idx, val) in row.iter().enumerate() {
                 let r = r_idx as u32;
                 let c = c_idx as u16;
+                let cell_style = resolve_cell_style(sheet, r_idx, c_idx);
+                let has_custom = r_idx == 0 || cell_style.is_some();
+                let fmt = if has_custom {
+                    Some(build_xlsx_format(r_idx == 0, cell_style.as_ref()))
+                } else {
+                    None
+                };
+
                 if r_idx == 0 {
-                    ws.write_string_with_format(r, c, val, &header_fmt)
+                    ws.write_string_with_format(r, c, val, fmt.as_ref().unwrap())
                         .map_err(|e| CoreError::Tool(e.to_string()))?;
                 } else if let Some(formula) = val.strip_prefix('=')
                     && !formula.trim().is_empty()
                 {
-                    ws.write_formula(r, c, format!("={formula}").as_str())
-                        .map_err(|e| CoreError::Tool(e.to_string()))?;
+                    let f_str = format!("={formula}");
+                    if let Some(ref f) = fmt {
+                        ws.write_formula_with_format(r, c, f_str.as_str(), f)
+                            .map_err(|e| CoreError::Tool(e.to_string()))?;
+                    } else {
+                        ws.write_formula(r, c, f_str.as_str())
+                            .map_err(|e| CoreError::Tool(e.to_string()))?;
+                    }
                 } else if let Ok(num) = val.trim().parse::<f64>()
                     && num.is_finite()
                 {
-                    ws.write_number(r, c, num)
+                    if let Some(ref f) = fmt {
+                        ws.write_number_with_format(r, c, num, f)
+                            .map_err(|e| CoreError::Tool(e.to_string()))?;
+                    } else {
+                        ws.write_number(r, c, num)
+                            .map_err(|e| CoreError::Tool(e.to_string()))?;
+                    }
+                } else if let Some(ref f) = fmt {
+                    ws.write_string_with_format(r, c, val, f)
                         .map_err(|e| CoreError::Tool(e.to_string()))?;
                 } else {
                     ws.write_string(r, c, val)
@@ -323,7 +1153,54 @@ pub fn write_xlsx(path: impl AsRef<Path>, wb: &WorkbookModel) -> Result<()> {
                 }
             }
         }
-        ws.autofit();
+
+        if !sheet.col_widths.is_empty() {
+            for (ci, w) in sheet.col_widths.iter().enumerate() {
+                if *w > 1.0 {
+                    let _ = ws.set_column_width(ci as u16, *w);
+                }
+            }
+        } else {
+            ws.autofit();
+        }
+
+        // Embed native Excel Chart when configured and data rows exist
+        if let Some(chart_spec) = &sheet.chart
+            && sheet.rows.len() >= 2
+            && !chart_spec.value_cols.is_empty()
+        {
+            let chart_type = match chart_spec.kind.to_lowercase().as_str() {
+                "line" => ChartType::Line,
+                "pie" => ChartType::Pie,
+                _ => ChartType::Column,
+            };
+            let mut chart = Chart::new(chart_type);
+            if !chart_spec.title.trim().is_empty() {
+                chart.title().set_name(&chart_spec.title);
+            }
+            let first_data_row = chart_spec.start_row.unwrap_or(1).min(sheet.rows.len() - 1) as u32;
+            let last_data_row = chart_spec
+                .end_row
+                .unwrap_or(sheet.rows.len() - 1)
+                .min(sheet.rows.len() - 1) as u32;
+            if last_data_row >= first_data_row {
+                let label_col = chart_spec.label_col as u16;
+                for &vcol in &chart_spec.value_cols {
+                    let vc = vcol as u16;
+                    let series = chart.add_series();
+                    series
+                        .set_categories((sheet_name, first_data_row, label_col, last_data_row, label_col))
+                        .set_values((sheet_name, first_data_row, vc, last_data_row, vc));
+                    if let Some(header_name) = sheet.rows.first().and_then(|r| r.get(vcol))
+                        && !header_name.trim().is_empty()
+                    {
+                        series.set_name(header_name);
+                    }
+                }
+                let anchor_col = (max_cols as u16).saturating_add(1).max(2);
+                let _ = ws.insert_chart(1, anchor_col, &chart);
+            }
+        }
     }
 
     workbook
@@ -391,7 +1268,14 @@ pub fn read_xlsx(path: impl AsRef<Path>) -> Result<WorkbookModel> {
                 rows.push(vals);
             }
         }
-        sheets.push(SheetModel { name, rows });
+        sheets.push(SheetModel {
+            name,
+            rows,
+            styles: BTreeMap::new(),
+            col_widths: Vec::new(),
+            freeze_header: true,
+            chart: None,
+        });
     }
     let title = path
         .file_stem()
@@ -399,6 +1283,395 @@ pub fn read_xlsx(path: impl AsRef<Path>) -> Result<WorkbookModel> {
         .unwrap_or("Workbook")
         .to_string();
     Ok(WorkbookModel { title, sheets })
+}
+
+pub fn format_xlsx_summary(
+    wb: &WorkbookModel,
+    sheet_filter: Option<&str>,
+    start_row: usize,
+    max_rows: usize,
+) -> String {
+    let mut out = format!("Workbook: {} ({} sheet(s))\n", wb.title, wb.sheets.len());
+    for (si, sheet) in wb.sheets.iter().enumerate() {
+        if let Some(sf) = sheet_filter
+            && !sf.is_empty()
+            && !sheet.name.eq_ignore_ascii_case(sf)
+        {
+            continue;
+        }
+        let max_cols = sheet.rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        out.push_str(&format!(
+            "\n[Sheet #{si}: '{}' — {} rows x {} cols, styles={}, freeze_header={}]\n",
+            sheet.name,
+            sheet.rows.len(),
+            max_cols,
+            sheet.styles.len(),
+            sheet.freeze_header
+        ));
+        if let Some(ch) = &sheet.chart {
+            out.push_str(&format!(
+                "  Chart: kind={}, title='{}', label_col={}, value_cols={:?}\n",
+                ch.kind, ch.title, ch.label_col, ch.value_cols
+            ));
+        }
+        let col_headers: Vec<String> = (0..max_cols).map(col_index_to_letters).collect();
+        out.push_str(&format!("  Cols: {}\n", col_headers.join(" | ")));
+        let end_row = (start_row + max_rows).min(sheet.rows.len());
+        for (ri, row) in sheet.rows.iter().enumerate().take(end_row).skip(start_row) {
+            let cells: Vec<String> = row
+                .iter()
+                .enumerate()
+                .map(|(ci, v)| format!("{}{}={}", col_index_to_letters(ci), ri + 1, v))
+                .collect();
+            out.push_str(&format!("  Row {}: {}\n", ri + 1, cells.join(" | ")));
+        }
+        if end_row < sheet.rows.len() {
+            out.push_str(&format!(
+                "  ... ({} more rows; pass start_row={} to read further)\n",
+                sheet.rows.len() - end_row,
+                end_row
+            ));
+        }
+    }
+    out
+}
+
+fn find_sheet_mut<'a>(wb: &'a mut WorkbookModel, sheet_ref: Option<&str>) -> Result<&'a mut SheetModel> {
+    if wb.sheets.is_empty() {
+        wb.sheets.push(SheetModel {
+            name: "Sheet1".into(),
+            rows: vec![vec![String::new()]],
+            freeze_header: true,
+            ..SheetModel::default()
+        });
+    }
+    if let Some(name) = sheet_ref.filter(|s| !s.trim().is_empty()) {
+        if let Some(idx) = wb
+            .sheets
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(name.trim()))
+        {
+            return Ok(&mut wb.sheets[idx]);
+        }
+        if let Ok(idx) = name.trim().parse::<usize>()
+            && idx < wb.sheets.len()
+        {
+            return Ok(&mut wb.sheets[idx]);
+        }
+        return Err(CoreError::Tool(format!("sheet '{name}' not found")));
+    }
+    Ok(&mut wb.sheets[0])
+}
+
+fn ensure_cell_mut<'a>(sheet: &'a mut SheetModel, r: usize, c: usize) -> &'a mut String {
+    while sheet.rows.len() <= r {
+        sheet.rows.push(Vec::new());
+    }
+    let row = &mut sheet.rows[r];
+    while row.len() <= c {
+        row.push(String::new());
+    }
+    &mut row[c]
+}
+
+pub fn apply_xlsx_edit_ops(wb: &mut WorkbookModel, ops: &[Value]) -> Result<Vec<String>> {
+    let mut log = Vec::new();
+    for op in ops {
+        let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        let sheet_name = op.get("sheet").and_then(|v| v.as_str());
+        match kind {
+            "update_title" => {
+                if let Some(t) = op.get("title").and_then(|v| v.as_str()) {
+                    wb.title = t.to_string();
+                    log.push(format!("updated workbook title to '{t}'"));
+                }
+            }
+            "set_cells" => {
+                let cells = op
+                    .get("cells")
+                    .and_then(|v| v.as_object())
+                    .ok_or_else(|| CoreError::Tool("set_cells requires object 'cells'".into()))?;
+                let sheet = find_sheet_mut(wb, sheet_name)?;
+                let mut count = 0usize;
+                for (a1, val) in cells {
+                    if let Some((r, c)) = parse_a1_cell(a1) {
+                        let s = match val {
+                            Value::String(st) => st.clone(),
+                            Value::Null => String::new(),
+                            other => other.to_string(),
+                        };
+                        *ensure_cell_mut(sheet, r, c) = s;
+                        count += 1;
+                    }
+                }
+                log.push(format!("set {count} cell(s) in '{}'", sheet.name));
+            }
+            "set_range" => {
+                let start = op
+                    .get("start_cell")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_a1_cell)
+                    .ok_or_else(|| CoreError::Tool("set_range requires valid 'start_cell' (e.g. 'A2')".into()))?;
+                let values = op
+                    .get("values")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| CoreError::Tool("set_range requires 2D array 'values'".into()))?;
+                let sheet = find_sheet_mut(wb, sheet_name)?;
+                let mut count = 0usize;
+                for (dr, row_val) in values.iter().enumerate() {
+                    if let Some(arr) = row_val.as_array() {
+                        for (dc, cell_val) in arr.iter().enumerate() {
+                            let s = match cell_val {
+                                Value::String(st) => st.clone(),
+                                Value::Null => String::new(),
+                                other => other.to_string(),
+                            };
+                            *ensure_cell_mut(sheet, start.0 + dr, start.1 + dc) = s;
+                            count += 1;
+                        }
+                    }
+                }
+                log.push(format!("wrote {count} cell(s) in '{}'", sheet.name));
+            }
+            "append_rows" => {
+                let rows = op
+                    .get("rows")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| CoreError::Tool("append_rows requires 2D array 'rows'".into()))?;
+                let sheet = find_sheet_mut(wb, sheet_name)?;
+                let mut added = 0usize;
+                for rv in rows {
+                    if let Some(arr) = rv.as_array() {
+                        let parsed: Vec<String> = arr
+                            .iter()
+                            .map(|v| match v {
+                                Value::String(s) => s.clone(),
+                                Value::Null => String::new(),
+                                other => other.to_string(),
+                            })
+                            .collect();
+                        sheet.rows.push(parsed);
+                        added += 1;
+                    }
+                }
+                log.push(format!("appended {added} row(s) to '{}'", sheet.name));
+            }
+            "insert_row" => {
+                let idx = op.get("row_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let sheet = find_sheet_mut(wb, sheet_name)?;
+                let col_count = sheet.rows.iter().map(|r| r.len()).max().unwrap_or(1);
+                let row: Vec<String> = op
+                    .get("values")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|v| v.as_str().map(ToString::to_string).unwrap_or_else(|| v.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| vec![String::new(); col_count]);
+                let clamped = idx.min(sheet.rows.len());
+                sheet.rows.insert(clamped, row);
+                log.push(format!("inserted row at {clamped} in '{}'", sheet.name));
+            }
+            "delete_row" => {
+                let idx = op
+                    .get("row_index")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| CoreError::Tool("delete_row requires 'row_index'".into()))?
+                    as usize;
+                let sheet = find_sheet_mut(wb, sheet_name)?;
+                if idx < sheet.rows.len() && sheet.rows.len() > 1 {
+                    sheet.rows.remove(idx);
+                    log.push(format!("deleted row {idx} in '{}'", sheet.name));
+                }
+            }
+            "insert_col" => {
+                let sheet = find_sheet_mut(wb, sheet_name)?;
+                let max_c = sheet.rows.iter().map(|r| r.len()).max().unwrap_or(0);
+                let idx = op
+                    .get("col_index")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| (v as usize).min(max_c))
+                    .unwrap_or(max_c);
+                let header = op.get("header").and_then(|v| v.as_str()).unwrap_or("");
+                let col_vals: Option<Vec<String>> = op.get("values").and_then(|v| v.as_array()).map(|a| {
+                    a.iter()
+                        .map(|v| match v {
+                            Value::String(s) => s.clone(),
+                            Value::Null => String::new(),
+                            other => other.to_string(),
+                        })
+                        .collect()
+                });
+                for (ri, row) in sheet.rows.iter_mut().enumerate() {
+                    while row.len() < idx {
+                        row.push(String::new());
+                    }
+                    let val = if let Some(ref vals) = col_vals {
+                        vals.get(ri).cloned().unwrap_or_default()
+                    } else if ri == 0 {
+                        header.to_string()
+                    } else {
+                        String::new()
+                    };
+                    row.insert(idx, val);
+                }
+                log.push(format!("inserted column {} in '{}'", col_index_to_letters(idx), sheet.name));
+            }
+            "delete_col" => {
+                let idx = op
+                    .get("col_index")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| CoreError::Tool("delete_col requires 'col_index'".into()))?
+                    as usize;
+                let sheet = find_sheet_mut(wb, sheet_name)?;
+                for row in &mut sheet.rows {
+                    if idx < row.len() {
+                        row.remove(idx);
+                    }
+                }
+                log.push(format!("deleted column {} in '{}'", col_index_to_letters(idx), sheet.name));
+            }
+            "add_sheet" => {
+                let name = op
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("NewSheet")
+                    .to_string();
+                let rows: Vec<Vec<String>> = op
+                    .get("rows")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|r| r.as_array())
+                            .map(|r| {
+                                r.iter()
+                                    .map(|v| match v {
+                                        Value::String(s) => s.clone(),
+                                        Value::Null => String::new(),
+                                        other => other.to_string(),
+                                    })
+                                    .collect()
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_else(|| vec![vec!["项目".into(), "数值".into()]]);
+                wb.sheets.push(SheetModel {
+                    name: name.clone(),
+                    rows,
+                    freeze_header: true,
+                    ..SheetModel::default()
+                });
+                log.push(format!("added sheet '{name}'"));
+            }
+            "rename_sheet" => {
+                let new_name = op
+                    .get("new_name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| CoreError::Tool("rename_sheet requires 'new_name'".into()))?;
+                let sheet = find_sheet_mut(wb, sheet_name)?;
+                let old = sheet.name.clone();
+                sheet.name = new_name.to_string();
+                log.push(format!("renamed sheet '{old}' -> '{new_name}'"));
+            }
+            "delete_sheet" => {
+                if wb.sheets.len() > 1
+                    && let Some(name) = sheet_name
+                    && let Some(pos) = wb
+                        .sheets
+                        .iter()
+                        .position(|s| s.name.eq_ignore_ascii_case(name))
+                {
+                    wb.sheets.remove(pos);
+                    log.push(format!("deleted sheet '{name}'"));
+                }
+            }
+            "format_cells" => {
+                let range = op
+                    .get("range")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| CoreError::Tool("format_cells requires 'range' (e.g. 'B2:D10')".into()))?;
+                let style_val = op
+                    .get("style")
+                    .ok_or_else(|| CoreError::Tool("format_cells requires 'style'".into()))?;
+                let style: SheetCellStyle = serde_json::from_value(style_val.clone())?;
+                let sheet = find_sheet_mut(wb, sheet_name)?;
+                let coords = expand_a1_range(range);
+                for (r, c) in &coords {
+                    let key = format!("{}{}", col_index_to_letters(*c), r + 1);
+                    let entry = sheet.styles.entry(key).or_default();
+                    if style.bold.is_some() {
+                        entry.bold = style.bold;
+                    }
+                    if style.italic.is_some() {
+                        entry.italic = style.italic;
+                    }
+                    if style.align.is_some() {
+                        entry.align = style.align.clone();
+                    }
+                    if style.bg.is_some() {
+                        entry.bg = style.bg.clone();
+                    }
+                    if style.fg.is_some() {
+                        entry.fg = style.fg.clone();
+                    }
+                    if style.num_fmt.is_some() {
+                        entry.num_fmt = style.num_fmt.clone();
+                    }
+                }
+                log.push(format!("formatted {} cell(s) in '{}'", coords.len(), sheet.name));
+            }
+            "sort_sheet" => {
+                let col_idx = op.get("col_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let asc = op.get("ascending").and_then(|v| v.as_bool()).unwrap_or(true);
+                let has_header = op.get("has_header").and_then(|v| v.as_bool()).unwrap_or(true);
+                let sheet = find_sheet_mut(wb, sheet_name)?;
+                let start = usize::from(has_header);
+                if sheet.rows.len() > start + 1 {
+                    let slice = &mut sheet.rows[start..];
+                    slice.sort_by(|a, b| {
+                        let va = a.get(col_idx).map(String::as_str).unwrap_or("").trim();
+                        let vb = b.get(col_idx).map(String::as_str).unwrap_or("").trim();
+                        let ord = match (va.parse::<f64>(), vb.parse::<f64>()) {
+                            (Ok(na), Ok(nb)) if na.is_finite() && nb.is_finite() => {
+                                na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
+                            }
+                            _ => va.cmp(vb),
+                        };
+                        if asc { ord } else { ord.reverse() }
+                    });
+                    log.push(format!(
+                        "sorted '{}' by col {} ({})",
+                        sheet.name,
+                        col_index_to_letters(col_idx),
+                        if asc { "asc" } else { "desc" }
+                    ));
+                }
+            }
+            "set_chart" => {
+                let sheet = find_sheet_mut(wb, sheet_name)?;
+                if op.get("chart").is_none_or(|v| v.is_null()) {
+                    sheet.chart = None;
+                    log.push(format!("cleared chart on '{}'", sheet.name));
+                } else {
+                    let chart: SheetChartSpec =
+                        serde_json::from_value(op.get("chart").unwrap().clone())?;
+                    log.push(format!("set {} chart '{}' on '{}'", chart.kind, chart.title, sheet.name));
+                    sheet.chart = Some(chart);
+                }
+            }
+            "set_freeze_header" => {
+                let freeze = op.get("freeze_header").and_then(|v| v.as_bool()).unwrap_or(true);
+                let sheet = find_sheet_mut(wb, sheet_name)?;
+                sheet.freeze_header = freeze;
+                log.push(format!("set freeze_header={freeze} on '{}'", sheet.name));
+            }
+            other => {
+                return Err(CoreError::Tool(format!("unknown xlsx edit op '{other}'")));
+            }
+        }
+    }
+    Ok(log)
 }
 
 // ==================== POWERPOINT (.pptx) ====================
@@ -1232,25 +2505,55 @@ pub fn office_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "office_create_docx".into(),
-            description: "Create or update a native Microsoft Word (.docx) document and display it live in the right-side Office Workbench.".into(),
+            description: "Create or overwrite a native Microsoft Word (.docx) document with rich blocks (headings, formatted paragraphs with **bold**/*italic*/`code`, bullet & numbered lists, callout boxes, quotes, code blocks, styled tables, dividers, author/date/header/footer) and display it live in the right-side Word Studio. Prefer `office_docx_edit` when modifying an existing document collaboratively with the user.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string", "description": "Filename e.g. report.docx" },
                     "title": { "type": "string" },
                     "subtitle": { "type": "string" },
+                    "author": { "type": "string" },
+                    "date": { "type": "string" },
+                    "header": { "type": "string" },
+                    "footer": { "type": "string" },
                     "blocks": {
                         "type": "array",
                         "items": { "type": "object" },
-                        "description": "Array of blocks: {type:'heading',level:1,text:'...'} | {type:'paragraph',text:'...'} | {type:'bullet_list',items:[...]} | {type:'table',headers:[...],rows:[[...]]}"
+                        "description": "Blocks: {type:'heading',level:1|2|3,text} | {type:'paragraph',text,align?:'left'|'center'|'right'} | {type:'bullet_list',items:[...]} | {type:'numbered_list',items:[...]} | {type:'callout',tone?:'info'|'tip'|'warn'|'note',title?,text} | {type:'quote',text,attribution?} | {type:'code_block',language?,code} | {type:'table',headers:[...],rows:[[...]]} | {type:'divider'}"
                     }
                 },
                 "required": ["filename", "title", "blocks"]
             }),
         },
         ToolDefinition {
+            name: "office_docx_read".into(),
+            description: "Read the current session's live Word (.docx) document (including any manual edits the user just made in Word Studio) with 0-based block indexes so you can perform surgical co-editing via `office_docx_edit`.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "artifact_id": { "type": "string", "description": "Optional specific docx artifact id; defaults to the latest Word document in this session" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "office_docx_edit".into(),
+            description: "Collaboratively edit an existing Word (.docx) document in-place without clobbering untouched sections. Supports batch operations: update_meta, update_block, insert_block, append_block, delete_block, move_block, replace_text. Immediately updates both the .docx file and the live Word Studio.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "artifact_id": { "type": "string", "description": "Optional specific docx artifact id; defaults to the latest Word document in this session" },
+                    "operations": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Array of ops: {op:'update_meta',title?,subtitle?,author?,date?,header?,footer?} | {op:'update_block',index,block} | {op:'insert_block',index,block} | {op:'append_block',block} | {op:'delete_block',index} | {op:'move_block',from_index,to_index} | {op:'replace_text',find,replace,block_index?}"
+                    }
+                },
+                "required": ["operations"]
+            }),
+        },
+        ToolDefinition {
             name: "office_create_xlsx".into(),
-            description: "Create or update a native Microsoft Excel (.xlsx) spreadsheet with formulas and display it live in the right-side Office Workbench.".into(),
+            description: "Create or overwrite a native Microsoft Excel (.xlsx) workbook with multi-sheet data, formulas (SUM/AVERAGE/IF/IFERROR/SUMIF/COUNTIF/VLOOKUP/ROUND/MEDIAN/etc.), cell styles & number formats, freeze header, and native charts. Prefer `office_xlsx_edit` when modifying an existing workbook collaboratively with the user.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1265,13 +2568,55 @@ pub fn office_tool_definitions() -> Vec<ToolDefinition> {
                                 "rows": {
                                     "type": "array",
                                     "items": { "type": "array", "items": { "type": "string" } }
-                                }
+                                },
+                                "freeze_header": { "type": "boolean" },
+                                "styles": { "type": "object", "description": "Map of A1 key (e.g. 'B2') to {bold?,italic?,align?,bg?,fg?,num_fmt?:'currency_cny'|'currency_usd'|'percent'|'number'|'integer'|'date'}" },
+                                "chart": { "type": "object", "description": "Optional chart: {kind:'bar'|'line'|'pie',title,label_col,value_cols:[1,2]}" }
                             },
                             "required": ["name", "rows"]
                         }
                     }
                 },
                 "required": ["filename", "title", "sheets"]
+            }),
+        },
+        ToolDefinition {
+            name: "office_xlsx_read".into(),
+            description: "Read the current session's live Excel (.xlsx) workbook (including any manual edits the user just made in Excel Studio) with sheet names, A1-addressed cells, formulas, styles count, and chart config so you can perform surgical co-editing via `office_xlsx_edit`.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "artifact_id": { "type": "string", "description": "Optional specific xlsx artifact id; defaults to the latest Excel workbook in this session" },
+                    "sheet": { "type": "string", "description": "Optional sheet name to filter" },
+                    "start_row": { "type": "integer", "minimum": 0, "description": "0-based start row (default 0)" },
+                    "max_rows": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Max rows to return (default 80)" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "office_xlsx_edit".into(),
+            description: "Collaboratively edit an existing Excel (.xlsx) workbook in-place without clobbering user edits. Supports batch operations: update_title, set_cells, set_range, append_rows, insert_row, delete_row, insert_col, delete_col, add_sheet, rename_sheet, delete_sheet, format_cells, sort_sheet, set_chart, set_freeze_header. Immediately writes the .xlsx and updates live Excel Studio.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "artifact_id": { "type": "string", "description": "Optional specific xlsx artifact id; defaults to the latest Excel workbook in this session" },
+                    "operations": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Array of ops: {op:'set_cells',sheet?,cells:{'B2':'1200','E2':'=SUM(B2:D2)'}} | {op:'set_range',sheet?,start_cell:'A2',values:[[...]]} | {op:'append_rows',sheet?,rows:[[...]]} | {op:'insert_row'|'delete_row',sheet?,row_index,values?} | {op:'insert_col'|'delete_col',sheet?,col_index,header?,values?} | {op:'add_sheet',name,rows?} | {op:'rename_sheet',sheet?,new_name} | {op:'delete_sheet',sheet} | {op:'format_cells',sheet?,range:'B2:E10',style:{bold?,italic?,align?,bg?,fg?,num_fmt?}} | {op:'sort_sheet',sheet?,col_index,ascending?,has_header?} | {op:'set_chart',sheet?,chart:{kind:'bar'|'line'|'pie',title,label_col,value_cols:[1]}} | {op:'set_freeze_header',sheet?,freeze_header:true}"
+                    }
+                },
+                "required": ["operations"]
+            }),
+        },
+        ToolDefinition {
+            name: "office_ppt_read".into(),
+            description: "Read the current session's live PowerPoint (.pptx) presentation deck (including any manual edits the user just made in Slides Studio) with 1-based slide numbers, titles, subtitles, bullets, notes, and SVG status.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "artifact_id": { "type": "string", "description": "Optional specific pptx artifact id; defaults to the latest deck in this session" }
+                }
             }),
         },
         ToolDefinition {
@@ -1372,8 +2717,10 @@ mod tests {
                 },
                 DocBlock::Paragraph {
                     text: "Revenue grew 42% YoY.".into(),
+                    align: None,
                 },
             ],
+            ..DocxModel::default()
         };
         write_docx(&docx_path, &doc).unwrap();
         let read_back = read_docx(&docx_path).unwrap();
@@ -1389,6 +2736,7 @@ mod tests {
                     vec!["Q1".into(), "120".into()],
                     vec!["Q2".into(), "180".into()],
                 ],
+                ..SheetModel::default()
             }],
         };
         write_xlsx(&xlsx_path, &wb).unwrap();
@@ -1488,6 +2836,7 @@ mod tests {
                 },
                 DocBlock::Paragraph {
                     text: format!("正文内容包含特殊字符: {special} 以及中文段落。"),
+                    align: None,
                 },
                 DocBlock::BulletList {
                     items: vec![
@@ -1504,6 +2853,7 @@ mod tests {
                     ],
                 },
             ],
+            ..DocxModel::default()
         };
 
         write_docx(&path, &doc).unwrap();
@@ -1525,31 +2875,85 @@ mod tests {
         let read_back = read_docx(&path).unwrap();
         assert_eq!(read_back.title, format!("年度战略报告 — {special}"));
 
-        let all_texts: Vec<&str> = read_back
-            .blocks
-            .iter()
-            .filter_map(|b| match b {
-                DocBlock::Paragraph { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
+        // Structured round-trip now preserves Headings, BulletList, and Table!
+        assert!(read_back.blocks.iter().any(|b| matches!(b, DocBlock::Heading { level: 1, text } if text == "第一章: 核心目标 <H1>")));
+        assert!(read_back.blocks.iter().any(|b| matches!(b, DocBlock::Heading { level: 2, text } if text == "1.1 市场与增长 & 留存")));
+        assert!(read_back.blocks.iter().any(|b| matches!(b, DocBlock::Heading { level: 3, text } if text == "1.1.1 细分指标 'ARR'")));
+        assert!(read_back.blocks.iter().any(|b| matches!(b, DocBlock::Paragraph { text, .. } if text.contains(special) && text.contains("中文段落"))));
+        assert!(read_back.blocks.iter().any(|b| matches!(b, DocBlock::BulletList { items } if items.len() == 3 && items[0].contains("条目一: A & B"))));
+        assert!(read_back.blocks.iter().any(|b| matches!(b, DocBlock::Table { headers, rows } if headers.len() == 2 && rows.len() == 2 && rows[1][1].contains(r#"99% ("S"级)"#))));
 
-        assert!(all_texts.contains(&"副标题: Q1 & Q2 <规划>"));
-        assert!(all_texts.contains(&"第一章: 核心目标 <H1>"));
-        assert!(all_texts.contains(&"1.1 市场与增长 & 留存"));
-        assert!(all_texts.contains(&"1.1.1 细分指标 'ARR'"));
-        assert!(all_texts
-            .iter()
-            .any(|t| t.contains(special) && t.contains("中文段落")));
-        assert!(all_texts.iter().any(|t| t.contains("条目一: A & B")));
-        assert!(all_texts.iter().any(|t| t.contains("x < y && y > z")));
-        assert!(all_texts
-            .iter()
-            .any(|t| t.contains(r#""双引号" 与 '单引号'"#)));
-        assert!(all_texts.contains(&"指标 & 名称"));
-        assert!(all_texts.contains(&"目标 <2026>"));
-        assert!(all_texts.contains(&"> 45%"));
-        assert!(all_texts.contains(&r#"99% ("S"级)"#));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn docx_and_xlsx_collaborative_edit_ops_and_rich_exports_work() {
+        let dir = make_temp_dir("office_coedit");
+
+        // 1. Word collaborative edit ops + rich OOXML blocks + HTML/MD export
+        let mut doc = DocxModel {
+            title: "项目复盘".into(),
+            subtitle: Some("初稿".into()),
+            blocks: vec![
+                DocBlock::Heading { level: 1, text: "背景".into() },
+                DocBlock::Paragraph { text: "这是一段包含 **重点** 和 `cargo test` 的正文。".into(), align: None },
+            ],
+            ..DocxModel::default()
+        };
+        let doc_ops = vec![
+            json!({"op": "update_meta", "author": "董喆", "date": "2026-12-11", "footer": "Orrery Office"}),
+            json!({"op": "append_block", "block": {"type": "callout", "tone": "tip", "title": "核心结论", "text": "效率提升 **3倍**"}}),
+            json!({"op": "append_block", "block": {"type": "numbered_list", "items": ["步骤一", "步骤二"]}}),
+            json!({"op": "append_block", "block": {"type": "code_block", "language": "rust", "code": "fn main() {}"}}),
+            json!({"op": "append_block", "block": {"type": "divider"}}),
+            json!({"op": "replace_text", "find": "正文", "replace": "核心内容"}),
+        ];
+        let log = apply_docx_edit_ops(&mut doc, &doc_ops).unwrap();
+        assert_eq!(log.len(), 6);
+        assert_eq!(doc.author.as_deref(), Some("董喆"));
+        assert_eq!(doc.blocks.len(), 6);
+        let docx_path = dir.join("coedit.docx");
+        write_docx(&docx_path, &doc).unwrap();
+        let doc_xml = read_zip_entry(&docx_path, "word/document.xml");
+        assert_valid_xml("coedit word/document.xml", &doc_xml);
+        assert!(doc_xml.contains("<w:b/>"));
+        let md = export_docx_markdown(&doc);
+        assert!(md.contains("# 项目复盘") && md.contains("1. 步骤一") && md.contains("```rust"));
+        let html = export_docx_html(&doc);
+        assert!(html.contains("<strong>重点</strong>") && html.contains("核心结论"));
+
+        // 2. Excel collaborative edit ops + styles + sort + native chart
+        let mut wb = WorkbookModel {
+            title: "季度营收".into(),
+            sheets: vec![SheetModel {
+                name: "营收".into(),
+                rows: vec![
+                    vec!["区域".into(), "Q1".into(), "Q2".into()],
+                    vec!["华东".into(), "300".into(), "420".into()],
+                    vec!["华北".into(), "180".into(), "260".into()],
+                ],
+                freeze_header: true,
+                ..SheetModel::default()
+            }],
+        };
+        let xlsx_ops = vec![
+            json!({"op": "insert_col", "sheet": "营收", "col_index": 3, "header": "合计", "values": ["合计", "=SUM(B2:C2)", "=SUM(B3:C3)"]}),
+            json!({"op": "append_rows", "sheet": "营收", "rows": [["华南", "250", "310", "=SUM(B4:C4)"]]}),
+            json!({"op": "sort_sheet", "sheet": "营收", "col_index": 1, "ascending": false, "has_header": true}),
+            json!({"op": "format_cells", "sheet": "营收", "range": "B2:D4", "style": {"num_fmt": "currency_cny", "align": "right"}}),
+            json!({"op": "set_chart", "sheet": "营收", "chart": {"kind": "bar", "title": "各区域营收", "label_col": 0, "value_cols": [1, 2]}}),
+        ];
+        let xlog = apply_xlsx_edit_ops(&mut wb, &xlsx_ops).unwrap();
+        assert_eq!(xlog.len(), 5);
+        assert_eq!(wb.sheets[0].rows[1][0], "华东");
+        assert_eq!(wb.sheets[0].rows[2][0], "华南");
+        assert_eq!(wb.sheets[0].rows[3][0], "华北");
+        assert_eq!(wb.sheets[0].styles.get("B2").and_then(|s| s.num_fmt.as_deref()), Some("currency_cny"));
+        let xlsx_path = dir.join("coedit.xlsx");
+        write_xlsx(&xlsx_path, &wb).unwrap();
+        let back = read_xlsx(&xlsx_path).unwrap();
+        assert_eq!(back.sheets[0].rows.len(), 4);
+        assert_eq!(back.sheets[0].rows[0], vec!["区域", "Q1", "Q2", "合计"]);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1571,6 +2975,7 @@ mod tests {
                         vec!["基础设施".into(), "450".into(), "NaN".into()],
                         vec!["总计".into(), "=SUM(B2:B4)".into(), "=".into()],
                     ],
+                    ..SheetModel::default()
                 },
                 SheetModel {
                     name: "Summary:Q1/Q2*[]?".into(),
@@ -1579,6 +2984,7 @@ mod tests {
                         vec!["Avg".into(), "=AVERAGE(季度预算!B2:B4)".into()],
                         vec!["Status".into(), "inf".into()],
                     ],
+                    ..SheetModel::default()
                 },
             ],
         };
@@ -1809,7 +3215,12 @@ mod tests {
             names,
             vec![
                 "office_create_docx",
+                "office_docx_read",
+                "office_docx_edit",
                 "office_create_xlsx",
+                "office_xlsx_read",
+                "office_xlsx_edit",
+                "office_ppt_read",
                 "office_create_pptx",
                 "office_create_pptx_from_svgs",
                 "office_ppt_upsert_slide",

@@ -1,10 +1,14 @@
 use chrono::{Timelike, Utc};
+use cr_acp::{
+    discover_acp_harnesses, pick_allow_option, pick_reject_option, AcpError, AcpEvent,
+    AcpPermissionDecision, AcpPermissionHandler, AcpPromptContent, AcpSessionPool,
+};
 use cr_browser::{browser_tool_definitions, BrowserController, BrowserPageSnapshot};
 use cr_computer_use::{computer_use_tool_definitions, ComputerActionInput, MacComputerUse};
 use cr_core::{
     default_model_catalog, normalize_daily_hhmm, AgentEvent, AppSettings, Artifact, ArtifactKind,
-    ChecklistItem, ContentBlock, DailyScheduleItem, FileCheckpoint, Message, ProviderKind, Result,
-    Role, Session, SessionMode, ToolDefinition,
+    ChecklistItem, ContentBlock, CoreError, DailyScheduleItem, FileCheckpoint, Message,
+    ProviderKind, Result, Role, Session, SessionMode, ToolDefinition,
 };
 use cr_cowork::{
     compute_unified_diff, cowork_tool_definitions, inspect_command_policy, is_risky_shell_command,
@@ -21,7 +25,8 @@ use cr_harness::{
 use cr_mcp::{discover_all_mcp_tools, invoke_mcp_tool, mcp_tools_to_definitions};
 use cr_memory::{memory_tool_definitions, MemoryStore};
 use cr_office::{
-    export_presentation_pptx, inspect_slide_layout, office_tool_definitions, read_pptx,
+    apply_docx_edit_ops, apply_xlsx_edit_ops, export_presentation_pptx, format_docx_summary,
+    format_xlsx_summary, inspect_slide_layout, office_tool_definitions, read_pptx,
     upsert_slide_in_deck, write_docx, write_pptx, write_pptx_from_svgs, write_xlsx, DocxModel,
     PresentationModel, SlideModel, WorkbookModel,
 };
@@ -95,6 +100,7 @@ pub struct AgentContext {
     pub computer_use: MacComputerUse,
     pub inbox: SessionInbox,
     pub trajectory: TrajectoryStore,
+    pub acp_pool: Arc<AcpSessionPool>,
     pub cancel_handle: Arc<CancelHandle>,
     pub pending_approvals: ApprovalMap,
     pub auto_approve_sessions: Arc<Mutex<HashSet<String>>>,
@@ -395,8 +401,9 @@ Respond naturally, warmly, and concisely in the user's language. Match the lengt
 
 Use tools seamlessly on demand whenever the task calls for action:
 - Interactive UI, React/HTML/SVG/Mermaid diagrams, or live code previews: proactively create or update an artifact with `artifact_upsert` (or `whiteboard_update` for freeform canvases).
-- Presentations (.pptx): use the Live Incremental PPT Harness—build and edit page-by-page with `office_ppt_upsert_slide` so the user watches slides render live in Slides Studio, and run `office_ppt_inspect_slide` to self-verify layout, contrast, bounds, and overflow before finishing.
-- Word & Excel files: create `.docx` with `office_create_docx` and `.xlsx` with `office_create_xlsx`.
+- Multi-artboard visual designs (小红书 3:4 配图组图, poster series, social media carousels, cover sets, infographics, or multi-screen UI flows): use `design_canvas_upsert` to create a live Figma-style Orrery Design infinite canvas in the right workbench (and use `design_artboard_patch` for incremental edits to individual artboards so untouched artboards stay intact). When showcasing a user's GitHub project or local app, fetch real README screenshots/images and embed them directly in the artboards.
+- Presentations (.pptx): use the Live Incremental PPT Harness—inspect user edits with `office_ppt_read`, build and edit page-by-page with `office_ppt_upsert_slide` so the user watches slides render live in Slides Studio, and run `office_ppt_inspect_slide` to self-verify layout, contrast, bounds, and overflow before finishing.
+- Word & Excel collaborative editing: create new files with `office_create_docx` (supports headings, **bold**/*italic*/`code`, bullet/numbered lists, callouts, quotes, code blocks, tables, dividers) and `office_create_xlsx` (supports formulas, styles, number formats, freeze header, and charts). When modifying an existing Word/Excel document collaboratively with the user, ALWAYS read the latest user-edited state first with `office_docx_read` / `office_xlsx_read` and apply surgical updates with `office_docx_edit` / `office_xlsx_edit` instead of overwriting the whole file.
 - Local workspace & coding tasks: inspect and edit files or run commands with `workspace_*` tools (and track multi-step work with `update_checklist`).
 - Web research, live web building & browser verification: use `web_search`, `browser_open` (accepts http/https URLs AND local HTML file paths), and `browser_interact` (`inspect`/`snapshot`, `diff_snapshot`, `click`, `fill`, `type`, `press_key`, `wait_for`, `scroll`, `eval`, `screenshot` with optional `annotate: true`, and `batch`). Elements returned by `inspect`/`snapshot` have stable `@e1`, `@e2`... refs (`ref_id`) across Shadow DOM and same-origin iframes. For web terminals (`xterm.js` / OrbitTerm), `contenteditable`, or React/Vue inputs, prefer `type` (with `press_enter: true` to submit) or `press_key` (`Enter`, `Tab`, `Escape`, `Control+c`, etc.). When building or editing web pages/apps, proactively open the live page in the built-in browser and run `browser_interact` (`inspect` + `click`/`fill`/`type` + `screenshot`) to verify visual layout, zero JS errors, and interactive correctness before finishing.
 - Long-term preferences or facts worth remembering across sessions: store with `memory_save`.
@@ -1475,6 +1482,525 @@ async fn run_agent_turn_inner(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_acp_single_turn(
+    ctx: &AgentContext,
+    session: &Session,
+    settings: &AppSettings,
+    harness_id: &str,
+    message_id: &str,
+    user_text: &str,
+    attachments: &[(String, String)],
+    turn: u32,
+    last_step: &mut u32,
+) -> Result<&'static str> {
+    let session_id = session.id.as_str();
+    let harnesses = discover_acp_harnesses(&settings.acp_harnesses);
+    let descriptor = harnesses
+        .into_iter()
+        .find(|h| h.id == harness_id)
+        .ok_or_else(|| {
+            CoreError::Provider(format!(
+                "未找到 ACP Harness `{harness_id}`，请在「设置 → ACP Harness」中检查配置。"
+            ))
+        })?;
+
+    if !descriptor.available {
+        let hint = descriptor
+            .install_hint
+            .as_deref()
+            .unwrap_or("请确认该 CLI 已安装并位于 PATH 中");
+        return Err(CoreError::Provider(format!(
+            "ACP Harness `{}` 的可执行文件 `{}` 未找到。安装提示：{hint}",
+            descriptor.name, descriptor.command
+        )));
+    }
+
+    let workspace_path = session
+        .workspace_dir
+        .as_deref()
+        .filter(|w| !w.trim().is_empty())
+        .or_else(|| {
+            settings
+                .default_workspace
+                .as_deref()
+                .filter(|w| !w.trim().is_empty())
+        })
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")));
+    let _ = std::fs::create_dir_all(&workspace_path);
+
+    let skip_perm = is_personal_skip_permissions(ctx, session_id)
+        || !settings.cowork_require_approval
+        || descriptor.auto_approve
+        || ctx
+            .auto_approve_sessions
+            .lock()
+            .map(|s| s.contains(session_id))
+            .unwrap_or(false);
+
+    // Build interactive permission callback wired into Orrery's existing ApprovalRequired UI
+    let app_perm = ctx.app.clone();
+    let pending_perm = ctx.pending_approvals.clone();
+    let auto_sessions_perm = ctx.auto_approve_sessions.clone();
+    let cancel_perm = ctx.cancel_handle.clone();
+    let sid_perm = session_id.to_string();
+
+    let permission_handler: AcpPermissionHandler = Arc::new(move |req| {
+        let app = app_perm.clone();
+        let pending = pending_perm.clone();
+        let auto_sessions = auto_sessions_perm.clone();
+        let cancel = cancel_perm.clone();
+        let sid = sid_perm.clone();
+        Box::pin(async move {
+            if auto_sessions
+                .lock()
+                .map(|s| s.contains(&sid))
+                .unwrap_or(false)
+            {
+                if let Some(opt) = pick_allow_option(&req.options) {
+                    return AcpPermissionDecision::Selected(opt);
+                }
+            }
+
+            let approval_id = Uuid::new_v4().to_string();
+            let (tx, rx) = oneshot::channel::<ApprovalDecision>();
+            if let Ok(mut map) = pending.lock() {
+                map.insert(approval_id.clone(), tx);
+            }
+
+            emit_event(
+                &app,
+                AgentEvent::ApprovalRequired {
+                    approval_id: approval_id.clone(),
+                    session_id: sid.clone(),
+                    tool_name: req.tool_name.clone(),
+                    summary: req.summary.clone(),
+                    details: req.details.clone(),
+                    diff: None,
+                },
+            );
+
+            let decision = tokio::select! {
+                res = rx => res.unwrap_or(ApprovalDecision::Deny),
+                _ = cancel.cancelled() => ApprovalDecision::Deny,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => ApprovalDecision::Deny,
+            };
+
+            if let Ok(mut map) = pending.lock() {
+                map.remove(&approval_id);
+            }
+
+            match decision {
+                ApprovalDecision::ApproveOnce => pick_allow_option(&req.options)
+                    .map(AcpPermissionDecision::Selected)
+                    .unwrap_or(AcpPermissionDecision::Cancelled),
+                ApprovalDecision::ApproveSession => {
+                    if let Ok(mut set) = auto_sessions.lock() {
+                        set.insert(sid);
+                    }
+                    pick_allow_option(&req.options)
+                        .map(AcpPermissionDecision::Selected)
+                        .unwrap_or(AcpPermissionDecision::Cancelled)
+                }
+                ApprovalDecision::Deny => pick_reject_option(&req.options)
+                    .map(AcpPermissionDecision::Selected)
+                    .unwrap_or(AcpPermissionDecision::Cancelled),
+            }
+        })
+    });
+
+    *last_step = 1;
+    emit_event(
+        &ctx.app,
+        AgentEvent::HarnessStatus {
+            session_id: session_id.to_string(),
+            turn,
+            step: 1,
+            kind: "acp_connect".into(),
+            summary: format!("正在连接 ACP Harness：{}…", descriptor.name),
+        },
+    );
+
+    let managed = ctx
+        .acp_pool
+        .get_or_spawn(
+            session_id,
+            &descriptor,
+            &workspace_path,
+            skip_perm,
+            Some(permission_handler),
+        )
+        .await
+        .map_err(|e| CoreError::Provider(format!("ACP 启动失败（{}）：{e}", descriptor.name)))?;
+
+    emit_event(
+        &ctx.app,
+        AgentEvent::HarnessStatus {
+            session_id: session_id.to_string(),
+            turn,
+            step: 1,
+            kind: "acp_ready".into(),
+            summary: format!(
+                "ACP 已连接：{} v{}",
+                managed.init_info.server_name, managed.init_info.server_version
+            ),
+        },
+    );
+
+    // Serialize turns on the same ACP child session
+    let _turn_guard = managed.turn_lock.lock().await;
+
+    let mut prompt_items: Vec<AcpPromptContent> = Vec::new();
+    if !user_text.trim().is_empty() {
+        prompt_items.push(AcpPromptContent::Text(user_text.to_string()));
+    }
+    if managed.init_info.supports_images {
+        for (media_type, data_b64) in attachments {
+            if media_type.starts_with("image/") && !data_b64.is_empty() {
+                prompt_items.push(AcpPromptContent::Image {
+                    mime_type: media_type.clone(),
+                    data_base64: data_b64.clone(),
+                });
+            }
+        }
+    }
+    if prompt_items.is_empty() {
+        prompt_items.push(AcpPromptContent::Text(" ".into()));
+    }
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AcpEvent>();
+    let client_for_prompt = managed.client.clone();
+    let acp_sid = managed.acp_session_id.clone();
+
+    let mut prompt_fut = Box::pin(async move {
+        client_for_prompt
+            .prompt(&acp_sid, prompt_items, ev_tx)
+            .await
+    });
+
+    let mut thinking_buf = String::new();
+    let mut text_buf = String::new();
+    let mut tool_uses: Vec<(String, String, Value)> = Vec::new();
+    let mut tool_names_map: HashMap<String, String> = HashMap::new();
+    let mut tool_results: HashMap<String, (String, String, bool)> = HashMap::new();
+    let mut emitted_tool_results: HashSet<String> = HashSet::new();
+    let mut final_usage: Option<cr_core::TokenUsage> = None;
+    let mut cancelled = false;
+    let mut prompt_result: Option<std::result::Result<cr_acp::AcpPromptOutcome, AcpError>> = None;
+
+    let handle_acp_event = |ev: AcpEvent,
+                            thinking_buf: &mut String,
+                            text_buf: &mut String,
+                            tool_uses: &mut Vec<(String, String, Value)>,
+                            tool_names_map: &mut HashMap<String, String>,
+                            tool_results: &mut HashMap<String, (String, String, bool)>,
+                            emitted_tool_results: &mut HashSet<String>,
+                            final_usage: &mut Option<cr_core::TokenUsage>| {
+        match ev {
+            AcpEvent::ThoughtDelta(delta) => {
+                thinking_buf.push_str(&delta);
+                emit_event(
+                    &ctx.app,
+                    AgentEvent::ThinkingDelta {
+                        session_id: session_id.to_string(),
+                        message_id: message_id.to_string(),
+                        delta,
+                    },
+                );
+            }
+            AcpEvent::TextDelta(delta) => {
+                text_buf.push_str(&delta);
+                emit_event(
+                    &ctx.app,
+                    AgentEvent::TextDelta {
+                        session_id: session_id.to_string(),
+                        message_id: message_id.to_string(),
+                        delta,
+                    },
+                );
+            }
+            AcpEvent::ToolCallStart {
+                id, name, input, ..
+            } => {
+                tool_names_map.insert(id.clone(), name.clone());
+                tool_uses.push((id.clone(), name.clone(), input.clone()));
+                emit_event(
+                    &ctx.app,
+                    AgentEvent::ToolCallStart {
+                        session_id: session_id.to_string(),
+                        message_id: message_id.to_string(),
+                        tool_use_id: id,
+                        name,
+                        input,
+                    },
+                );
+            }
+            AcpEvent::ToolCallUpdate {
+                id,
+                name,
+                status,
+                output,
+                is_error,
+            } => {
+                let resolved_name = name
+                    .or_else(|| tool_names_map.get(&id).cloned())
+                    .unwrap_or_else(|| "acp_tool".into());
+                tool_names_map.insert(id.clone(), resolved_name.clone());
+                let is_terminal = matches!(
+                    status.as_deref(),
+                    Some("completed") | Some("done") | Some("failed") | Some("error") | Some("cancelled")
+                );
+                if let Some(ref out) = output {
+                    tool_results.insert(
+                        id.clone(),
+                        (resolved_name.clone(), out.clone(), is_error),
+                    );
+                } else if is_terminal && !tool_results.contains_key(&id) {
+                    tool_results.insert(
+                        id.clone(),
+                        (
+                            resolved_name.clone(),
+                            status.clone().unwrap_or_else(|| "completed".into()),
+                            is_error,
+                        ),
+                    );
+                }
+
+                if is_terminal && !emitted_tool_results.contains(&id) {
+                    emitted_tool_results.insert(id.clone());
+                    let out_text = tool_results
+                        .get(&id)
+                        .map(|(_, o, _)| o.clone())
+                        .unwrap_or_default();
+                    emit_event(
+                        &ctx.app,
+                        AgentEvent::ToolCallResult {
+                            session_id: session_id.to_string(),
+                            tool_use_id: id,
+                            name: resolved_name,
+                            output: out_text,
+                            is_error,
+                            image_base64: None,
+                        },
+                    );
+                }
+            }
+            AcpEvent::PlanUpdate(items) => {
+                emit_event(
+                    &ctx.app,
+                    AgentEvent::ChecklistUpdate {
+                        session_id: session_id.to_string(),
+                        items,
+                    },
+                );
+            }
+            AcpEvent::SessionTitle(new_title) => {
+                if is_default_session_title(&session.title)
+                    && let Ok(updated) = ctx.storage.update_session_meta(
+                        session_id,
+                        Some(&new_title),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                {
+                    emit_event(
+                        &ctx.app,
+                        AgentEvent::SessionTitleUpdated {
+                            session_id: session_id.to_string(),
+                            title: updated.title,
+                        },
+                    );
+                }
+            }
+            AcpEvent::Usage(u) => {
+                *final_usage = Some(u.clone());
+                emit_event(
+                    &ctx.app,
+                    AgentEvent::Usage {
+                        session_id: session_id.to_string(),
+                        message_id: message_id.to_string(),
+                        usage: u,
+                    },
+                );
+            }
+            AcpEvent::Status(summary) => {
+                emit_event(
+                    &ctx.app,
+                    AgentEvent::HarnessStatus {
+                        session_id: session_id.to_string(),
+                        turn,
+                        step: 1,
+                        kind: "acp_status".into(),
+                        summary,
+                    },
+                );
+            }
+        }
+    };
+
+    loop {
+        tokio::select! {
+            maybe_ev = ev_rx.recv() => {
+                if let Some(ev) = maybe_ev {
+                    handle_acp_event(
+                        ev,
+                        &mut thinking_buf,
+                        &mut text_buf,
+                        &mut tool_uses,
+                        &mut tool_names_map,
+                        &mut tool_results,
+                        &mut emitted_tool_results,
+                        &mut final_usage,
+                    );
+                }
+            }
+            res = &mut prompt_fut => {
+                prompt_result = Some(res);
+                break;
+            }
+            _ = ctx.cancel_handle.cancelled(), if !cancelled => {
+                cancelled = true;
+                let _ = managed.client.cancel(&managed.acp_session_id).await;
+                break;
+            }
+        }
+    }
+
+    // Drain any buffered events emitted right before completion
+    while let Ok(ev) = ev_rx.try_recv() {
+        handle_acp_event(
+            ev,
+            &mut thinking_buf,
+            &mut text_buf,
+            &mut tool_uses,
+            &mut tool_names_map,
+            &mut tool_results,
+            &mut emitted_tool_results,
+            &mut final_usage,
+        );
+    }
+
+    // Emit ToolCallResult for any tool calls that didn't emit a terminal update
+    for (tid, tname, _) in &tool_uses {
+        if !emitted_tool_results.contains(tid) {
+            let (out, is_err) = tool_results
+                .get(tid)
+                .map(|(_, o, e)| (o.clone(), *e))
+                .unwrap_or_else(|| ("completed".into(), false));
+            emit_event(
+                &ctx.app,
+                AgentEvent::ToolCallResult {
+                    session_id: session_id.to_string(),
+                    tool_use_id: tid.clone(),
+                    name: tname.clone(),
+                    output: out,
+                    is_error: is_err,
+                    image_base64: None,
+                },
+            );
+        }
+    }
+
+    let mut prompt_err: Option<AcpError> = None;
+    if let Some(res) = prompt_result {
+        match res {
+            Ok(outcome) => {
+                if let Some(u) = outcome.usage {
+                    final_usage = Some(u.clone());
+                    emit_event(
+                        &ctx.app,
+                        AgentEvent::Usage {
+                            session_id: session_id.to_string(),
+                            message_id: message_id.to_string(),
+                            usage: u,
+                        },
+                    );
+                }
+            }
+            Err(AcpError::Cancelled) => {
+                cancelled = true;
+            }
+            Err(e) => {
+                prompt_err = Some(e);
+            }
+        }
+    }
+
+    // Persist assistant message into SQLite so history, FTS search, and Jianguoyun sync work identically
+    let mut blocks: Vec<ContentBlock> = Vec::new();
+    if !thinking_buf.is_empty() {
+        blocks.push(ContentBlock::Thinking {
+            thinking: thinking_buf,
+            signature: None,
+        });
+    }
+    for (tid, tname, input) in &tool_uses {
+        blocks.push(ContentBlock::ToolUse {
+            id: tid.clone(),
+            name: tname.clone(),
+            input: input.clone(),
+            thought_signature: None,
+        });
+        if let Some((rname, out, is_err)) = tool_results.get(tid) {
+            blocks.push(ContentBlock::ToolResult {
+                tool_use_id: tid.clone(),
+                name: rname.clone(),
+                content: out.clone(),
+                is_error: *is_err,
+                image_base64: None,
+                image_media_type: None,
+            });
+        }
+    }
+    if !text_buf.is_empty() {
+        blocks.push(ContentBlock::Text { text: text_buf });
+    }
+
+    if !blocks.is_empty() {
+        let mut assistant_msg = Message::new(session_id, Role::Assistant, blocks);
+        assistant_msg.id = message_id.to_string();
+        assistant_msg.provider = Some(session.provider);
+        assistant_msg.model = Some(format!("acp:{}", descriptor.id));
+        assistant_msg.usage = final_usage.clone();
+        let _ = ctx.storage.save_message(&assistant_msg);
+    }
+
+    emit_event(
+        &ctx.app,
+        AgentEvent::MessageDone {
+            session_id: session_id.to_string(),
+            message_id: message_id.to_string(),
+        },
+    );
+
+    if let Some(err) = prompt_err {
+        return Err(CoreError::Provider(format!(
+            "ACP 执行出错（{}）：{err}",
+            descriptor.name
+        )));
+    }
+
+    let (tokens, cache_hit_pct) = final_usage
+        .as_ref()
+        .map(pet_usage_metrics)
+        .unwrap_or((0, 0));
+    let tool_name_refs: Vec<&str> = tool_uses.iter().map(|(_, n, _)| n.as_str()).collect();
+    record_pet_work_batch(
+        ctx,
+        tokens,
+        &tool_name_refs,
+        cache_hit_pct,
+        !cancelled,
+        session_id == "personal-companion",
+    );
+
+    Ok(if cancelled { "cancelled" } else { "completed" })
+}
+
 async fn run_single_turn(
     ctx: &AgentContext,
     session_id: &str,
@@ -1525,12 +2051,34 @@ async fn run_single_turn(
         );
     }
 
+    let raw_attachments_for_acp = attachments.clone();
     let saved_turn_user = save_user_input(&ctx.storage, session_id, &user_text, attachments)?;
     let turn_anchor_msg_id = saved_turn_user.map(|m| m.id).or_else(|| {
         find_current_turn_start(&existing_msgs)
             .and_then(|idx| existing_msgs.get(idx))
             .map(|m| m.id.clone())
     });
+
+    if let Some(harness_id) = session
+        .acp_harness_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+    {
+        return run_acp_single_turn(
+            ctx,
+            &session,
+            &settings,
+            &harness_id,
+            &initial_msg_id,
+            &user_text,
+            &raw_attachments_for_acp,
+            turn,
+            last_step,
+        )
+        .await;
+    }
 
     let workspace_path = session
         .workspace_dir
@@ -3030,6 +3578,201 @@ async fn execute_tool(
                 None,
             ))
         }
+        "office_docx_read" => {
+            let art_id = input.get("artifact_id").and_then(|v| v.as_str());
+            let art = resolve_session_office_artifact(
+                &ctx.storage,
+                session_id,
+                ArtifactKind::Docx,
+                art_id,
+            )?;
+            let model: DocxModel = serde_json::from_str(&art.content)
+                .map_err(|e| CoreError::Tool(format!("parse docx artifact failed: {e}")))?;
+            Ok((
+                format!(
+                    "Artifact ID: {} (v{}, file={})\n{}",
+                    art.id,
+                    art.version,
+                    art.file_path.as_deref().unwrap_or("none"),
+                    format_docx_summary(&model)
+                ),
+                None,
+            ))
+        }
+        "office_docx_edit" => {
+            let art_id = input.get("artifact_id").and_then(|v| v.as_str());
+            let ops = input
+                .get("operations")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    CoreError::Tool("office_docx_edit requires 'operations' array".into())
+                })?;
+            let mut art = resolve_session_office_artifact(
+                &ctx.storage,
+                session_id,
+                ArtifactKind::Docx,
+                art_id,
+            )?;
+            let mut model: DocxModel = serde_json::from_str(&art.content)
+                .map_err(|e| CoreError::Tool(format!("parse docx artifact failed: {e}")))?;
+            let changes = apply_docx_edit_ops(&mut model, ops)?;
+
+            let out_path = if let Some(fp) =
+                art.file_path.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                PathBuf::from(fp)
+            } else {
+                let p = cowork.resolve_path("document.docx")?;
+                art.file_path = Some(p.to_string_lossy().to_string());
+                p
+            };
+            write_docx(&out_path, &model)?;
+
+            art.title = model.title.clone();
+            art.content = serde_json::to_string_pretty(&model)?;
+            art.updated_at = Utc::now();
+            let saved = ctx.storage.upsert_artifact(&art)?;
+            emit_event(
+                &ctx.app,
+                AgentEvent::ArtifactUpsert {
+                    session_id: session_id.to_string(),
+                    artifact: saved.clone(),
+                },
+            );
+            Ok((
+                format!(
+                    "Updated Word document '{}' (v{}, id={}) and synced to '{}'. Applied {} op(s): {}",
+                    saved.title,
+                    saved.version,
+                    saved.id,
+                    out_path.display(),
+                    changes.len(),
+                    changes.join("; ")
+                ),
+                None,
+            ))
+        }
+        "office_xlsx_read" => {
+            let art_id = input.get("artifact_id").and_then(|v| v.as_str());
+            let sheet_filter = input.get("sheet").and_then(|v| v.as_str());
+            let start_row = input.get("start_row").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let max_rows = input
+                .get("max_rows")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(80)
+                .clamp(1, 200) as usize;
+            let art = resolve_session_office_artifact(
+                &ctx.storage,
+                session_id,
+                ArtifactKind::Xlsx,
+                art_id,
+            )?;
+            let model: WorkbookModel = serde_json::from_str(&art.content)
+                .map_err(|e| CoreError::Tool(format!("parse xlsx artifact failed: {e}")))?;
+            Ok((
+                format!(
+                    "Artifact ID: {} (v{}, file={})\n{}",
+                    art.id,
+                    art.version,
+                    art.file_path.as_deref().unwrap_or("none"),
+                    format_xlsx_summary(&model, sheet_filter, start_row, max_rows)
+                ),
+                None,
+            ))
+        }
+        "office_xlsx_edit" => {
+            let art_id = input.get("artifact_id").and_then(|v| v.as_str());
+            let ops = input
+                .get("operations")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    CoreError::Tool("office_xlsx_edit requires 'operations' array".into())
+                })?;
+            let mut art = resolve_session_office_artifact(
+                &ctx.storage,
+                session_id,
+                ArtifactKind::Xlsx,
+                art_id,
+            )?;
+            let mut model: WorkbookModel = serde_json::from_str(&art.content)
+                .map_err(|e| CoreError::Tool(format!("parse xlsx artifact failed: {e}")))?;
+            let changes = apply_xlsx_edit_ops(&mut model, ops)?;
+
+            let out_path = if let Some(fp) =
+                art.file_path.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                PathBuf::from(fp)
+            } else {
+                let p = cowork.resolve_path("workbook.xlsx")?;
+                art.file_path = Some(p.to_string_lossy().to_string());
+                p
+            };
+            write_xlsx(&out_path, &model)?;
+
+            art.title = model.title.clone();
+            art.content = serde_json::to_string_pretty(&model)?;
+            art.updated_at = Utc::now();
+            let saved = ctx.storage.upsert_artifact(&art)?;
+            emit_event(
+                &ctx.app,
+                AgentEvent::ArtifactUpsert {
+                    session_id: session_id.to_string(),
+                    artifact: saved.clone(),
+                },
+            );
+            Ok((
+                format!(
+                    "Updated Excel workbook '{}' (v{}, id={}) and synced to '{}'. Applied {} op(s): {}",
+                    saved.title,
+                    saved.version,
+                    saved.id,
+                    out_path.display(),
+                    changes.len(),
+                    changes.join("; ")
+                ),
+                None,
+            ))
+        }
+        "office_ppt_read" => {
+            let art_id = input.get("artifact_id").and_then(|v| v.as_str());
+            let art = resolve_session_office_artifact(
+                &ctx.storage,
+                session_id,
+                ArtifactKind::Pptx,
+                art_id,
+            )?;
+            let model: PresentationModel = serde_json::from_str(&art.content)
+                .map_err(|e| CoreError::Tool(format!("parse pptx artifact failed: {e}")))?;
+            let mut out = format!(
+                "Artifact ID: {} (v{}, file={})\nTitle: {} (theme_bg={}, theme_accent={})\nSlides ({}):\n",
+                art.id,
+                art.version,
+                art.file_path.as_deref().unwrap_or("none"),
+                model.title,
+                model.theme_bg,
+                model.theme_accent,
+                model.slides.len()
+            );
+            for (idx, s) in model.slides.iter().enumerate() {
+                let has_svg = model
+                    .svg_slides
+                    .as_ref()
+                    .and_then(|svgs| svgs.get(idx))
+                    .is_some_and(|svg| !svg.trim().is_empty());
+                out.push_str(&format!(
+                    "  [Slide {}] {} | subtitle={} | bullets={} | svg={}\n",
+                    idx + 1,
+                    s.title,
+                    s.subtitle.as_deref().unwrap_or(""),
+                    s.bullets.join(" ; "),
+                    has_svg
+                ));
+                if let Some(n) = s.notes.as_deref().filter(|t| !t.trim().is_empty()) {
+                    out.push_str(&format!("    Notes: {n}\n"));
+                }
+            }
+            Ok((out, None))
+        }
         "office_ppt_upsert_slide" => {
             let (saved, summary) =
                 ppt_upsert_slide_core(&ctx.storage, cowork, session_id, input)?;
@@ -3867,6 +4610,41 @@ async fn execute_tool(
             );
             Ok((serde_json::to_string_pretty(&report)?, None))
         }
+        "design_canvas_upsert" => {
+            let saved = design_canvas_upsert_core(&ctx.storage, session_id, input)?;
+            let board_count = count_design_artboards(&saved.content);
+            emit_event(
+                &ctx.app,
+                AgentEvent::ArtifactUpsert {
+                    session_id: session_id.to_string(),
+                    artifact: saved.clone(),
+                },
+            );
+            Ok((
+                format!(
+                    "Orrery Design canvas '{}' (id={}, v{}, {} artboard(s)) rendered live in Design Studio.",
+                    saved.title, saved.id, saved.version, board_count
+                ),
+                None,
+            ))
+        }
+        "design_artboard_patch" => {
+            let (saved, summary) = design_artboard_patch_core(&ctx.storage, session_id, input)?;
+            emit_event(
+                &ctx.app,
+                AgentEvent::ArtifactUpsert {
+                    session_id: session_id.to_string(),
+                    artifact: saved.clone(),
+                },
+            );
+            Ok((
+                format!(
+                    "{summary} (canvas='{}', id={}, v{}).",
+                    saved.title, saved.id, saved.version
+                ),
+                None,
+            ))
+        }
         "computer_use" => {
             let action = parse_json_str(input, "action")?.to_string();
             if settings.computer_use.require_action_confirmation
@@ -3979,6 +4757,29 @@ async fn execute_tool(
         }
         other => Err(cr_core::CoreError::Tool(format!("Unknown tool '{other}'"))),
     }
+}
+
+fn resolve_session_office_artifact(
+    storage: &Storage,
+    session_id: &str,
+    kind: ArtifactKind,
+    artifact_id: Option<&str>,
+) -> Result<Artifact> {
+    let list = storage.list_artifacts(session_id)?;
+    if let Some(id) = artifact_id.filter(|s| !s.trim().is_empty())
+        && let Some(found) = list.iter().find(|a| a.id == id && a.kind == kind)
+    {
+        return Ok(found.clone());
+    }
+    list.into_iter()
+        .filter(|a| a.kind == kind)
+        .max_by_key(|a| a.updated_at)
+        .ok_or_else(|| {
+            CoreError::NotFound(format!(
+                "No {:?} document found in this session yet. Create one first with office_create_*.",
+                kind
+            ))
+        })
 }
 
 fn ppt_upsert_slide_core(
@@ -4150,6 +4951,478 @@ fn ppt_inspect_slide_core(
     Ok(serde_json::to_string_pretty(&report)?)
 }
 
+fn design_preset_dimensions(preset: Option<&str>) -> (f64, f64) {
+    match preset.unwrap_or("").trim().to_lowercase().as_str() {
+        "xiaohongshu_3_4" | "xhs" | "rednote" | "3:4" => (1080.0, 1440.0),
+        "instagram_square" | "square" | "1:1" => (1080.0, 1080.0),
+        "slide_16_9" | "16:9" | "presentation" => (1920.0, 1080.0),
+        "mobile_screen" | "mobile" | "ios" => (390.0, 844.0),
+        "desktop_web" | "desktop" | "web" => (1440.0, 900.0),
+        "poster_a4" | "poster" | "a4" => (1240.0, 1754.0),
+        _ => (1080.0, 1440.0),
+    }
+}
+
+fn count_design_artboards(content: &str) -> usize {
+    let Ok(val) = serde_json::from_str::<Value>(content) else {
+        return 0;
+    };
+    val.get("pages")
+        .and_then(|v| v.as_array())
+        .map(|pages| {
+            pages
+                .iter()
+                .filter_map(|p| p.get("artboards").and_then(|a| a.as_array()))
+                .map(|a| a.len())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+fn extract_design_html_for_critique(content: &str) -> String {
+    let Ok(val) = serde_json::from_str::<Value>(content) else {
+        return content.to_string();
+    };
+    let mut parts = Vec::new();
+    if let Some(gcss) = val.get("globalCss").and_then(|v| v.as_str())
+        && !gcss.trim().is_empty()
+    {
+        parts.push(format!("<style>{gcss}</style>"));
+    }
+    if let Some(pages) = val.get("pages").and_then(|v| v.as_array()) {
+        for page in pages {
+            if let Some(boards) = page.get("artboards").and_then(|v| v.as_array()) {
+                for b in boards {
+                    if let Some(css) = b.get("css").and_then(|v| v.as_str())
+                        && !css.trim().is_empty()
+                    {
+                        parts.push(format!("<style>{css}</style>"));
+                    }
+                    if let Some(html) = b.get("html").and_then(|v| v.as_str()) {
+                        parts.push(html.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        content.to_string()
+    } else {
+        parts.join("\n")
+    }
+}
+
+fn design_canvas_upsert_core(
+    storage: &Storage,
+    session_id: &str,
+    input: &Value,
+) -> Result<Artifact> {
+    let id = input
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("design-{session_id}"));
+    let title = input
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Orrery Design Canvas")
+        .to_string();
+    let subtitle = input
+        .get("subtitle")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let preset = input.get("preset").and_then(|v| v.as_str());
+    let (default_w, default_h) = design_preset_dimensions(preset);
+    let page_name = input
+        .get("page_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Page 1")
+        .to_string();
+    let section_label = input
+        .get("section_label")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    // Preserve existing comments/overlays if updating an existing canvas
+    let existing_doc: Option<Value> = storage
+        .get_artifact(&id)?
+        .filter(|a| a.session_id == session_id && a.kind == ArtifactKind::Design)
+        .and_then(|a| serde_json::from_str::<Value>(&a.content).ok());
+    let existing_comments = existing_doc
+        .as_ref()
+        .and_then(|d| d.get("pages"))
+        .and_then(|p| p.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|p0| p0.get("comments"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let existing_overlays = existing_doc
+        .as_ref()
+        .and_then(|d| d.get("pages"))
+        .and_then(|p| p.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|p0| p0.get("overlays"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+
+    let raw_boards = input
+        .get("artboards")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if raw_boards.is_empty() {
+        return Err(cr_core::CoreError::Tool(
+            "design_canvas_upsert requires a non-empty `artboards` array.".into(),
+        ));
+    }
+
+    let gap = 72.0_f64;
+    let mut cursor_x = 0.0_f64;
+    let mut normalized_boards = Vec::with_capacity(raw_boards.len());
+    for (idx, item) in raw_boards.iter().enumerate() {
+        let ab_id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("ab-{}", idx + 1));
+        let ab_title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("{} 画板", idx + 1));
+        let ab_preset = item.get("preset").and_then(|v| v.as_str()).or(preset);
+        let (pw, ph) = if item.get("preset").is_some() {
+            design_preset_dimensions(ab_preset)
+        } else {
+            (default_w, default_h)
+        };
+        let width = item
+            .get("width")
+            .and_then(|v| v.as_f64())
+            .filter(|w| w.is_finite() && *w >= 120.0 && *w <= 4096.0)
+            .unwrap_or(pw);
+        let height = item
+            .get("height")
+            .and_then(|v| v.as_f64())
+            .filter(|h| h.is_finite() && *h >= 120.0 && *h <= 4096.0)
+            .unwrap_or(ph);
+        let x = item
+            .get("x")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .unwrap_or(cursor_x);
+        let y = item
+            .get("y")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        cursor_x = (x + width + gap).max(cursor_x + width + gap);
+
+        let html = item
+            .get("html")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let css = item
+            .get("css")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let background = item
+            .get("background")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("#111318")
+            .to_string();
+        let tweaks = item.get("tweaks").cloned();
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".into(), json!(ab_id));
+        obj.insert("title".into(), json!(ab_title));
+        obj.insert("width".into(), json!(width));
+        obj.insert("height".into(), json!(height));
+        obj.insert("x".into(), json!(x));
+        obj.insert("y".into(), json!(y));
+        if let Some(p) = ab_preset {
+            obj.insert("preset".into(), json!(p));
+        }
+        obj.insert("background".into(), json!(background));
+        obj.insert("html".into(), json!(html));
+        if !css.is_empty() {
+            obj.insert("css".into(), json!(css));
+        }
+        if let Some(tw) = tweaks {
+            obj.insert("tweaks".into(), tw);
+        }
+        normalized_boards.push(Value::Object(obj));
+    }
+
+    let mut page_obj = serde_json::Map::new();
+    page_obj.insert("id".into(), json!("page-1"));
+    page_obj.insert("name".into(), json!(page_name));
+    if let Some(lbl) = section_label {
+        page_obj.insert("sectionLabel".into(), json!(lbl));
+    }
+    page_obj.insert("artboards".into(), Value::Array(normalized_boards));
+    page_obj.insert("comments".into(), existing_comments);
+    page_obj.insert("overlays".into(), existing_overlays);
+
+    let mut doc = serde_json::Map::new();
+    doc.insert("version".into(), json!(1));
+    doc.insert("title".into(), json!(title));
+    if let Some(sub) = subtitle {
+        doc.insert("subtitle".into(), json!(sub));
+    }
+    doc.insert("activePageId".into(), json!("page-1"));
+    if let Some(gcss) = input.get("global_css").and_then(|v| v.as_str())
+        && !gcss.trim().is_empty()
+    {
+        doc.insert("globalCss".into(), json!(gcss));
+    }
+    if let Some(tokens) = input.get("tokens")
+        && tokens.is_object()
+    {
+        doc.insert("tokens".into(), tokens.clone());
+    }
+    doc.insert("pages".into(), Value::Array(vec![Value::Object(page_obj)]));
+
+    let content = serde_json::to_string_pretty(&Value::Object(doc))?;
+    let now = Utc::now();
+    let art = Artifact {
+        id,
+        session_id: session_id.to_string(),
+        title,
+        kind: ArtifactKind::Design,
+        language: Some("json".into()),
+        content,
+        file_path: None,
+        version: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    storage.upsert_artifact(&art)
+}
+
+fn design_artboard_patch_core(
+    storage: &Storage,
+    session_id: &str,
+    input: &Value,
+) -> Result<(Artifact, String)> {
+    let requested_id = input
+        .get("artifact_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut artifact = if let Some(id) = requested_id {
+        storage
+            .get_artifact(id)?
+            .filter(|a| a.session_id == session_id && a.kind == ArtifactKind::Design)
+            .ok_or_else(|| {
+                cr_core::CoreError::NotFound(format!(
+                    "Design artifact '{id}' not found in session '{session_id}'."
+                ))
+            })?
+    } else {
+        storage
+            .list_artifacts(session_id)?
+            .into_iter()
+            .filter(|a| a.kind == ArtifactKind::Design)
+            .max_by_key(|a| (a.updated_at, a.version))
+            .ok_or_else(|| {
+                cr_core::CoreError::NotFound(
+                    "No Design canvas exists in this session yet. Create one with `design_canvas_upsert` first."
+                        .into(),
+                )
+            })?
+    };
+
+    let mut doc: Value = serde_json::from_str(&artifact.content).map_err(|e| {
+        cr_core::CoreError::Tool(format!("Existing Design canvas JSON is invalid: {e}"))
+    })?;
+    let pages = doc
+        .get_mut("pages")
+        .and_then(|v| v.as_array_mut())
+        .ok_or_else(|| {
+            cr_core::CoreError::Tool("Design canvas JSON missing `pages` array.".into())
+        })?;
+    if pages.is_empty() {
+        pages.push(json!({ "id": "page-1", "name": "Page 1", "artboards": [] }));
+    }
+
+    let requested_page_id = input
+        .get("page_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let page_idx = requested_page_id
+        .and_then(|pid| {
+            pages
+                .iter()
+                .position(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid))
+        })
+        .unwrap_or(0);
+
+    let boards = pages[page_idx]
+        .as_object_mut()
+        .ok_or_else(|| cr_core::CoreError::Tool("Invalid page object".into()))?
+        .entry("artboards")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| cr_core::CoreError::Tool("`artboards` is not an array".into()))?;
+
+    let action = input
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("upsert")
+        .trim()
+        .to_lowercase();
+    let target_ab_id = input
+        .get("artboard_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_index_1based = input
+        .get("index")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n >= 1)
+        .map(|n| (n - 1) as usize);
+
+    let existing_idx = target_ab_id
+        .and_then(|id| {
+            boards
+                .iter()
+                .position(|b| b.get("id").and_then(|v| v.as_str()) == Some(id))
+        })
+        .or_else(|| target_index_1based.filter(|&i| i < boards.len()));
+
+    let summary = if action == "delete" {
+        let Some(idx) = existing_idx else {
+            return Err(cr_core::CoreError::NotFound(
+                "Target artboard not found for deletion.".into(),
+            ));
+        };
+        let removed_title = boards[idx]
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("artboard")
+            .to_string();
+        boards.remove(idx);
+        format!("Deleted artboard '{removed_title}'")
+    } else if let Some(idx) = existing_idx {
+        let obj = boards[idx]
+            .as_object_mut()
+            .ok_or_else(|| cr_core::CoreError::Tool("Invalid artboard object".into()))?;
+        for (k, dest) in [
+            ("title", "title"),
+            ("html", "html"),
+            ("css", "css"),
+            ("background", "background"),
+            ("preset", "preset"),
+        ] {
+            if let Some(v) = input.get(k).and_then(|v| v.as_str()) {
+                obj.insert(dest.into(), json!(v));
+            }
+        }
+        for k in ["width", "height", "x", "y"] {
+            if let Some(n) = input.get(k).and_then(|v| v.as_f64()).filter(|n| n.is_finite()) {
+                obj.insert(k.into(), json!(n));
+            }
+        }
+        if let Some(tw) = input.get("tweaks")
+            && tw.is_object()
+        {
+            obj.insert("tweaks".into(), tw.clone());
+        }
+        let ab_title = obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("artboard")
+            .to_string();
+        format!("Patched artboard #{idx_one} '{ab_title}'", idx_one = idx + 1)
+    } else {
+        // Append new artboard cleanly to the right of existing boards
+        let next_x = boards
+            .iter()
+            .filter_map(|b| {
+                let x = b.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let w = b.get("width").and_then(|v| v.as_f64()).unwrap_or(1080.0);
+                Some(x + w + 72.0)
+            })
+            .fold(0.0_f64, f64::max);
+        let (pw, ph) = design_preset_dimensions(input.get("preset").and_then(|v| v.as_str()));
+        let width = input
+            .get("width")
+            .and_then(|v| v.as_f64())
+            .filter(|w| w.is_finite() && *w >= 120.0)
+            .unwrap_or(pw);
+        let height = input
+            .get("height")
+            .and_then(|v| v.as_f64())
+            .filter(|h| h.is_finite() && *h >= 120.0)
+            .unwrap_or(ph);
+        let ab_id = target_ab_id
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("ab-{}", boards.len() + 1));
+        let ab_title = input
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("{} 新画板", boards.len() + 1));
+        let html = input
+            .get("html")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let css = input
+            .get("css")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let bg = input
+            .get("background")
+            .and_then(|v| v.as_str())
+            .unwrap_or("#111318")
+            .to_string();
+        let mut new_ab = serde_json::Map::new();
+        new_ab.insert("id".into(), json!(ab_id));
+        new_ab.insert("title".into(), json!(ab_title.clone()));
+        new_ab.insert("width".into(), json!(width));
+        new_ab.insert("height".into(), json!(height));
+        new_ab.insert("x".into(), json!(next_x));
+        new_ab.insert("y".into(), json!(0.0));
+        new_ab.insert("background".into(), json!(bg));
+        new_ab.insert("html".into(), json!(html));
+        if !css.is_empty() {
+            new_ab.insert("css".into(), json!(css));
+        }
+        boards.push(Value::Object(new_ab));
+        format!("Appended artboard '{ab_title}'")
+    };
+
+    artifact.content = serde_json::to_string_pretty(&doc)?;
+    artifact.updated_at = Utc::now();
+    let saved = storage.upsert_artifact(&artifact)?;
+    Ok((saved, summary))
+}
+
 fn artifact_kind_str(kind: ArtifactKind) -> &'static str {
     match kind {
         ArtifactKind::Code => "code",
@@ -4159,6 +5432,7 @@ fn artifact_kind_str(kind: ArtifactKind) -> &'static str {
         ArtifactKind::Mermaid => "mermaid",
         ArtifactKind::Markdown => "markdown",
         ArtifactKind::Whiteboard => "whiteboard",
+        ArtifactKind::Design => "design",
         ArtifactKind::Docx => "docx",
         ArtifactKind::Xlsx => "xlsx",
         ArtifactKind::Pptx => "pptx",
@@ -4193,7 +5467,10 @@ fn design_critique_artifact_core(
             .filter(|a| {
                 matches!(
                     a.kind,
-                    ArtifactKind::Html | ArtifactKind::React | ArtifactKind::Svg
+                    ArtifactKind::Design
+                        | ArtifactKind::Html
+                        | ArtifactKind::React
+                        | ArtifactKind::Svg
                 )
             })
             .max_by_key(|a| (a.updated_at, a.version))
@@ -4206,7 +5483,7 @@ fn design_critique_artifact_core(
             })
             .ok_or_else(|| {
                 cr_core::CoreError::NotFound(
-                    "No artifacts exist in this session yet. Create one with `artifact_upsert` first."
+                    "No artifacts exist in this session yet. Create one with `artifact_upsert` or `design_canvas_upsert` first."
                         .into(),
                 )
             })?
@@ -4223,9 +5500,15 @@ fn design_critique_artifact_core(
         .filter(|&r| r >= 1)
         .unwrap_or(1) as u32;
 
+    let (audit_content, audit_kind) = if artifact.kind == ArtifactKind::Design {
+        (extract_design_html_for_critique(&artifact.content), "html")
+    } else {
+        (artifact.content.clone(), artifact_kind_str(artifact.kind))
+    };
+
     let report = critique_design_artifact(
-        &artifact.content,
-        artifact_kind_str(artifact.kind),
+        &audit_content,
+        audit_kind,
         direction_id,
         round,
     );
@@ -4377,7 +5660,14 @@ fn resolve_safe_local_browser_file(
     if let Ok(ws_canon) = std::fs::canonicalize(workspace_path) {
         allowed_roots.push(ws_canon);
     }
-    if let Some(doc_dir) = dirs::document_dir()
+    if let Ok(default_ws_canon) = std::fs::canonicalize(crate::default_workspaces_root()) {
+        allowed_roots.push(default_ws_canon);
+    }
+    // Only probe ~/Documents if target isn't already under workspace/Orrery-Workspaces (avoids macOS TCC popup)
+    if !allowed_roots
+        .iter()
+        .any(|root| canon_target.starts_with(root))
+        && let Some(doc_dir) = dirs::document_dir()
         && let Ok(doc_canon) = std::fs::canonicalize(doc_dir)
     {
         allowed_roots.push(doc_canon);
@@ -5965,7 +7255,12 @@ mod tests {
             "artifact_upsert",
             "whiteboard_update",
             "office_create_docx",
+            "office_docx_read",
+            "office_docx_edit",
             "office_create_xlsx",
+            "office_xlsx_read",
+            "office_xlsx_edit",
+            "office_ppt_read",
             "office_create_pptx",
             "office_create_pptx_from_svgs",
             "office_ppt_upsert_slide",
@@ -5976,6 +7271,8 @@ mod tests {
             "read_skill",
             "design_get_directions",
             "design_critique_artifact",
+            "design_canvas_upsert",
+            "design_artboard_patch",
             "memory_save",
             "memory_search",
             "companion_reminder_add",
@@ -6931,5 +8228,87 @@ mod tests {
         pet.care.skip_permissions = true;
         assert!(should_skip_permissions_for_pet(&pet, "personal-sess-1"));
         assert!(!should_skip_permissions_for_pet(&pet, "regular-work-sess"));
+    }
+
+    #[test]
+    fn design_canvas_upsert_and_artboard_patch_preserve_siblings_and_audit() {
+        let tmp = std::env::temp_dir().join(format!("cr_design_canvas_{}", Uuid::new_v4()));
+        let storage = Storage::open(&tmp).expect("open storage");
+        let sess = Session::new(
+            "小红书配图设计",
+            SessionMode::Design,
+            ProviderKind::OpenAI,
+            "qwen4-max",
+            None,
+        );
+        storage.create_session(&sess).expect("create session");
+        let sess_id = sess.id.as_str();
+
+        // 1. Create a 3-artboard 3:4 Xiaohongshu canvas with auto horizontal layout
+        let created = design_canvas_upsert_core(
+            &storage,
+            sess_id,
+            &json!({
+                "title": "小红书配图：Gemini 4 Neon 重构两个软件",
+                "section_label": "小红书配图 · 3:4 · 1080×1440 · 按顺序上传",
+                "preset": "xiaohongshu_3_4",
+                "artboards": [
+                    { "id": "ab-1", "title": "1 封面", "html": "<main><h1>Gemini 4 Neon 真的太强了</h1></main>" },
+                    { "id": "ab-2", "title": "2 OrbitTerm", "html": "<main><h2>Rust 心脏终端</h2></main>" },
+                    { "id": "ab-3", "title": "3 Orrery", "html": "<main><h2>多模型桌面伴侣</h2></main>" }
+                ]
+            }),
+        )
+        .expect("upsert design canvas");
+
+        assert_eq!(created.kind, ArtifactKind::Design);
+        assert_eq!(count_design_artboards(&created.content), 3);
+        let parsed: Value = serde_json::from_str(&created.content).unwrap();
+        let boards = parsed["pages"][0]["artboards"].as_array().unwrap();
+        assert_eq!(boards[0]["width"], json!(1080.0));
+        assert_eq!(boards[0]["height"], json!(1440.0));
+        assert_eq!(boards[0]["x"], json!(0.0));
+        assert_eq!(boards[1]["x"], json!(1152.0)); // 1080 + 72 gap
+        assert_eq!(boards[2]["x"], json!(2304.0));
+
+        // 2. Patch ONLY artboard #2 without disturbing #1 and #3
+        let (patched, summary) = design_artboard_patch_core(
+            &storage,
+            sess_id,
+            &json!({
+                "artboard_id": "ab-2",
+                "title": "2 OrbitTerm 实测",
+                "html": "<main><h2>98% 更低内存 · 60 FPS</h2></main>"
+            }),
+        )
+        .expect("patch single artboard");
+
+        assert!(summary.contains("OrbitTerm 实测"));
+        assert!(patched.version > created.version);
+        let parsed2: Value = serde_json::from_str(&patched.content).unwrap();
+        let boards2 = parsed2["pages"][0]["artboards"].as_array().unwrap();
+        assert_eq!(boards2.len(), 3);
+        assert_eq!(boards2[0]["title"], json!("1 封面"));
+        assert_eq!(boards2[1]["title"], json!("2 OrbitTerm 实测"));
+        assert!(boards2[1]["html"].as_str().unwrap().contains("60 FPS"));
+        assert_eq!(boards2[2]["title"], json!("3 Orrery"));
+
+        // 3. Append a 4th artboard automatically positioned to the right
+        let (appended, _) = design_artboard_patch_core(
+            &storage,
+            sess_id,
+            &json!({
+                "title": "4 开源地址",
+                "html": "<main><h2>GitHub 开源</h2></main>"
+            }),
+        )
+        .expect("append artboard");
+        assert_eq!(count_design_artboards(&appended.content), 4);
+
+        // 4. Design Jury can critique ArtifactKind::Design cleanly
+        let (audited, report) =
+            design_critique_artifact_core(&storage, sess_id, &json!({})).expect("critique design");
+        assert_eq!(audited.id, created.id);
+        assert_eq!(report.panelists.len(), 4);
     }
 }

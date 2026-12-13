@@ -6,6 +6,7 @@ import {
   FileText,
   Globe,
   LayoutGrid,
+  Palette,
   Presentation,
   Sparkles,
   Wrench,
@@ -79,6 +80,20 @@ function resolveStreamMeta(toolName: string, fallbackLabel: string) {
         badge: "白板",
         Icon: LayoutGrid,
         color: "text-[var(--accent)]",
+      };
+    case "design_canvas_upsert":
+      return {
+        title: "正在绘制 Design 多画板画布",
+        badge: "Design",
+        Icon: Palette,
+        color: "text-violet-600 dark:text-violet-400",
+      };
+    case "design_artboard_patch":
+      return {
+        title: "正在精准微调设计画板",
+        badge: "Design",
+        Icon: Palette,
+        color: "text-violet-600 dark:text-violet-400",
       };
     case "browser_navigate":
     case "browser_open":

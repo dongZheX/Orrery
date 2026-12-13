@@ -651,3 +651,35 @@ body.pet-window-mode #root {
     animation: none !important;
   }
 }
+
+/* Harmonize embedded Univer Sheets & Docs chrome with Orrery warm alabaster aesthetic */
+.orrery-univer-host {
+  font-family: var(--font-sans) !important;
+  --univer-primary-600: #d97757;
+  --univer-primary-500: #d97757;
+  --univer-primary-700: #c56546;
+}
+.orrery-univer-host header,
+.orrery-univer-host [data-u-comp="ribbon-toolbar"],
+.orrery-univer-host [data-u-comp="header-menu"] {
+  background-color: var(--bg-sidebar) !important;
+  border-color: var(--border-subtle) !important;
+}
+.orrery-univer-host [data-u-comp="header-menu"] {
+  min-height: 28px !important;
+  padding-top: 2px !important;
+  padding-bottom: 2px !important;
+}
+.orrery-univer-host [data-u-comp="ribbon-toolbar"] {
+  min-height: 34px !important;
+  padding-top: 2px !important;
+  padding-bottom: 2px !important;
+}
+.orrery-univer-host footer {
+  background-color: var(--bg-sidebar) !important;
+  border-top: 1px solid var(--border-subtle) !important;
+  min-height: 28px !important;
+}
+.orrery-univer-doc canvas {
+  background-color: #f6f5f0;
+}

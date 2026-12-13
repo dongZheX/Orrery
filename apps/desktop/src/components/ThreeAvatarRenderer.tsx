@@ -170,30 +170,30 @@ function build3DAccessory(
 
   if (accessory === "crown") {
     const goldMat = new THREE.MeshStandardMaterial({
-      color: 0xf4c45a,
-      metalness: 0.65,
-      roughness: 0.26,
-      emissive: 0x4a2c08,
-      emissiveIntensity: 0.22,
+      color: 0xffd76a,
+      metalness: 0.22,
+      roughness: 0.32,
+      emissive: 0x6b450c,
+      emissiveIntensity: 0.34,
     });
     const pearlMat = new THREE.MeshStandardMaterial({
       color: 0xfff8e2,
-      metalness: 0.15,
-      roughness: 0.2,
+      metalness: 0.12,
+      roughness: 0.22,
       emissive: 0xffe49e,
-      emissiveIntensity: 0.35,
+      emissiveIntensity: 0.38,
     });
     const gemMat = new THREE.MeshStandardMaterial({
       color: 0xd96846,
-      metalness: 0.25,
-      roughness: 0.15,
+      metalness: 0.2,
+      roughness: 0.18,
       emissive: 0xb8381d,
-      emissiveIntensity: 0.4,
+      emissiveIntensity: 0.42,
     });
 
     const crownGroup = new THREE.Group();
-    crownGroup.position.set(0, 0.214, 0.018);
-    crownGroup.rotation.set(-0.1, 0, -0.07);
+    crownGroup.position.set(0, 0.172, 0.014);
+    crownGroup.rotation.set(-0.08, 0, -0.06);
 
     const band = new THREE.Mesh(
       new THREE.CylinderGeometry(0.056, 0.049, 0.022, 24),
@@ -347,8 +347,8 @@ function build3DAccessory(
     });
 
     const beretGroup = new THREE.Group();
-    beretGroup.position.set(-0.022, 0.205, 0.005);
-    beretGroup.rotation.set(-0.14, 0.06, 0.26);
+    beretGroup.position.set(-0.02, 0.172, 0.005);
+    beretGroup.rotation.set(-0.12, 0.06, 0.24);
 
     const crownDome = new THREE.Mesh(
       new THREE.SphereGeometry(0.118, 28, 18),
@@ -1080,8 +1080,8 @@ export default function ThreeAvatarRenderer({
           0.12,
           Math.abs(headPos.y - chestPos.y) || boxSize.y * 0.16
         );
-        const bustCenterY = chestPos.y + headToChest * 0.88;
-        const bustHeight = Math.max(0.42, headToChest * 2.85);
+        const bustCenterY = chestPos.y + headToChest * 0.94;
+        const bustHeight = Math.max(0.46, headToChest * 3.05);
         const halfFovRad = THREE.MathUtils.degToRad(fov / 2);
         const baseDist = bustHeight / 2 / Math.tan(halfFovRad);
 

@@ -1,4 +1,4 @@
-import { save } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { api, isTauriRuntime } from "../api";
 import type { Artifact, Message } from "../types";
 
@@ -73,6 +73,78 @@ export async function saveTextWithDialog(opts: {
     opts.mime || "text/plain;charset=utf-8"
   );
   return { filename, sizeBytes: opts.content.length };
+}
+
+function triggerBrowserBinaryDownload(filename: string, dataUrl: string) {
+  const a = document.createElement("a");
+  a.href = dataUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+export async function savePngWithDialog(opts: {
+  suggestedName: string;
+  dataUrl: string;
+}): Promise<ExportOutcome> {
+  const safeBase = sanitizeFilename(opts.suggestedName, "artboard");
+  const filename = `${safeBase}.png`;
+  if (isTauriRuntime()) {
+    const picked = await save({
+      defaultPath: filename,
+      filters: [{ name: "PNG 高清图片 (.png)", extensions: ["png"] }],
+    });
+    if (!picked) return { cancelled: true, filename };
+    const report = await api.exportBinaryFile(picked, opts.dataUrl);
+    return {
+      path: report.path,
+      filename: report.path.split(/[/\\]/).pop() || filename,
+      sizeBytes: report.size_bytes,
+    };
+  }
+  triggerBrowserBinaryDownload(filename, opts.dataUrl);
+  return { filename };
+}
+
+export async function saveDesignPngBatchWithDialog(opts: {
+  files: Array<{ filename: string; dataUrl: string }>;
+}): Promise<{
+  cancelled?: boolean;
+  dirPath?: string;
+  count: number;
+  totalBytes?: number;
+}> {
+  if (opts.files.length === 0) return { cancelled: true, count: 0 };
+  if (isTauriRuntime()) {
+    const picked = await open({
+      directory: true,
+      multiple: false,
+      title: "选择导出 PNG 画板的文件夹",
+    });
+    if (!picked || typeof picked !== "string") {
+      return { cancelled: true, count: 0 };
+    }
+    const report = await api.exportDesignPngBatch(
+      picked,
+      opts.files.map((f) => ({
+        filename: `${sanitizeFilename(f.filename.replace(/\.png$/i, ""), "artboard")}.png`,
+        data_base64: f.dataUrl,
+      }))
+    );
+    return {
+      dirPath: report.dir_path,
+      count: report.exported_files.length,
+      totalBytes: report.total_bytes,
+    };
+  }
+  for (const f of opts.files) {
+    triggerBrowserBinaryDownload(
+      `${sanitizeFilename(f.filename.replace(/\.png$/i, ""), "artboard")}.png`,
+      f.dataUrl
+    );
+  }
+  return { count: opts.files.length };
 }
 
 export async function exportPresentationWithDialog(opts: {
@@ -191,24 +263,36 @@ export async function exportPresentationWithDialog(opts: {
   throw new Error(`${info.label} 导出请在桌面端窗口中使用`);
 }
 
+export type OfficeExportKind =
+  | "docx"
+  | "docx_pdf"
+  | "docx_html"
+  | "docx_md"
+  | "xlsx"
+  | "pptx";
+
 export async function exportOfficeDocumentWithDialog(opts: {
   title: string;
-  kind: "docx" | "xlsx" | "pptx";
+  kind: OfficeExportKind;
   modelJson: string;
 }): Promise<ExportOutcome> {
   const safeBase = sanitizeFilename(opts.title, "document");
-  const labelMap = {
-    docx: "Word 文档 (.docx)",
-    xlsx: "Excel 工作簿 (.xlsx)",
-    pptx: "PowerPoint 演示文稿 (.pptx)",
+  const metaMap: Record<OfficeExportKind, { ext: string; label: string }> = {
+    docx: { ext: "docx", label: "Word 文档 (.docx)" },
+    docx_pdf: { ext: "pdf", label: "PDF 文档 (.pdf)" },
+    docx_html: { ext: "html", label: "独立网页文档 (.html)" },
+    docx_md: { ext: "md", label: "Markdown 文档 (.md)" },
+    xlsx: { ext: "xlsx", label: "Excel 工作簿 (.xlsx)" },
+    pptx: { ext: "pptx", label: "PowerPoint 演示文稿 (.pptx)" },
   };
-  const filename = `${safeBase}.${opts.kind}`;
+  const meta = metaMap[opts.kind];
+  const filename = `${safeBase}.${meta.ext}`;
   if (!isTauriRuntime()) {
-    throw new Error(`${labelMap[opts.kind]} 导出请在桌面端窗口中使用`);
+    throw new Error(`${meta.label} 导出请在桌面端窗口中使用`);
   }
   const picked = await save({
     defaultPath: filename,
-    filters: [{ name: labelMap[opts.kind], extensions: [opts.kind] }],
+    filters: [{ name: meta.label, extensions: [meta.ext] }],
   });
   if (!picked) return { cancelled: true, filename };
   const report = await api.exportOfficeDocument(opts.kind, opts.modelJson, picked);
@@ -248,6 +332,7 @@ export async function exportArtifactWithDialog(
     mermaid: { ext: "mmd", label: "Mermaid 图表 (.mmd)", mime: "text/plain;charset=utf-8" },
     markdown: { ext: "md", label: "Markdown (.md)", mime: "text/markdown;charset=utf-8" },
     whiteboard: { ext: "json", label: "白板数据 (.json)", mime: "application/json;charset=utf-8" },
+    design: { ext: "json", label: "Orrery Design 画布 (.json)", mime: "application/json;charset=utf-8" },
     browser: { ext: "json", label: "网页快照 (.json)", mime: "application/json;charset=utf-8" },
   };
   const info = extMap[artifact.kind] ?? {
@@ -272,6 +357,8 @@ function truncateExportText(text: string, maxChars: number): string {
 function friendlyExportToolName(name: string): string {
   const map: Record<string, string> = {
     artifact_upsert: "生成/更新 Artifact",
+    design_canvas_upsert: "绘制 Design 多画板画布",
+    design_artboard_patch: "微调 Design 单张画板",
     workspace_write_file: "写入工作区文件",
     workspace_edit_file: "编辑工作区文件",
     workspace_read_file: "读取工作区文件",

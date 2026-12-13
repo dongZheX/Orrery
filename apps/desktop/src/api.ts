@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AcpHarnessDescriptor,
+  AcpInitializeInfo,
   AppSettings,
   Artifact,
   ArtifactVersion,
@@ -68,6 +70,7 @@ export const api = {
     model?: string;
     project_id?: string | null;
     workspace_dir?: string | null;
+    acp_harness_id?: string | null;
   }) => invoke<Session>("create_session", { input }),
   updateSession: (input: {
     id: string;
@@ -76,6 +79,7 @@ export const api = {
     provider?: ProviderKind;
     model?: string;
     workspace_dir?: string;
+    acp_harness_id?: string;
     pinned?: boolean;
   }) => invoke<Session>("update_session", { input }),
   deleteSession: (sessionId: string) =>
@@ -159,6 +163,14 @@ export const api = {
     invoke<string>("publish_workspace_file_preview", { workspaceDir, path }),
 
   listMcpTools: () => invoke<McpToolInfo[]>("list_mcp_tools"),
+  listAcpHarnesses: () => invoke<AcpHarnessDescriptor[]>("list_acp_harnesses"),
+  testAcpHarness: (harnessId: string, workspaceDir?: string | null) =>
+    invoke<AcpInitializeInfo>("test_acp_harness", {
+      harnessId,
+      workspaceDir: workspaceDir ?? null,
+    }),
+  closeAcpSession: (sessionId: string) =>
+    invoke<void>("close_acp_session", { sessionId }),
 
   testWebdavConnection: () => invoke<string>("test_webdav_connection"),
   syncSessionsWebdav: () => invoke<SyncReport>("sync_sessions_webdav"),
@@ -282,6 +294,19 @@ export const api = {
 
   exportTextFile: (outputPath: string, content: string) =>
     invoke<ExportReport>("export_text_file", { outputPath, content }),
+  exportBinaryFile: (outputPath: string, dataBase64: string) =>
+    invoke<ExportReport>("export_binary_file", { outputPath, dataBase64 }),
+  exportDesignPngBatch: (
+    dirPath: string,
+    files: Array<{ filename: string; data_base64: string }>
+  ) =>
+    invoke<{
+      dir_path: string;
+      exported_files: string[];
+      total_bytes: number;
+    }>("export_design_png_batch", { dirPath, files }),
+  fetchImageAsDataUrl: (urlOrPath: string) =>
+    invoke<string>("fetch_image_as_data_url", { urlOrPath }),
   exportPresentationFile: (
     modelJson: string,
     format: "pptx" | "html" | "markdown" | "pdf",
@@ -293,7 +318,7 @@ export const api = {
       outputPath,
     }),
   exportOfficeDocument: (
-    kind: "docx" | "xlsx" | "pptx",
+    kind: "docx" | "docx_pdf" | "docx_html" | "docx_md" | "xlsx" | "pptx",
     modelJson: string,
     outputPath: string
   ) =>

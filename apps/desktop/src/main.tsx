@@ -11,10 +11,15 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
+import { installGlobalInputSanitizer } from "./utils/inputSanitizer";
 import App from "./App";
 import { api, isTauriRuntime } from "./api";
 import { ArtifactPreview } from "./components/ArtifactPreview";
 import { CursorOverlay } from "./components/CursorOverlay";
+import {
+  DesignStudio,
+  parseDesignCanvasDocument,
+} from "./components/DesignStudio";
 import { DesktopPetWindow } from "./components/DesktopPetWindow";
 import {
   OfficeStudio,
@@ -73,6 +78,8 @@ function kindBadgeLabel(kind: ArtifactKind): string {
       return "Excel";
     case "whiteboard":
       return "白板";
+    case "design":
+      return "Orrery Design";
     case "html":
       return "HTML";
     case "react":
@@ -370,7 +377,9 @@ function StandaloneArtifactApp({ artifactId }: { artifactId: string }) {
     artifact.kind === "docx" ||
     artifact.kind === "xlsx";
   const isWhiteboard = artifact.kind === "whiteboard";
-  const showSourceToggle = !isOffice && !isWhiteboard && artifact.kind !== "code";
+  const isDesign = artifact.kind === "design";
+  const showSourceToggle =
+    !isOffice && !isWhiteboard && !isDesign && artifact.kind !== "code";
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--bg-main)] text-[var(--text-primary)] relative">
@@ -455,6 +464,45 @@ function StandaloneArtifactApp({ artifactId }: { artifactId: string }) {
             onSave={() => void handleSaveOffice()}
             pptxVersion={officeKind === "pptx" ? artifact.version : undefined}
           />
+        ) : isDesign ? (
+          <DesignStudio
+            document={parseDesignCanvasDocument(artifact.content, artifact.title)}
+            onChange={(nextDoc) =>
+              setArtifact((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      title: nextDoc.title || prev.title,
+                      content: JSON.stringify(nextDoc, null, 2),
+                    }
+                  : prev
+              )
+            }
+            onSave={(nextDoc) => {
+              const target =
+                nextDoc ??
+                parseDesignCanvasDocument(artifact.content, artifact.title);
+              const updated: Artifact = {
+                ...artifact,
+                title: target.title || artifact.title,
+                content: JSON.stringify(target, null, 2),
+                version: artifact.version + 1,
+                updated_at: new Date().toISOString(),
+              };
+              setArtifact(updated);
+              if (isTauriRuntime()) {
+                api
+                  .saveArtifact(updated)
+                  .then((saved) => {
+                    setArtifact(saved);
+                    setSaveNotice("设计画布已保存");
+                    window.setTimeout(() => setSaveNotice(null), 2400);
+                  })
+                  .catch(() => {});
+              }
+            }}
+            onNotify={(msg, isErr) => showToast(msg, { isError: isErr })}
+          />
         ) : isWhiteboard ? (
           <WhiteboardStudio
             data={wbData}
@@ -505,6 +553,8 @@ function StandaloneArtifactApp({ artifactId }: { artifactId: string }) {
     </div>
   );
 }
+
+installGlobalInputSanitizer();
 
 const params = new URLSearchParams(window.location.search);
 const isCursorOverlay = params.get("overlay") === "cursor";

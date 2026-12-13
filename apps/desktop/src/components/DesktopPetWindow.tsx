@@ -40,6 +40,7 @@ import {
   subscribeVoiceSpeaking,
   type VoiceRecorderHandle,
 } from "../utils/voicePlayer";
+import { sanitizeInputText } from "../utils/inputSanitizer";
 import { api, isTauriRuntime } from "../api";
 import type {
   AgentEvent,
@@ -1158,7 +1159,7 @@ export function DesktopPetWindow() {
   const handleMiniChatSubmit = useCallback(
     async (e: FormEvent) => {
       e.preventDefault();
-      const prompt = miniChatInput.trim();
+      const prompt = sanitizeInputText(miniChatInput).trim();
       const imagesToSend = miniPendingImages;
       if ((!prompt && imagesToSend.length === 0) || sendingAsk) return;
       stopCompanionSpeech();
@@ -1650,7 +1651,7 @@ export function DesktopPetWindow() {
                 ref={chatInputRef}
                 type="text"
                 value={miniChatInput}
-                onChange={(e) => setMiniChatInput(e.target.value)}
+                onChange={(e) => setMiniChatInput(sanitizeInputText(e.target.value))}
                 onPaste={(e) => {
                   const dt = e.clipboardData;
                   const extracted: File[] = [];

@@ -389,7 +389,11 @@ fn replay_single(case: &TraceCase) -> Result<(), String> {
                 &DocxModel {
                     title: title.clone(),
                     subtitle: None,
-                    blocks: vec![DocBlock::Paragraph { text: para }],
+                    blocks: vec![DocBlock::Paragraph {
+                        text: para,
+                        align: None,
+                    }],
+                    ..DocxModel::default()
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -413,6 +417,7 @@ fn replay_single(case: &TraceCase) -> Result<(), String> {
                     sheets: vec![SheetModel {
                         name: sheet,
                         rows,
+                        ..SheetModel::default()
                     }],
                 },
             )

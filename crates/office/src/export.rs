@@ -1,8 +1,374 @@
-use crate::{svg_pptx::write_pptx_from_svgs, write_pptx, PresentationModel, SlideModel};
+use crate::{
+    svg_pptx::write_pptx_from_svgs, write_docx, write_pptx, DocBlock, DocxModel, PresentationModel,
+    SlideModel,
+};
 use cr_core::{CoreError, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocxExportFormat {
+    Docx,
+    Html,
+    Markdown,
+    Pdf,
+}
+
+impl DocxExportFormat {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "docx" | "word" | "doc" => Ok(Self::Docx),
+            "html" | "htm" => Ok(Self::Html),
+            "md" | "markdown" => Ok(Self::Markdown),
+            "pdf" => Ok(Self::Pdf),
+            other => Err(CoreError::Tool(format!(
+                "Unsupported Word export format '{other}'. Expected docx, html, markdown, or pdf."
+            ))),
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Docx => "docx",
+            Self::Html => "html",
+            Self::Markdown => "md",
+            Self::Pdf => "pdf",
+        }
+    }
+}
+
+fn escape_html_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn render_inline_html(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    let mut out = String::new();
+    while i < n {
+        if i + 1 < n && chars[i] == '*' && chars[i + 1] == '*' {
+            if let Some(end) = (i + 2..n.saturating_sub(1))
+                .find(|&j| chars[j] == '*' && chars[j + 1] == '*')
+                && end > i + 2
+            {
+                let inner: String = chars[i + 2..end].iter().collect();
+                out.push_str("<strong>");
+                out.push_str(&escape_html_text(&inner));
+                out.push_str("</strong>");
+                i = end + 2;
+                continue;
+            }
+        }
+        if chars[i] == '`' {
+            if let Some(end) = (i + 1..n).find(|&j| chars[j] == '`')
+                && end > i + 1
+            {
+                let inner: String = chars[i + 1..end].iter().collect();
+                out.push_str("<code>");
+                out.push_str(&escape_html_text(&inner));
+                out.push_str("</code>");
+                i = end + 1;
+                continue;
+            }
+        }
+        if chars[i] == '*' && (i + 1 >= n || chars[i + 1] != '*') {
+            if let Some(end) = (i + 1..n).find(|&j| chars[j] == '*')
+                && end > i + 1
+            {
+                let inner: String = chars[i + 1..end].iter().collect();
+                out.push_str("<em>");
+                out.push_str(&escape_html_text(&inner));
+                out.push_str("</em>");
+                i = end + 1;
+                continue;
+            }
+        }
+        out.push_str(&escape_html_text(&chars[i].to_string()));
+        i += 1;
+    }
+    out
+}
+
+pub fn export_docx_markdown(doc: &DocxModel) -> String {
+    let mut md = format!("# {}\n\n", doc.title.trim());
+    if let Some(sub) = doc.subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
+        md.push_str(&format!("> {}\n\n", sub.trim()));
+    }
+    let meta: Vec<String> = [
+        doc.author
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|a| format!("作者：{a}")),
+        doc.date
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| format!("日期：{d}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !meta.is_empty() {
+        md.push_str(&format!("*{}*\n\n---\n\n", meta.join(" · ")));
+    }
+    for block in &doc.blocks {
+        match block {
+            DocBlock::Heading { level, text } => {
+                let hashes = "#".repeat((*level as usize).clamp(1, 4));
+                md.push_str(&format!("{hashes} {}\n\n", text.trim()));
+            }
+            DocBlock::Paragraph { text, .. } => {
+                md.push_str(&format!("{}\n\n", text.trim()));
+            }
+            DocBlock::BulletList { items } => {
+                for it in items {
+                    md.push_str(&format!("- {}\n", it.trim()));
+                }
+                md.push('\n');
+            }
+            DocBlock::NumberedList { items } => {
+                for (i, it) in items.iter().enumerate() {
+                    md.push_str(&format!("{}. {}\n", i + 1, it.trim()));
+                }
+                md.push('\n');
+            }
+            DocBlock::Callout { title, text, .. } => {
+                if let Some(t) = title.as_deref().filter(|s| !s.trim().is_empty()) {
+                    md.push_str(&format!("> **{}**\n>\n", t.trim()));
+                }
+                for line in text.lines() {
+                    md.push_str(&format!("> {line}\n"));
+                }
+                md.push('\n');
+            }
+            DocBlock::Quote { text, attribution } => {
+                md.push_str(&format!("> *{}*\n", text.trim()));
+                if let Some(a) = attribution.as_deref().filter(|s| !s.trim().is_empty()) {
+                    md.push_str(&format!("> — {a}\n"));
+                }
+                md.push('\n');
+            }
+            DocBlock::CodeBlock { language, code } => {
+                let lang = language.as_deref().unwrap_or("");
+                md.push_str(&format!("```{lang}\n{code}\n```\n\n"));
+            }
+            DocBlock::Table { headers, rows } => {
+                if !headers.is_empty() {
+                    md.push_str(&format!("| {} |\n", headers.join(" | ")));
+                    let sep: Vec<&str> = headers.iter().map(|_| "---").collect();
+                    md.push_str(&format!("| {} |\n", sep.join(" | ")));
+                }
+                for r in rows {
+                    md.push_str(&format!("| {} |\n", r.join(" | ")));
+                }
+                md.push('\n');
+            }
+            DocBlock::Divider => {
+                md.push_str("---\n\n");
+            }
+        }
+    }
+    md
+}
+
+pub fn export_docx_html(doc: &DocxModel) -> String {
+    let mut body = String::new();
+    if let Some(hdr) = doc.header.as_deref().filter(|s| !s.trim().is_empty()) {
+        body.push_str(&format!(
+            "<div class=\"doc-header\">{}</div>",
+            escape_html_text(hdr)
+        ));
+    }
+    body.push_str(&format!("<h1>{}</h1>", escape_html_text(&doc.title)));
+    if let Some(sub) = doc.subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
+        body.push_str(&format!("<p class=\"subtitle\">{}</p>", escape_html_text(sub)));
+    }
+    let meta: Vec<String> = [
+        doc.author
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|a| format!("作者：{}", escape_html_text(a))),
+        doc.date
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| format!("日期：{}", escape_html_text(d))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !meta.is_empty() {
+        body.push_str(&format!("<div class=\"meta\">{}</div>", meta.join(" · ")));
+    }
+    for block in &doc.blocks {
+        match block {
+            DocBlock::Heading { level, text } => {
+                let tag = match level {
+                    1 => "h2",
+                    2 => "h3",
+                    _ => "h4",
+                };
+                body.push_str(&format!("<{tag}>{}</{tag}>", escape_html_text(text)));
+            }
+            DocBlock::Paragraph { text, align } => {
+                let st = align
+                    .as_deref()
+                    .filter(|a| matches!(*a, "center" | "right" | "justify"))
+                    .map(|a| format!(" style=\"text-align:{a}\""))
+                    .unwrap_or_default();
+                let html_lines = text
+                    .split('\n')
+                    .map(render_inline_html)
+                    .collect::<Vec<_>>()
+                    .join("<br/>");
+                body.push_str(&format!("<p{st}>{html_lines}</p>"));
+            }
+            DocBlock::BulletList { items } => {
+                body.push_str("<ul>");
+                for it in items {
+                    body.push_str(&format!("<li>{}</li>", render_inline_html(it)));
+                }
+                body.push_str("</ul>");
+            }
+            DocBlock::NumberedList { items } => {
+                body.push_str("<ol>");
+                for it in items {
+                    body.push_str(&format!("<li>{}</li>", render_inline_html(it)));
+                }
+                body.push_str("</ol>");
+            }
+            DocBlock::Callout { tone, title, text } => {
+                let cls = tone.as_deref().unwrap_or("info");
+                body.push_str(&format!("<div class=\"callout callout-{cls}\">"));
+                if let Some(t) = title.as_deref().filter(|s| !s.trim().is_empty()) {
+                    body.push_str(&format!(
+                        "<div class=\"callout-title\">{}</div>",
+                        escape_html_text(t)
+                    ));
+                }
+                body.push_str(&format!("<div>{}</div></div>", render_inline_html(text)));
+            }
+            DocBlock::Quote { text, attribution } => {
+                body.push_str(&format!(
+                    "<blockquote><p>{}</p>{}</blockquote>",
+                    render_inline_html(text),
+                    attribution
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|a| format!("<cite>— {}</cite>", escape_html_text(a)))
+                        .unwrap_or_default()
+                ));
+            }
+            DocBlock::CodeBlock { language, code } => {
+                let badge = language
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|l| format!("<div class=\"code-lang\">{}</div>", escape_html_text(l)))
+                    .unwrap_or_default();
+                body.push_str(&format!(
+                    "<div class=\"code-wrap\">{badge}<pre><code>{}</code></pre></div>",
+                    escape_html_text(code)
+                ));
+            }
+            DocBlock::Table { headers, rows } => {
+                body.push_str("<table>");
+                if !headers.is_empty() {
+                    body.push_str("<thead><tr>");
+                    for h in headers {
+                        body.push_str(&format!("<th>{}</th>", escape_html_text(h)));
+                    }
+                    body.push_str("</tr></thead>");
+                }
+                body.push_str("<tbody>");
+                for r in rows {
+                    body.push_str("<tr>");
+                    for c in r {
+                        body.push_str(&format!("<td>{}</td>", render_inline_html(c)));
+                    }
+                    body.push_str("</tr>");
+                }
+                body.push_str("</tbody></table>");
+            }
+            DocBlock::Divider => body.push_str("<hr/>"),
+        }
+    }
+    if let Some(ftr) = doc.footer.as_deref().filter(|s| !s.trim().is_empty()) {
+        body.push_str(&format!(
+            "<div class=\"doc-footer\">{}</div>",
+            escape_html_text(ftr)
+        ));
+    }
+
+    format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<title>{}</title>
+<style>
+@page {{ size: A4; margin: 22mm 20mm; }}
+body {{ font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif; color: #1F1E1D; line-height: 1.75; max-width: 740px; margin: 0 auto; padding: 28px 24px; background: #fff; }}
+h1 {{ font-size: 28px; margin: 0 0 8px; letter-spacing: -0.02em; }}
+h2 {{ font-size: 20px; margin: 28px 0 10px; padding-bottom: 6px; border-bottom: 2px solid #D97757; }}
+h3 {{ font-size: 16px; margin: 20px 0 8px; }}
+h4 {{ font-size: 14.5px; margin: 16px 0 6px; color: #44403C; }}
+.subtitle {{ color: #6B6A65; font-size: 15px; margin: 0 0 14px; }}
+.meta {{ color: #8C8B85; font-size: 12.5px; padding-bottom: 14px; border-bottom: 1px solid #E5E3DC; margin-bottom: 20px; }}
+.doc-header {{ text-align: right; color: #8C8B85; font-size: 12px; border-bottom: 1px solid #ECEAE3; padding-bottom: 6px; margin-bottom: 18px; }}
+.doc-footer {{ text-align: center; color: #8C8B85; font-size: 12px; border-top: 1px solid #ECEAE3; padding-top: 10px; margin-top: 32px; }}
+p {{ margin: 0 0 12px; font-size: 14.5px; }}
+ul, ol {{ padding-left: 22px; margin: 0 0 14px; font-size: 14.5px; }}
+li {{ margin-bottom: 5px; }}
+code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; background: #F4F2EC; color: #B45309; padding: 1px 5px; border-radius: 4px; }}
+.code-wrap {{ background: #F6F5F1; border: 1px solid #E5E3DC; border-radius: 8px; padding: 12px 14px; margin: 14px 0; }}
+.code-lang {{ font-size: 11px; font-weight: 600; color: #8C8B85; margin-bottom: 6px; text-transform: uppercase; }}
+pre {{ margin: 0; overflow-x: auto; }}
+pre code {{ background: none; color: #1F1E1D; padding: 0; font-size: 12.5px; }}
+blockquote {{ margin: 14px 0; padding: 8px 16px; border-left: 4px solid #D1CFC7; color: #52514D; font-style: italic; }}
+blockquote cite {{ display: block; margin-top: 4px; font-style: normal; font-size: 12.5px; color: #8C8B85; }}
+.callout {{ margin: 14px 0; padding: 12px 16px; border-radius: 8px; border-left: 4px solid #2563EB; background: #F4F6FA; font-size: 14px; }}
+.callout-tip {{ border-left-color: #059669; background: #ECFDF5; }}
+.callout-warn {{ border-left-color: #D97706; background: #FFFBEB; }}
+.callout-note {{ border-left-color: #7C3AED; background: #F5F3FF; }}
+.callout-title {{ font-weight: 600; margin-bottom: 4px; }}
+table {{ width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 13.5px; }}
+th, td {{ border: 1px solid #E5E3DC; padding: 8px 11px; text-align: left; }}
+th {{ background: #F4F2EC; font-weight: 600; }}
+tbody tr:nth-child(even) {{ background: #FAF9F6; }}
+hr {{ border: none; border-top: 1px solid #E5E3DC; margin: 22px 0; }}
+</style>
+</head>
+<body>{body}</body>
+</html>"#,
+        escape_html_text(&doc.title)
+    )
+}
+
+pub fn export_docx(
+    doc: &DocxModel,
+    format: DocxExportFormat,
+    out_path: impl AsRef<Path>,
+) -> Result<u64> {
+    let out_path = out_path.as_ref();
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    match format {
+        DocxExportFormat::Docx => write_docx(out_path, doc)?,
+        DocxExportFormat::Html => fs::write(out_path, export_docx_html(doc))?,
+        DocxExportFormat::Markdown => fs::write(out_path, export_docx_markdown(doc))?,
+        DocxExportFormat::Pdf => {
+            let html = export_docx_html(doc);
+            render_html_to_pdf(&html, out_path)?;
+        }
+    }
+    Ok(fs::metadata(out_path).map(|m| m.len()).unwrap_or(0))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentationExportFormat {

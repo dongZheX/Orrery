@@ -889,7 +889,7 @@ export const DEFAULT_COMPANION_CARE: CompanionCareConfig = {
   total_compactions: 0,
   total_archived_messages: 0,
   screen_context_awareness: true,
-  calendar_meeting_alerts: true,
+  calendar_meeting_alerts: false,
   sentinel_guard_enabled: true,
   daily_plan_prompt_enabled: true,
   daily_plan_prompt_time: "09:30",
@@ -1469,6 +1469,12 @@ export function PetAvatar({
   const stage = petEvolutionStage(level);
   const effectiveAccessory =
     accessoryOverride ?? resolveEffectiveAccessory(pet, pose);
+  const effective3DAccessory: Exclude<PetAccessory, "auto"> =
+    accessoryOverride !== undefined
+      ? accessoryOverride
+      : pet.accessory === "auto"
+      ? "none"
+      : effectiveAccessory;
 
   const isCompact = size <= 34;
 
@@ -4989,7 +4995,7 @@ export function PetAvatar({
             size={size}
             emotion={emotion}
             pose={pose}
-            accessory={effectiveAccessory}
+            accessory={effective3DAccessory}
             eyeOffset={eyeOffset}
             cameraOffsetY={0}
             cameraZoom={1.06}
@@ -5064,7 +5070,7 @@ export function PetAvatar({
               size={size}
               emotion={emotion}
               pose={pose}
-              accessory={effectiveAccessory}
+              accessory={effective3DAccessory}
               eyeOffset={eyeOffset}
               cameraOffsetY={matchedCustomAvatar.camera_offset_y}
               cameraZoom={matchedCustomAvatar.camera_zoom}

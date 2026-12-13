@@ -55,6 +55,8 @@ function designKindLabel(kind: Artifact["kind"]): string {
       return "Mermaid 图表";
     case "whiteboard":
       return "协作白板";
+    case "design":
+      return "Orrery Design 画布";
     case "pptx":
       return "PPT 演示";
     case "xlsx":
@@ -133,7 +135,7 @@ export function DesignView({
     directions.find((d) => d.id === selectedDirectionId) ?? directions[0];
 
   const designArtifacts = artifacts.filter((a) =>
-    ["react", "html", "svg", "mermaid", "whiteboard", "pptx", "xlsx"].includes(
+    ["design", "react", "html", "svg", "mermaid", "whiteboard", "pptx", "xlsx"].includes(
       a.kind
     )
   );
@@ -151,6 +153,14 @@ export function DesignView({
   };
 
   const templates = [
+    {
+      title: "小红书 3:4 组图 / 多画板配图",
+      badge: "Design 画布",
+      desc: "一键生成 6 张 1080×1440 竖版配图，在无限画布并排预览、点选单张微调并批量导出 PNG",
+      icon: Palette,
+      prompt:
+        "请使用 design_canvas_upsert 工具（preset='xiaohongshu_3_4'，1080×1440）创作一套 6 张小红书 3:4 竖版专题配图（封面 + 痛点 + 核心数据对比 + 产品亮点 + 场景演示 + 总结互动），统一视觉风格并做好高对比度排版，放在右侧 Orrery Design 多画板画布上。",
+    },
     {
       title: "可交互 PPT 演示文稿",
       badge: "PPTMaster",

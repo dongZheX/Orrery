@@ -29,6 +29,9 @@ import {
 } from "lucide-react";
 import { api, isTauriRuntime } from "../api";
 import type {
+  AcpHarnessConfig,
+  AcpHarnessDescriptor,
+  AcpInitializeInfo,
   AppSettings,
   ComputerUseWindowInfo,
   DreamCandidate,
@@ -138,6 +141,7 @@ export type SettingsTab =
   | "memory"
   | "skills"
   | "mcp"
+  | "acp"
   | "computer_use"
   | "sync"
   | "general"
@@ -245,6 +249,24 @@ export function SettingsModal({
   const [mcpTools, setMcpTools] = useState<McpToolInfo[]>([]);
   const [mcpNotice, setMcpNotice] = useState<string | null>(null);
 
+  // ACP external harness registry & probe state
+  const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessDescriptor[]>([]);
+  const [acpLoading, setAcpLoading] = useState(false);
+  const [acpTests, setAcpTests] = useState<
+    Record<
+      string,
+      {
+        status: "idle" | "testing" | "ok" | "error";
+        message?: string;
+        info?: AcpInitializeInfo;
+      }
+    >
+  >({});
+  const [acpCustomName, setAcpCustomName] = useState("");
+  const [acpCustomCmd, setAcpCustomCmd] = useState("");
+  const [acpCustomArgs, setAcpCustomArgs] = useState("");
+  const [acpCustomModel, setAcpCustomModel] = useState("");
+
   // Accessibility trust status
   const [axTrusted, setAxTrusted] = useState<boolean | null>(null);
   const [settingsSkillCategory, setSettingsSkillCategory] =
@@ -304,6 +326,155 @@ export function SettingsModal({
       refreshCuWindows();
     }
   }, [tab, refreshCuWindows]);
+
+  const refreshAcpHarnesses = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    setAcpLoading(true);
+    try {
+      const list = await api.listAcpHarnesses();
+      setAcpHarnesses(list);
+    } catch (e) {
+      console.error("Failed to list ACP harnesses:", e);
+    } finally {
+      setAcpLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab === "acp" && isTauriRuntime()) {
+      refreshAcpHarnesses();
+    }
+  }, [tab, refreshAcpHarnesses]);
+
+  const upsertAcpOverride = (
+    desc: AcpHarnessDescriptor,
+    patch: Partial<AcpHarnessConfig>
+  ) => {
+    const list = draft.acp_harnesses ?? [];
+    const idx = list.findIndex((h) => h.id === desc.id);
+    const nextItem: AcpHarnessConfig =
+      idx >= 0
+        ? { ...list[idx], ...patch }
+        : {
+            id: desc.id,
+            name: desc.name,
+            command: desc.command,
+            args: desc.args,
+            env: desc.env ?? {},
+            enabled: desc.enabled,
+            auto_approve: desc.auto_approve,
+            default_model: desc.default_model ?? null,
+            description: desc.description,
+            ...patch,
+          };
+    const nextList =
+      idx >= 0
+        ? list.map((h, i) => (i === idx ? nextItem : h))
+        : [...list, nextItem];
+    setDraft({ ...draft, acp_harnesses: nextList });
+    setAcpHarnesses((prev) =>
+      prev.map((h) =>
+        h.id === desc.id
+          ? {
+              ...h,
+              enabled: nextItem.enabled,
+              auto_approve: nextItem.auto_approve,
+              default_model: nextItem.default_model ?? null,
+            }
+          : h
+      )
+    );
+  };
+
+  const handleAddCustomAcp = async () => {
+    if (!acpCustomName.trim() || !acpCustomCmd.trim()) return;
+    const baseId =
+      acpCustomName
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/^-+|-+$/g, "") || `acp-${Date.now()}`;
+    const existingIds = new Set([
+      ...acpHarnesses.map((h) => h.id),
+      ...(draft.acp_harnesses ?? []).map((h) => h.id),
+    ]);
+    let id = baseId;
+    let n = 2;
+    while (existingIds.has(id)) {
+      id = `${baseId}-${n++}`;
+    }
+    const cfg: AcpHarnessConfig = {
+      id,
+      name: acpCustomName.trim(),
+      command: acpCustomCmd.trim(),
+      args: acpCustomArgs
+        .split(/\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+      env: {},
+      enabled: true,
+      auto_approve: false,
+      default_model: acpCustomModel.trim() || null,
+      description: `自定义 ACP Harness (${acpCustomCmd.trim()})`,
+    };
+    const normalized: AppSettings = {
+      ...buildNormalizedDraft(),
+      acp_harnesses: [...(draft.acp_harnesses ?? []), cfg],
+    };
+    setDraft(normalized);
+    setAcpCustomName("");
+    setAcpCustomCmd("");
+    setAcpCustomArgs("");
+    setAcpCustomModel("");
+    if (isTauriRuntime()) {
+      await onSave(normalized);
+      await refreshAcpHarnesses();
+    }
+  };
+
+  const handleDeleteCustomAcp = async (id: string) => {
+    const normalized: AppSettings = {
+      ...buildNormalizedDraft(),
+      acp_harnesses: (draft.acp_harnesses ?? []).filter((h) => h.id !== id),
+    };
+    setDraft(normalized);
+    if (isTauriRuntime()) {
+      await onSave(normalized);
+      await refreshAcpHarnesses();
+    }
+  };
+
+  const handleTestAcp = async (desc: AcpHarnessDescriptor) => {
+    if (!isTauriRuntime()) return;
+    setAcpTests((prev) => ({
+      ...prev,
+      [desc.id]: { status: "testing", message: "正在执行 ACP initialize 握手..." },
+    }));
+    try {
+      await onSave(buildNormalizedDraft());
+      const info = await api.testAcpHarness(
+        desc.id,
+        draft.default_workspace || null
+      );
+      setAcpTests((prev) => ({
+        ...prev,
+        [desc.id]: {
+          status: "ok",
+          info,
+          message: `${info.server_name} v${info.server_version}${
+            info.available_models.length > 0
+              ? ` · ${info.available_models.length} 个模型`
+              : ""
+          }`,
+        },
+      }));
+    } catch (e) {
+      setAcpTests((prev) => ({
+        ...prev,
+        [desc.id]: { status: "error", message: String(e) },
+      }));
+    }
+  };
 
   const parseModelList = (raw: string): string[] =>
     raw
@@ -605,6 +776,7 @@ export function SettingsModal({
                 { id: "memory", label: "记忆与做梦", icon: Brain },
                 { id: "skills", label: "Skills 技能", icon: Sparkles },
                 { id: "mcp", label: "MCP 服务", icon: Plug },
+                { id: "acp", label: "ACP 外部引擎", icon: Zap },
                 { id: "computer_use", label: "计算机使用", icon: Monitor },
                 { id: "sync", label: "坚果云 / WebDAV", icon: Cloud },
                 { id: "shortcuts", label: "快捷键", icon: Keyboard },
@@ -1154,6 +1326,184 @@ export function SettingsModal({
                     ))}
                   </div>
                 )}
+              </div>
+            )}
+
+            {tab === "acp" && (
+              <div className="space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <p className="text-[var(--text-secondary)] leading-relaxed">
+                    通过标准 <strong>ACP（Agent Client Protocol）</strong> 协议直接接入本地开源 Agent Harness，例如{" "}
+                    <code className="font-code text-[11px]">agy acp</code>、
+                    <code className="font-code text-[11px]">gemini --acp</code>、
+                    <code className="font-code text-[11px]">claude-code-acp</code>、
+                    <code className="font-code text-[11px]">codex-acp</code> 或{" "}
+                    <code className="font-code text-[11px]">opencode acp</code>。
+                    在对话输入框右下角的模型菜单中即可一键切换。
+                  </p>
+                  <button
+                    onClick={refreshAcpHarnesses}
+                    disabled={acpLoading}
+                    className="shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] text-xs cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${acpLoading ? "animate-spin" : ""}`}
+                    />
+                    重新探测
+                  </button>
+                </div>
+
+                <div className="space-y-2.5">
+                  {acpHarnesses.map((h) => {
+                    const testState = acpTests[h.id];
+                    return (
+                      <div
+                        key={h.id}
+                        className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-main)] space-y-2"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 ${
+                                  h.available
+                                    ? "bg-emerald-500"
+                                    : "bg-[var(--text-muted)]/40"
+                                }`}
+                              />
+                              <span className="font-semibold text-[var(--text-primary)]">
+                                {h.name}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                  h.available
+                                    ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                                    : "bg-[var(--bg-subtle)] text-[var(--text-muted)]"
+                                }`}
+                              >
+                                {h.available ? "已就绪" : "未检测到"}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+                              {h.description}
+                            </p>
+                            <div className="font-code text-[10.5px] text-[var(--text-muted)] mt-1 truncate">
+                              {h.command} {h.args.join(" ")}
+                              {h.resolved_path ? `  (${h.resolved_path})` : ""}
+                            </div>
+                            {!h.available && h.install_hint && (
+                              <div className="text-[10.5px] text-amber-700 dark:text-amber-300 mt-1">
+                                安装提示：<span className="font-code">{h.install_hint}</span>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <label
+                              className="flex items-center gap-1 text-[11px] text-[var(--text-secondary)] cursor-pointer select-none"
+                              title="自动批准该 ACP Harness 的工具权限请求"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={h.auto_approve}
+                                onChange={(e) =>
+                                  upsertAcpOverride(h, {
+                                    auto_approve: e.target.checked,
+                                  })
+                                }
+                                className="accent-[#D97757] cursor-pointer"
+                              />
+                              自动审批
+                            </label>
+                            <button
+                              onClick={() => handleTestAcp(h)}
+                              disabled={
+                                !h.available || testState?.status === "testing"
+                              }
+                              className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] text-[11px] disabled:opacity-40 cursor-pointer"
+                            >
+                              {testState?.status === "testing"
+                                ? "握手中..."
+                                : "测试握手"}
+                            </button>
+                            {!h.builtin && (
+                              <button
+                                onClick={() => handleDeleteCustomAcp(h.id)}
+                                className="p-1 text-[var(--text-muted)] hover:text-red-500 cursor-pointer"
+                                title="删除自定义 ACP"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {testState && testState.status !== "idle" && (
+                          <div
+                            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] ${
+                              testState.status === "ok"
+                                ? "bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-400"
+                                : testState.status === "error"
+                                ? "bg-red-500/10 border border-red-500/25 text-red-600 dark:text-red-400"
+                                : "bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+                            }`}
+                          >
+                            {testState.status === "testing" && (
+                              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                            )}
+                            {testState.status === "ok" && (
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            {testState.status === "error" && (
+                              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            <span className="break-words">{testState.message}</span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* 添加自定义 ACP Harness */}
+                <div className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] space-y-2">
+                  <div className="font-semibold text-xs">添加自定义 ACP Harness</div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      value={acpCustomName}
+                      onChange={(e) => setAcpCustomName(e.target.value)}
+                      placeholder="名称（如 Goose ACP）"
+                      className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-main)] border border-[var(--border-subtle)] outline-none"
+                    />
+                    <input
+                      value={acpCustomCmd}
+                      onChange={(e) => setAcpCustomCmd(e.target.value)}
+                      placeholder="命令（如 goose 或 npx）"
+                      className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-main)] border border-[var(--border-subtle)] font-code text-xs outline-none"
+                    />
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      value={acpCustomArgs}
+                      onChange={(e) => setAcpCustomArgs(e.target.value)}
+                      placeholder="参数（空格分隔，如 acp --stdio）"
+                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-main)] border border-[var(--border-subtle)] font-code text-xs outline-none"
+                    />
+                    <input
+                      value={acpCustomModel}
+                      onChange={(e) => setAcpCustomModel(e.target.value)}
+                      placeholder="可选默认模型 ID"
+                      className="w-40 px-2.5 py-1.5 rounded-lg bg-[var(--bg-main)] border border-[var(--border-subtle)] font-code text-xs outline-none"
+                    />
+                    <button
+                      onClick={handleAddCustomAcp}
+                      disabled={!acpCustomName.trim() || !acpCustomCmd.trim()}
+                      className="px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white disabled:opacity-40 cursor-pointer shrink-0"
+                    >
+                      添加
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
 

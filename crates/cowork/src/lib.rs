@@ -497,7 +497,7 @@ pub fn cowork_tool_definitions() -> Vec<ToolDefinition> {
                     "title": { "type": "string" },
                     "kind": {
                         "type": "string",
-                        "enum": ["code", "html", "react", "svg", "mermaid", "markdown", "whiteboard"]
+                        "enum": ["code", "html", "react", "svg", "mermaid", "markdown", "whiteboard", "design"]
                     },
                     "language": { "type": "string" },
                     "content": { "type": "string", "description": "Full artifact source code or Whiteboard JSON" }

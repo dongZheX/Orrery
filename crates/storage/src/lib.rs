@@ -94,6 +94,7 @@ impl Storage {
                 model TEXT NOT NULL,
                 project_id TEXT,
                 workspace_dir TEXT,
+                acp_harness_id TEXT,
                 pinned INTEGER NOT NULL DEFAULT 0,
                 archived INTEGER NOT NULL DEFAULT 0,
                 sync_version INTEGER NOT NULL DEFAULT 1,
@@ -195,6 +196,7 @@ impl Storage {
 
         // Safe additive migration for existing DBs
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN project_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN acp_harness_id TEXT", []);
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -322,8 +324,8 @@ impl Storage {
     pub fn create_session(&self, session: &Session) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute(
-            "INSERT INTO sessions (id, title, mode, provider, model, project_id, workspace_dir, pinned, archived, sync_version, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO sessions (id, title, mode, provider, model, project_id, workspace_dir, pinned, archived, sync_version, created_at, updated_at, acp_harness_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 session.id,
                 session.title,
@@ -337,6 +339,7 @@ impl Storage {
                 session.sync_version,
                 session.created_at.to_rfc3339(),
                 session.updated_at.to_rfc3339(),
+                session.acp_harness_id,
             ],
         )
         .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -346,8 +349,8 @@ impl Storage {
     pub fn upsert_session(&self, session: &Session) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute(
-            "INSERT INTO sessions (id, title, mode, provider, model, project_id, workspace_dir, pinned, archived, sync_version, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO sessions (id, title, mode, provider, model, project_id, workspace_dir, pinned, archived, sync_version, created_at, updated_at, acp_harness_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 mode = excluded.mode,
@@ -358,7 +361,8 @@ impl Storage {
                 pinned = excluded.pinned,
                 archived = excluded.archived,
                 sync_version = excluded.sync_version,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                acp_harness_id = excluded.acp_harness_id",
             params![
                 session.id,
                 session.title,
@@ -372,6 +376,7 @@ impl Storage {
                 session.sync_version,
                 session.created_at.to_rfc3339(),
                 session.updated_at.to_rfc3339(),
+                session.acp_harness_id,
             ],
         )
         .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -382,7 +387,7 @@ impl Storage {
         let conn = self.lock_conn()?;
         let row = conn
             .query_row(
-                "SELECT id, title, mode, provider, model, project_id, workspace_dir, pinned, archived, sync_version, created_at, updated_at
+                "SELECT id, title, mode, provider, model, project_id, workspace_dir, pinned, archived, sync_version, created_at, updated_at, acp_harness_id
                  FROM sessions WHERE id = ?1",
                 params![id],
                 Self::row_to_session,
@@ -395,10 +400,10 @@ impl Storage {
     pub fn list_sessions(&self, include_archived: bool) -> Result<Vec<Session>> {
         let conn = self.lock_conn()?;
         let sql = if include_archived {
-            "SELECT id, title, mode, provider, model, project_id, workspace_dir, pinned, archived, sync_version, created_at, updated_at
+            "SELECT id, title, mode, provider, model, project_id, workspace_dir, pinned, archived, sync_version, created_at, updated_at, acp_harness_id
              FROM sessions ORDER BY pinned DESC, updated_at DESC"
         } else {
-            "SELECT id, title, mode, provider, model, project_id, workspace_dir, pinned, archived, sync_version, created_at, updated_at
+            "SELECT id, title, mode, provider, model, project_id, workspace_dir, pinned, archived, sync_version, created_at, updated_at, acp_harness_id
              FROM sessions WHERE archived = 0 ORDER BY pinned DESC, updated_at DESC"
         };
         let mut stmt = conn
@@ -432,7 +437,7 @@ impl Storage {
 
         let mut s = tx
             .query_row(
-                "SELECT id, title, mode, provider, model, project_id, workspace_dir, pinned, archived, sync_version, created_at, updated_at
+                "SELECT id, title, mode, provider, model, project_id, workspace_dir, pinned, archived, sync_version, created_at, updated_at, acp_harness_id
                  FROM sessions WHERE id = ?1",
                 params![id],
                 Self::row_to_session,
@@ -491,6 +496,50 @@ impl Storage {
         Ok(s)
     }
 
+    pub fn set_session_acp_harness(
+        &self,
+        id: &str,
+        acp_harness_id: Option<&str>,
+    ) -> Result<Session> {
+        let normalized = acp_harness_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut s = tx
+            .query_row(
+                "SELECT id, title, mode, provider, model, project_id, workspace_dir, pinned, archived, sync_version, created_at, updated_at, acp_harness_id
+                 FROM sessions WHERE id = ?1",
+                params![id],
+                Self::row_to_session,
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+            .ok_or_else(|| CoreError::NotFound(format!("session {id}")))?;
+
+        s.acp_harness_id = normalized;
+        s.sync_version += 1;
+        s.updated_at = Utc::now();
+
+        tx.execute(
+            "UPDATE sessions SET acp_harness_id = ?1, sync_version = ?2, updated_at = ?3 WHERE id = ?4",
+            params![
+                s.acp_harness_id,
+                s.sync_version,
+                s.updated_at.to_rfc3339(),
+                s.id,
+            ],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(s)
+    }
+
     pub fn delete_session(&self, id: &str) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute("DELETE FROM messages_fts WHERE session_id = ?1", params![id])
@@ -521,6 +570,7 @@ impl Storage {
             model: row.get(4)?,
             project_id: row.get(5)?,
             workspace_dir: row.get(6)?,
+            acp_harness_id: row.get(12)?,
             pinned: row.get::<_, i32>(7)? != 0,
             archived: row.get::<_, i32>(8)? != 0,
             sync_version: row.get(9)?,
@@ -606,6 +656,18 @@ impl Storage {
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(count.max(0) as usize)
+    }
+
+    pub fn latest_message_time(&self, session_id: &str) -> Result<Option<DateTime<Utc>>> {
+        let conn = self.lock_conn()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT MAX(created_at) FROM messages WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(raw.and_then(|s| DateTime::parse_from_rfc3339(&s).ok().map(|dt| dt.with_timezone(&Utc))))
     }
 
     /// Atomically deletes only the specified `older_ids` (and their FTS entries) for `session_id`
@@ -848,7 +910,7 @@ impl Storage {
             let mut stmt = conn
                 .prepare(
                     "SELECT s.id, s.title, s.mode, s.provider, s.model, s.project_id, s.workspace_dir,
-                            s.pinned, s.archived, s.sync_version, s.created_at, s.updated_at
+                            s.pinned, s.archived, s.sync_version, s.created_at, s.updated_at, s.acp_harness_id
                      FROM sessions s
                      WHERE s.archived = 0 AND s.id IN (
                          SELECT id FROM sessions WHERE archived = 0 AND title LIKE ?1 ESCAPE '\\'
@@ -873,7 +935,7 @@ impl Storage {
         let mut stmt = conn
             .prepare(
                 "SELECT s.id, s.title, s.mode, s.provider, s.model, s.project_id, s.workspace_dir,
-                        s.pinned, s.archived, s.sync_version, s.created_at, s.updated_at
+                        s.pinned, s.archived, s.sync_version, s.created_at, s.updated_at, s.acp_harness_id
                  FROM sessions s
                  WHERE s.archived = 0 AND (
                      s.title LIKE ?1 ESCAPE '\\'

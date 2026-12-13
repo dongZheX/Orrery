@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -35,24 +35,36 @@ import {
   exportOfficeDocumentWithDialog,
   exportPresentationWithDialog,
   saveTextWithDialog,
+  type OfficeExportKind,
   type PptExportFormat,
 } from "../utils/exportHelper";
+import {
+  evalSheetFormula,
+  type SheetCellStyle,
+  type SheetChartSpec,
+  type SheetModel,
+  type WorkbookModel,
+} from "../utils/officeFormula";
+import {
+  type DocBlock,
+  type DocxModel,
+} from "./WordStudioPane";
 
-export interface DocxModel {
-  title: string;
-  subtitle?: string | null;
-  blocks: Array<
-    | { type: "heading"; level: number; text: string }
-    | { type: "paragraph"; text: string }
-    | { type: "bullet_list"; items: string[] }
-    | { type: "table"; headers: string[]; rows: string[][] }
-  >;
-}
+const UniverWordStudio = lazy(() =>
+  import("./UniverWordStudio").then((m) => ({ default: m.UniverWordStudio }))
+);
+const UniverExcelStudio = lazy(() =>
+  import("./UniverExcelStudio").then((m) => ({ default: m.UniverExcelStudio }))
+);
 
-export interface WorkbookModel {
-  title: string;
-  sheets: { name: string; rows: string[][] }[];
-}
+export type {
+  DocBlock,
+  DocxModel,
+  SheetCellStyle,
+  SheetChartSpec,
+  SheetModel,
+  WorkbookModel,
+};
 
 export interface SlideItem {
   title: string;
@@ -361,255 +373,8 @@ function analyzeSlideLayout(
   return issues;
 }
 
-function colLetter(idx: number): string {
-  let s = "";
-  let n = idx + 1;
-  while (n > 0) {
-    const rem = (n - 1) % 26;
-    s = String.fromCharCode(65 + rem) + s;
-    n = Math.floor((n - 1) / 26);
-  }
-  return s;
-}
-
-function colIndex(col: string): number {
-  return (
-    col
-      .toUpperCase()
-      .split("")
-      .reduce((acc, ch) => acc * 26 + (ch.charCodeAt(0) - 64), 0) - 1
-  );
-}
-
-function evaluateArithmetic(expr: string): number {
-  let pos = 0;
-  const len = expr.length;
-
-  const skipWs = () => {
-    while (
-      pos < len &&
-      (expr[pos] === " " ||
-        expr[pos] === "\t" ||
-        expr[pos] === "\n" ||
-        expr[pos] === "\r")
-    ) {
-      pos++;
-    }
-  };
-
-  const parseExpression = (): number => {
-    let left = parseTerm();
-    for (;;) {
-      skipWs();
-      const ch = expr[pos];
-      if (ch === "+" || ch === "-") {
-        pos++;
-        const right = parseTerm();
-        left = ch === "+" ? left + right : left - right;
-      } else {
-        break;
-      }
-    }
-    return left;
-  };
-
-  const parseTerm = (): number => {
-    let left = parseUnary();
-    for (;;) {
-      skipWs();
-      const ch = expr[pos];
-      if (ch === "*" || ch === "/") {
-        pos++;
-        const right = parseUnary();
-        left = ch === "*" ? left * right : left / right;
-      } else {
-        break;
-      }
-    }
-    return left;
-  };
-
-  const parseUnary = (): number => {
-    skipWs();
-    const ch = expr[pos];
-    if (ch === "+") {
-      pos++;
-      return parseUnary();
-    }
-    if (ch === "-") {
-      pos++;
-      return -parseUnary();
-    }
-    return parsePrimary();
-  };
-
-  const parsePrimary = (): number => {
-    skipWs();
-    if (pos < len && expr[pos] === "(") {
-      pos++;
-      const val = parseExpression();
-      skipWs();
-      if (expr[pos] !== ")") {
-        throw new Error("Unclosed parenthesis");
-      }
-      pos++;
-      return val;
-    }
-    return parseNumber();
-  };
-
-  const parseNumber = (): number => {
-    skipWs();
-    const start = pos;
-    let hasDigit = false;
-    while (pos < len && expr[pos] >= "0" && expr[pos] <= "9") {
-      hasDigit = true;
-      pos++;
-    }
-    if (pos < len && expr[pos] === ".") {
-      pos++;
-      while (pos < len && expr[pos] >= "0" && expr[pos] <= "9") {
-        hasDigit = true;
-        pos++;
-      }
-    }
-    if (!hasDigit) {
-      throw new Error(`Unexpected token at ${pos}`);
-    }
-    if (pos < len && (expr[pos] === "e" || expr[pos] === "E")) {
-      const expStart = pos;
-      pos++;
-      if (pos < len && (expr[pos] === "+" || expr[pos] === "-")) {
-        pos++;
-      }
-      let hasExpDigit = false;
-      while (pos < len && expr[pos] >= "0" && expr[pos] <= "9") {
-        hasExpDigit = true;
-        pos++;
-      }
-      if (!hasExpDigit) {
-        pos = expStart;
-      }
-    }
-    const num = Number(expr.slice(start, pos));
-    if (Number.isNaN(num)) {
-      throw new Error("Invalid number");
-    }
-    return num;
-  };
-
-  const result = parseExpression();
-  skipWs();
-  if (pos !== len) {
-    throw new Error(`Unexpected trailing character at ${pos}`);
-  }
-  return result;
-}
-
-/**
- * 递归 Excel 公式求值引擎，支持 SUM、AVERAGE/AVG、MIN、MAX、COUNT、
- * 区间（B2:D2）、逗号列表（B2,C2,10）、单元格引用（B2）与算术运算（=B2*C2）。
- */
-export function evalFormula(
-  raw: string,
-  rows: string[][],
-  depth = 0,
-  visited: Set<string> = new Set()
-): string {
-  if (!raw.startsWith("=")) return raw;
-  if (depth > 10) return "#CIRC!";
-
-  const resolveCell = (ci: number, ri: number): string => {
-    const key = `${ci}:${ri}`;
-    if (visited.has(key)) return "#CIRC!";
-    const nextVisited = new Set(visited);
-    nextVisited.add(key);
-    const cellRaw = rows[ri]?.[ci] ?? "";
-    return cellRaw.startsWith("=")
-      ? evalFormula(cellRaw, rows, depth + 1, nextVisited)
-      : cellRaw;
-  };
-
-  try {
-    let expr = raw.slice(1).trim();
-    let sawCirc = false;
-
-    expr = expr.replace(
-      /\b(SUM|AVERAGE|AVG|MIN|MAX|COUNT)\(([^()]+)\)/gi,
-      (_, fnRaw: string, argsStr: string) => {
-        const nums: number[] = [];
-        for (const token of argsStr.split(",").map((t) => t.trim())) {
-          if (!token) continue;
-          const rangeMatch = token.match(/^([A-Z]+)(\d+):([A-Z]+)(\d+)$/i);
-          if (rangeMatch) {
-            const c1 = colIndex(rangeMatch[1]);
-            const r1 = parseInt(rangeMatch[2], 10) - 1;
-            const c2 = colIndex(rangeMatch[3]);
-            const r2 = parseInt(rangeMatch[4], 10) - 1;
-            for (let r = Math.min(r1, r2); r <= Math.max(r1, r2); r++) {
-              for (let c = Math.min(c1, c2); c <= Math.max(c1, c2); c++) {
-                const valStr = resolveCell(c, r);
-                if (valStr === "#CIRC!") {
-                  sawCirc = true;
-                  return "0";
-                }
-                const n = parseFloat(valStr);
-                if (!Number.isNaN(n)) nums.push(n);
-              }
-            }
-          } else {
-            const cellMatch = token.match(/^([A-Z]+)(\d+)$/i);
-            if (cellMatch) {
-              const valStr = resolveCell(
-                colIndex(cellMatch[1]),
-                parseInt(cellMatch[2], 10) - 1
-              );
-              if (valStr === "#CIRC!") {
-                sawCirc = true;
-                return "0";
-              }
-              const n = parseFloat(valStr);
-              if (!Number.isNaN(n)) nums.push(n);
-            } else {
-              const n = parseFloat(token);
-              if (!Number.isNaN(n)) nums.push(n);
-            }
-          }
-        }
-        const fn = fnRaw.toUpperCase();
-        if (fn === "COUNT") return String(nums.length);
-        if (nums.length === 0) return "0";
-        if (fn === "MIN") return `(${Math.min(...nums)})`;
-        if (fn === "MAX") return `(${Math.max(...nums)})`;
-        const sum = nums.reduce((a, b) => a + b, 0);
-        if (fn === "SUM") return `(${sum})`;
-        return `(${sum / nums.length})`;
-      }
-    );
-
-    if (sawCirc) return "#CIRC!";
-
-    expr = expr.replace(/\b([A-Z]+)(\d+)\b/gi, (_, c: string, r: string) => {
-      const valStr = resolveCell(colIndex(c), parseInt(r, 10) - 1);
-      if (valStr === "#CIRC!") {
-        sawCirc = true;
-        return "0";
-      }
-      const n = parseFloat(valStr);
-      return Number.isNaN(n) ? "0" : `(${n})`;
-    });
-
-    if (sawCirc) return "#CIRC!";
-
-    if (!/^[0-9eE+\-*/().\s]+$/.test(expr)) {
-      return "#ERR";
-    }
-    const result = evaluateArithmetic(expr);
-    if (!Number.isFinite(result)) return "#DIV/0!";
-    return Number.isInteger(result) ? String(result) : result.toFixed(2);
-  } catch {
-    return "#ERR";
-  }
+export function evalFormula(raw: string, rows: string[][]): string {
+  return evalSheetFormula(raw, [{ name: "Sheet1", rows }], 0);
 }
 
 interface Props {
@@ -624,6 +389,8 @@ interface Props {
   onOpenFile: () => void;
   onSave: () => void;
   onAskAssistant?: (prompt: string) => void;
+  docxVersion?: number;
+  xlsxVersion?: number;
   pptxVersion?: number;
 }
 
@@ -639,13 +406,10 @@ export const OfficeStudio = memo(function OfficeStudio({
   onOpenFile,
   onSave,
   onAskAssistant,
+  docxVersion,
+  xlsxVersion,
   pptxVersion,
 }: Props) {
-  const [activeSheetIdx, setActiveSheetIdx] = useState(0);
-  const [selectedCell, setSelectedCell] = useState<{ r: number; c: number }>({
-    r: 1,
-    c: 1,
-  });
   const [activeSlideIdx, setActiveSlideIdx] = useState(0);
   const [presenting, setPresenting] = useState(false);
   const [showSlideRail, setShowSlideRail] = useState(true);
@@ -653,11 +417,12 @@ export const OfficeStudio = memo(function OfficeStudio({
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
   const [qaMenuOpen, setQaMenuOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [docxExportMenuOpen, setDocxExportMenuOpen] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<PptExportFormat | null>(
     null
   );
   const [exportingOfficeDoc, setExportingOfficeDoc] = useState<
-    "docx" | "xlsx" | null
+    OfficeExportKind | null
   >(null);
   const [exportFeedback, setExportFeedback] = useState<{
     message: string;
@@ -684,9 +449,15 @@ export const OfficeStudio = memo(function OfficeStudio({
     pptxData.svg_slides?.length ?? 0
   );
 
-  // Close open slide popovers on outside click or Escape
+  // Close open popovers on outside click or Escape
   useEffect(() => {
-    if (!themeMenuOpen && !templateMenuOpen && !qaMenuOpen && !exportMenuOpen)
+    if (
+      !themeMenuOpen &&
+      !templateMenuOpen &&
+      !qaMenuOpen &&
+      !exportMenuOpen &&
+      !docxExportMenuOpen
+    )
       return;
     const onDown = (e: MouseEvent) => {
       if (
@@ -697,6 +468,7 @@ export const OfficeStudio = memo(function OfficeStudio({
         setTemplateMenuOpen(false);
         setQaMenuOpen(false);
         setExportMenuOpen(false);
+        setDocxExportMenuOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
@@ -705,6 +477,7 @@ export const OfficeStudio = memo(function OfficeStudio({
         setTemplateMenuOpen(false);
         setQaMenuOpen(false);
         setExportMenuOpen(false);
+        setDocxExportMenuOpen(false);
       }
     };
     window.addEventListener("mousedown", onDown);
@@ -713,7 +486,7 @@ export const OfficeStudio = memo(function OfficeStudio({
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey);
     };
-  }, [themeMenuOpen, templateMenuOpen, qaMenuOpen, exportMenuOpen]);
+  }, [themeMenuOpen, templateMenuOpen, qaMenuOpen, exportMenuOpen, docxExportMenuOpen]);
 
   // Highlight newly added/updated slides on incremental AI updates without changing activeSlideIdx
   useEffect(() => {
@@ -758,23 +531,6 @@ export const OfficeStudio = memo(function OfficeStudio({
     lastVersionRef.current = pptxVersion;
   }, [pptxData, pptxVersion, totalSlides]);
 
-  const safeSheetIdx = Math.min(
-    activeSheetIdx,
-    Math.max(0, xlsxData.sheets.length - 1)
-  );
-  const activeSheet = xlsxData.sheets[safeSheetIdx] ?? {
-    name: "工作表1",
-    rows: [[""]],
-  };
-  const evaluatedSheetMatrix = useMemo(
-    () =>
-      activeSheet.rows.map((row) =>
-        row.map((cell) =>
-          cell.startsWith("=") ? evalFormula(cell, activeSheet.rows) : cell
-        )
-      ),
-    [activeSheet.rows]
-  );
   const safeSlideIdx = Math.min(
     activeSlideIdx,
     Math.max(0, totalSlides - 1)
@@ -833,15 +589,17 @@ export const OfficeStudio = memo(function OfficeStudio({
   }, [presenting, presenterOverview, totalSlides]);
 
   const exportCsv = async () => {
-    const sheet = xlsxData.sheets[safeSheetIdx];
+    const sheet = xlsxData.sheets[0];
     if (!sheet) return;
     const csv = sheet.rows
-      .map((r, ri) =>
+      .map((r) =>
         r
-          .map(
-            (c, ci) =>
-              `"${(evaluatedSheetMatrix[ri]?.[ci] ?? evalFormula(c, sheet.rows)).replace(/"/g, '""')}"`
-          )
+          .map((c) => {
+            const val = c.startsWith("=")
+              ? evalSheetFormula(c, xlsxData.sheets, 0)
+              : c;
+            return `"${val.replace(/"/g, '""')}"`;
+          })
           .join(",")
       )
       .join("\n");
@@ -867,16 +625,18 @@ export const OfficeStudio = memo(function OfficeStudio({
     }
   };
 
-  const handleExportOfficeDoc = async (kind: "docx" | "xlsx") => {
+  const handleExportOfficeDoc = async (kind: OfficeExportKind) => {
+    setDocxExportMenuOpen(false);
     setExportingOfficeDoc(kind);
     setExportFeedback(null);
     try {
-      const title =
-        kind === "docx"
-          ? docxData.title || "Word文档"
-          : xlsxData.title || "Excel工作簿";
-      const modelJson =
-        kind === "docx" ? JSON.stringify(docxData) : JSON.stringify(xlsxData);
+      const isDocx = kind.startsWith("docx");
+      const title = isDocx
+        ? docxData.title || "Word文档"
+        : xlsxData.title || "Excel工作簿";
+      const modelJson = isDocx
+        ? JSON.stringify(docxData)
+        : JSON.stringify(xlsxData);
       const res = await exportOfficeDocumentWithDialog({
         title,
         kind,
@@ -923,19 +683,6 @@ export const OfficeStudio = memo(function OfficeStudio({
       setExportingFormat(null);
     }
   };
-
-  const wordCount = useMemo(() => {
-    const allText = docxData.blocks
-      .map((b) =>
-        b.type === "heading" || b.type === "paragraph"
-          ? b.text
-          : b.type === "bullet_list"
-          ? b.items.join(" ")
-          : b.rows.flat().join(" ")
-      )
-      .join(" ");
-    return countDensityUnits(allText);
-  }, [docxData.blocks]);
 
   const isDarkSlide = isDarkColor(pptxData.theme_bg || "#FAF9F5");
 
@@ -1046,21 +793,21 @@ export const OfficeStudio = memo(function OfficeStudio({
 
   return (
     <div className="h-full flex flex-col">
-      {/* Top Kind Switcher Bar */}
-      <div className="flex items-center justify-between px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-main)]">
-        <div className="flex items-center gap-1">
+      {/* Compact Top Kind Switcher & Action Bar */}
+      <div className="flex items-center justify-between gap-2 px-3 py-1 border-b border-[var(--border-subtle)] bg-[var(--bg-main)] shrink-0">
+        <div className="flex items-center gap-0.5 bg-[var(--bg-subtle)]/75 p-0.5 rounded-lg">
           {(
             [
-              { id: "docx", label: "Word 文档", hint: ".docx", icon: FileText },
+              { id: "docx", label: "Word", hint: ".docx", icon: FileText },
               {
                 id: "xlsx",
-                label: "Excel 表格",
+                label: "Excel",
                 hint: ".xlsx",
                 icon: FileSpreadsheet,
               },
               {
                 id: "pptx",
-                label: "Slides 幻灯片",
+                label: "Slides",
                 hint: ".pptx",
                 icon: Presentation,
               },
@@ -1072,10 +819,10 @@ export const OfficeStudio = memo(function OfficeStudio({
                 key={item.id}
                 onClick={() => onChangeKind(item.id)}
                 title={`${item.label} (${item.hint})`}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
+                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11.5px] font-medium cursor-pointer transition-colors ${
                   officeKind === item.id
-                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                    ? "bg-[var(--bg-elevated)] text-[var(--accent)] shadow-2xs"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 }`}
               >
                 <Icon className="w-3.5 h-3.5" />
@@ -1084,62 +831,100 @@ export const OfficeStudio = memo(function OfficeStudio({
             );
           })}
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1 shrink-0">
           {officeKind === "docx" && (
-            <button
-              type="button"
-              onClick={() => void handleExportOfficeDoc("docx")}
-              disabled={exportingOfficeDoc !== null}
-              className="flex items-center gap-1 px-2 py-1 rounded-md text-xs border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
-              title="将当前 Word 文档导出为 .docx 文件"
-            >
-              {exportingOfficeDoc === "docx" ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
-              ) : (
-                <Download className="w-3.5 h-3.5 text-blue-500" />
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setDocxExportMenuOpen((v) => !v)}
+                disabled={exportingOfficeDoc !== null}
+                className="flex items-center gap-1 px-2 py-1 rounded-md text-[11.5px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+                title="导出当前 Word 文档（支持 .docx / PDF / HTML / Markdown）"
+              >
+                {exportingOfficeDoc !== null ? (
+                  <Loader2 className="w-3 h-3 animate-spin text-[var(--accent)]" />
+                ) : (
+                  <Download className="w-3 h-3 text-blue-500" />
+                )}
+                <span>导出</span>
+                <ChevronDown className="w-3 h-3 opacity-65" />
+              </button>
+              {docxExportMenuOpen && (
+                <div className="absolute right-0 mt-1 w-44 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] shadow-xl py-1 z-40 text-xs">
+                  {(
+                    [
+                      { kind: "docx", label: "Word 文档 (.docx)" },
+                      { kind: "docx_pdf", label: "矢量 PDF (.pdf)" },
+                      { kind: "docx_html", label: "独立网页 (.html)" },
+                      { kind: "docx_md", label: "Markdown (.md)" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.kind}
+                      type="button"
+                      onClick={() => void handleExportOfficeDoc(opt.kind)}
+                      className="w-full text-left px-3 py-1.5 hover:bg-[var(--bg-hover)] cursor-pointer"
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               )}
-              <span>导出 .docx</span>
-            </button>
+            </div>
           )}
           {officeKind === "xlsx" && (
-            <>
+            <div className="relative">
               <button
                 type="button"
-                onClick={() => void handleExportOfficeDoc("xlsx")}
+                onClick={() => setDocxExportMenuOpen((v) => !v)}
                 disabled={exportingOfficeDoc !== null}
-                className="flex items-center gap-1 px-2 py-1 rounded-md text-xs border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
-                title="将当前工作簿导出为 .xlsx 文件"
+                className="flex items-center gap-1 px-2 py-1 rounded-md text-[11.5px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+                title="导出当前电子表格（.xlsx / .csv）"
               >
                 {exportingOfficeDoc === "xlsx" ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
+                  <Loader2 className="w-3 h-3 animate-spin text-[var(--accent)]" />
                 ) : (
-                  <Download className="w-3.5 h-3.5 text-emerald-600" />
+                  <Download className="w-3 h-3 text-emerald-600" />
                 )}
-                <span>导出 .xlsx</span>
+                <span>导出</span>
+                <ChevronDown className="w-3 h-3 opacity-65" />
               </button>
-              <button
-                type="button"
-                onClick={exportCsv}
-                className="flex items-center gap-1 px-2 py-1 rounded-md text-xs border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                title="将当前工作表导出为 CSV 文件"
-              >
-                <Download className="w-3.5 h-3.5" /> 导出 CSV
-              </button>
-            </>
+              {docxExportMenuOpen && (
+                <div className="absolute right-0 mt-1 w-40 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] shadow-xl py-1 z-40 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => void handleExportOfficeDoc("xlsx")}
+                    className="w-full text-left px-3 py-1.5 hover:bg-[var(--bg-hover)] cursor-pointer"
+                  >
+                    Excel 工作簿 (.xlsx)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDocxExportMenuOpen(false);
+                      exportCsv();
+                    }}
+                    className="w-full text-left px-3 py-1.5 hover:bg-[var(--bg-hover)] cursor-pointer"
+                  >
+                    CSV 表格 (.csv)
+                  </button>
+                </div>
+              )}
+            </div>
           )}
           <button
             onClick={onOpenFile}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-md text-xs border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] cursor-pointer"
+            className="flex items-center gap-1 px-2 py-1 rounded-md text-[11.5px] border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] cursor-pointer"
             title="打开本地 Office 文档"
           >
-            <FolderOpen className="w-3.5 h-3.5" /> 打开文件
+            <FolderOpen className="w-3 h-3" /> 打开
           </button>
           <button
             onClick={onSave}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-md text-xs bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] cursor-pointer"
-            title="保存当前文档"
+            className="flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] cursor-pointer font-medium"
+            title="保存到当前会话产物"
           >
-            <Save className="w-3.5 h-3.5" /> 保存
+            <Save className="w-3 h-3" /> 保存
           </button>
         </div>
       </div>
@@ -1176,441 +961,43 @@ export const OfficeStudio = memo(function OfficeStudio({
         </div>
       )}
 
-      {/* WORD STUDIO */}
+      {/* WORD STUDIO (Native Univer A4 Engine + Block Co-Edit Mode) */}
       {officeKind === "docx" && (
-        <div className="flex-1 flex flex-col overflow-hidden">
-          <div className="flex items-center justify-between px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[11px]">
-            <div className="flex items-center gap-1.5">
-              <button
-                onClick={() =>
-                  onChangeDocx({
-                    ...docxData,
-                    blocks: [
-                      ...docxData.blocks,
-                      { type: "heading", level: 2, text: "新章节标题" },
-                    ],
-                  })
-                }
-                className="px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] cursor-pointer"
-              >
-                + 标题
-              </button>
-              <button
-                onClick={() =>
-                  onChangeDocx({
-                    ...docxData,
-                    blocks: [
-                      ...docxData.blocks,
-                      { type: "paragraph", text: "" },
-                    ],
-                  })
-                }
-                className="px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] cursor-pointer"
-              >
-                + 段落
-              </button>
-              <button
-                onClick={() =>
-                  onChangeDocx({
-                    ...docxData,
-                    blocks: [
-                      ...docxData.blocks,
-                      {
-                        type: "bullet_list",
-                        items: ["第一条要点", "第二条要点"],
-                      },
-                    ],
-                  })
-                }
-                className="px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] cursor-pointer"
-              >
-                + 列表
-              </button>
-              <button
-                onClick={() =>
-                  onChangeDocx({
-                    ...docxData,
-                    blocks: [
-                      ...docxData.blocks,
-                      {
-                        type: "table",
-                        headers: ["指标", "数值"],
-                        rows: [["响应延迟", "< 100ms"]],
-                      },
-                    ],
-                  })
-                }
-                className="px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] cursor-pointer"
-              >
-                + 表格
-              </button>
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
+              <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)]" />
+              <span>正在启动原生 Word A4 引擎 (Univer)...</span>
             </div>
-            <span className="text-[var(--text-muted)]">约 {wordCount} 字</span>
-          </div>
-
-          <div className="flex-1 overflow-auto p-6 bg-[var(--bg-sidebar)]">
-            <div className="max-w-[680px] mx-auto bg-white text-[#1F1E1D] rounded-xl shadow-sm border border-black/10 p-8 space-y-4">
-              <input
-                value={docxData.title}
-                placeholder="文档标题..."
-                onChange={(e) =>
-                  onChangeDocx({ ...docxData, title: e.target.value })
-                }
-                className="w-full font-editorial text-2xl font-bold outline-none bg-transparent"
-              />
-              <input
-                value={docxData.subtitle ?? ""}
-                placeholder="文档副标题..."
-                onChange={(e) =>
-                  onChangeDocx({ ...docxData, subtitle: e.target.value })
-                }
-                className="w-full text-sm text-[#6B6A65] outline-none bg-transparent"
-              />
-              <hr className="border-[#E5E3DC]" />
-              {docxData.blocks.length === 0 && (
-                <div className="py-10 text-center text-xs text-[#8C8B85] select-none">
-                  空白文档 · 点击上方按钮添加标题、段落、列表或表格，也可以让 AI 直接起草
-                </div>
-              )}
-              {docxData.blocks.map((block, idx) => (
-                <div key={idx} className="group relative pr-6">
-                  <button
-                    onClick={() =>
-                      onChangeDocx({
-                        ...docxData,
-                        blocks: docxData.blocks.filter((_, i) => i !== idx),
-                      })
-                    }
-                    className="opacity-0 group-hover:opacity-100 absolute right-0 top-1 p-1 text-red-400 hover:text-red-600 cursor-pointer"
-                    title="删除此区块"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                  {block.type === "heading" && (
-                    <input
-                      value={block.text}
-                      placeholder="输入章节标题..."
-                      onChange={(e) => {
-                        const next = [...docxData.blocks];
-                        next[idx] = { ...block, text: e.target.value };
-                        onChangeDocx({ ...docxData, blocks: next });
-                      }}
-                      className="w-full font-editorial text-lg font-semibold outline-none bg-transparent"
-                    />
-                  )}
-                  {block.type === "paragraph" && (
-                    <textarea
-                      value={block.text}
-                      rows={3}
-                      placeholder="在此输入段落正文..."
-                      onChange={(e) => {
-                        const next = [...docxData.blocks];
-                        next[idx] = { ...block, text: e.target.value };
-                        onChangeDocx({ ...docxData, blocks: next });
-                      }}
-                      className="w-full text-sm leading-relaxed outline-none bg-transparent resize-y"
-                    />
-                  )}
-                  {block.type === "bullet_list" && (
-                    <div className="space-y-1">
-                      <ul className="list-disc pl-5 space-y-1 text-sm">
-                        {block.items.map((it, i) => (
-                          <li key={i}>
-                            <input
-                              value={it}
-                              onChange={(e) => {
-                                const next = [...docxData.blocks];
-                                const items = [...block.items];
-                                items[i] = e.target.value;
-                                next[idx] = { type: "bullet_list", items };
-                                onChangeDocx({ ...docxData, blocks: next });
-                              }}
-                              className="w-full outline-none bg-transparent"
-                            />
-                          </li>
-                        ))}
-                      </ul>
-                      <button
-                        onClick={() => {
-                          const next = [...docxData.blocks];
-                          next[idx] = {
-                            type: "bullet_list",
-                            items: [...block.items, "新增列表项"],
-                          };
-                          onChangeDocx({ ...docxData, blocks: next });
-                        }}
-                        className="text-[11px] text-[#6B6A65] hover:text-[#1F1E1D] pl-5 cursor-pointer"
-                      >
-                        + 添加条目
-                      </button>
-                    </div>
-                  )}
-                  {block.type === "table" && (
-                    <div className="space-y-1.5">
-                      <table className="w-full text-xs border-collapse border border-[#E5E3DC]">
-                        <thead>
-                          <tr className="bg-[#F4F3EE]">
-                            {block.headers.map((h, i) => (
-                              <th
-                                key={i}
-                                className="border border-[#E5E3DC] p-1.5 text-left font-semibold"
-                              >
-                                <input
-                                  value={h}
-                                  onChange={(e) => {
-                                    const next = [...docxData.blocks];
-                                    const headers = [...block.headers];
-                                    headers[i] = e.target.value;
-                                    next[idx] = { ...block, headers };
-                                    onChangeDocx({ ...docxData, blocks: next });
-                                  }}
-                                  className="w-full outline-none bg-transparent font-semibold"
-                                />
-                              </th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {block.rows.map((r, ri) => (
-                            <tr key={ri}>
-                              {r.map((c, ci) => (
-                                <td
-                                  key={ci}
-                                  className="border border-[#E5E3DC] p-1.5"
-                                >
-                                  <input
-                                    value={c}
-                                    onChange={(e) => {
-                                      const next = [...docxData.blocks];
-                                      const nr = block.rows.map((row, rj) =>
-                                        rj === ri
-                                          ? row.map((cell, cj) =>
-                                              cj === ci ? e.target.value : cell
-                                            )
-                                          : row
-                                      );
-                                      next[idx] = { ...block, rows: nr };
-                                      onChangeDocx({
-                                        ...docxData,
-                                        blocks: next,
-                                      });
-                                    }}
-                                    className="w-full outline-none bg-transparent"
-                                  />
-                                </td>
-                              ))}
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                      <button
-                        onClick={() => {
-                          const next = [...docxData.blocks];
-                          next[idx] = {
-                            ...block,
-                            rows: [
-                              ...block.rows,
-                              block.headers.map(() => ""),
-                            ],
-                          };
-                          onChangeDocx({ ...docxData, blocks: next });
-                        }}
-                        className="text-[11px] text-[#6B6A65] hover:text-[#1F1E1D] cursor-pointer"
-                      >
-                        + 新增行
-                      </button>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
+          }
+        >
+          <UniverWordStudio
+            docxData={docxData}
+            onChangeDocx={onChangeDocx}
+            onAskAssistant={onAskAssistant}
+            docxVersion={docxVersion}
+          />
+        </Suspense>
       )}
 
-      {/* EXCEL STUDIO WITH FORMULA BAR & ENGINE */}
-      {officeKind === "xlsx" &&
-        (() => {
-          const sheet = activeSheet;
-          const colCount = Math.max(6, ...sheet.rows.map((r) => r.length));
-          const activeRaw = sheet.rows[selectedCell.r]?.[selectedCell.c] ?? "";
-          const activeComputed =
-            evaluatedSheetMatrix[selectedCell.r]?.[selectedCell.c] ?? activeRaw;
-
-          const updateCell = (ri: number, ci: number, val: string) => {
-            onChangeXlsx({
-              ...xlsxData,
-              sheets: xlsxData.sheets.map((s, si) => {
-                if (si !== safeSheetIdx) return s;
-                const nextRows = s.rows.map((r, rj) => {
-                  if (rj !== ri) return r;
-                  const copy = [...r];
-                  while (copy.length <= ci) copy.push("");
-                  copy[ci] = val;
-                  return copy;
-                });
-                return { ...s, rows: nextRows };
-              }),
-            });
-          };
-
-          return (
-            <div className="flex-1 flex flex-col overflow-hidden bg-[var(--bg-main)]">
-              {/* Formula Bar */}
-              <div className="flex items-center gap-2 px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-xs font-code">
-                <span className="px-2 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-semibold min-w-[44px] text-center">
-                  {colLetter(selectedCell.c)}
-                  {selectedCell.r + 1}
-                </span>
-                <span className="text-[var(--text-muted)]">fx</span>
-                <input
-                  value={activeRaw}
-                  onChange={(e) =>
-                    updateCell(selectedCell.r, selectedCell.c, e.target.value)
-                  }
-                  placeholder="输入数值或公式，例如 =SUM(B2:D2) 或 =B2*1.2"
-                  className="flex-1 px-2 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-subtle)] outline-none focus:border-[var(--accent)]"
-                />
-                {activeRaw.startsWith("=") && (
-                  <span className="text-[var(--accent)] font-semibold shrink-0">
-                    → {activeComputed}
-                  </span>
-                )}
-              </div>
-
-              <div className="flex-1 overflow-auto">
-                <table className="w-full border-collapse text-xs font-code">
-                  <thead>
-                    <tr className="bg-[var(--bg-sidebar)] text-[var(--text-secondary)]">
-                      <th className="w-10 border border-[var(--border-subtle)] py-1.5">
-                        #
-                      </th>
-                      {Array.from({ length: colCount }).map((_, ci) => (
-                        <th
-                          key={ci}
-                          className="border border-[var(--border-subtle)] px-2 py-1.5 font-medium min-w-[96px]"
-                        >
-                          {colLetter(ci)}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {sheet.rows.map((row, ri) => (
-                      <tr
-                        key={ri}
-                        className={
-                          ri === 0
-                            ? "bg-[var(--bg-subtle)]/70 font-semibold"
-                            : ""
-                        }
-                      >
-                        <td className="border border-[var(--border-subtle)] text-center text-[var(--text-muted)] bg-[var(--bg-sidebar)]">
-                          {ri + 1}
-                        </td>
-                        {Array.from({ length: colCount }).map((_, ci) => {
-                          const raw = row[ci] ?? "";
-                          const isSel =
-                            selectedCell.r === ri && selectedCell.c === ci;
-                          const display = isSel
-                            ? raw
-                            : evaluatedSheetMatrix[ri]?.[ci] ?? raw;
-                          return (
-                            <td
-                              key={ci}
-                              onClick={() => setSelectedCell({ r: ri, c: ci })}
-                              className={`border border-[var(--border-subtle)] p-0 ${
-                                isSel
-                                  ? "ring-2 ring-inset ring-[var(--accent)]"
-                                  : ""
-                              }`}
-                            >
-                              <input
-                                value={display}
-                                onFocus={() =>
-                                  setSelectedCell({ r: ri, c: ci })
-                                }
-                                onChange={(e) =>
-                                  updateCell(ri, ci, e.target.value)
-                                }
-                                className={`w-full px-2 py-1.5 bg-transparent outline-none ${
-                                  raw.startsWith("=") && !isSel
-                                    ? "text-[var(--accent)] font-medium"
-                                    : ""
-                                }`}
-                              />
-                            </td>
-                          );
-                        })}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="flex items-center justify-between px-3 py-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-xs">
-                <div className="flex items-center gap-1 overflow-x-auto">
-                  {xlsxData.sheets.map((s, idx) => (
-                    <button
-                      key={idx}
-                      onClick={() => {
-                        setActiveSheetIdx(idx);
-                        setSelectedCell({ r: 0, c: 0 });
-                      }}
-                      className={`px-2.5 py-1 rounded cursor-pointer whitespace-nowrap ${
-                        idx === safeSheetIdx
-                          ? "bg-[var(--bg-elevated)] font-medium border border-[var(--border-subtle)]"
-                          : "text-[var(--text-secondary)]"
-                      }`}
-                    >
-                      {s.name}
-                    </button>
-                  ))}
-                  <button
-                    onClick={() => {
-                      onChangeXlsx({
-                        ...xlsxData,
-                        sheets: [
-                          ...xlsxData.sheets,
-                          {
-                            name: `工作表${xlsxData.sheets.length + 1}`,
-                            rows: [
-                              ["项目", "数值"],
-                              ["示例项", "100"],
-                            ],
-                          },
-                        ],
-                      });
-                      setActiveSheetIdx(xlsxData.sheets.length);
-                      setSelectedCell({ r: 1, c: 1 });
-                    }}
-                    className="px-2 py-1 text-[var(--accent)] hover:underline cursor-pointer whitespace-nowrap"
-                  >
-                    + 新建工作表
-                  </button>
-                </div>
-                <button
-                  onClick={() =>
-                    onChangeXlsx({
-                      ...xlsxData,
-                      sheets: xlsxData.sheets.map((s, idx) =>
-                        idx === safeSheetIdx
-                          ? {
-                              ...s,
-                              rows: [...s.rows, Array(colCount).fill("")],
-                            }
-                          : s
-                      ),
-                    })
-                  }
-                  className="text-[var(--accent)] hover:underline cursor-pointer shrink-0"
-                >
-                  + 新增行
-                </button>
-              </div>
+      {/* EXCEL STUDIO (Native Univer Spreadsheet Engine + Lite Mode) */}
+      {officeKind === "xlsx" && (
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
+              <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)]" />
+              <span>正在启动原生 Excel 引擎 (Univer)...</span>
             </div>
-          );
-        })()}
+          }
+        >
+          <UniverExcelStudio
+            xlsxData={xlsxData}
+            onChangeXlsx={onChangeXlsx}
+            onAskAssistant={onAskAssistant}
+            xlsxVersion={xlsxVersion}
+          />
+        </Suspense>
+      )}
 
       {/* NEXT-GEN LIVE SLIDES STUDIO (.pptx) */}
       {officeKind === "pptx" &&
