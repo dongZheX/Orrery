@@ -62,12 +62,19 @@ import {
   type PetCareAction,
   type PetMoodPose,
 } from "./PetAvatar";
+import {
+  mapPetInteractionToAction,
+  nextClickReactionAction,
+  type ThreeAvatarAction,
+} from "../utils/avatarMotionEngine";
+import { AI_CHARACTER_3D_AVATARS } from "../utils/aiCharacterAvatars";
 
 interface PetSanctuaryModalProps {
   pet: PetState;
   livePose?: PetMoodPose;
   onPetChange: (next: PetState) => void;
   onOpenPersonalSession?: () => void | Promise<void>;
+  onOpenAvatarLibrary?: () => void;
   onClose: () => void;
 }
 
@@ -206,6 +213,7 @@ export function PetSanctuaryModal({
   livePose = "idle",
   onPetChange,
   onOpenPersonalSession,
+  onOpenAvatarLibrary,
   onClose,
 }: PetSanctuaryModalProps) {
   const [editingName, setEditingName] = useState(false);
@@ -215,6 +223,14 @@ export function PetSanctuaryModal({
   );
   const [customSavedToast, setCustomSavedToast] = useState(false);
   const [tempPose, setTempPose] = useState<PetMoodPose | null>(null);
+  const [avatarAction, setAvatarAction] = useState<ThreeAvatarAction | null>(
+    null
+  );
+  const [avatarActionNonce, setAvatarActionNonce] = useState(0);
+  const trigger3DAction = useCallback((act: ThreeAvatarAction) => {
+    setAvatarAction(act);
+    setAvatarActionNonce((n) => n + 1);
+  }, []);
   const [togglingFloat, setTogglingFloat] = useState(false);
   const [openingSession, setOpeningSession] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -374,8 +390,9 @@ export function PetSanctuaryModal({
   );
 
   const triggerCare = useCallback(
-    (action: PetCareAction) => {
+    (action: PetCareAction, override3DAction?: ThreeAvatarAction) => {
       const meta = PET_INTERACTIONS.find((i) => i.action === action);
+      trigger3DAction(override3DAction ?? mapPetInteractionToAction(action));
       void runAction(
         { action },
         {
@@ -386,7 +403,7 @@ export function PetSanctuaryModal({
         }
       );
     },
-    [runAction]
+    [runAction, trigger3DAction]
   );
 
   const handleSaveName = useCallback(() => {
@@ -839,9 +856,11 @@ export function PetSanctuaryModal({
               {/* Clickable 144px Mascot */}
               <button
                 type="button"
-                onClick={() => triggerCare("pet")}
+                onClick={() => {
+                  triggerCare("pet", nextClickReactionAction());
+                }}
                 className="relative mt-1 mb-0.5 cursor-pointer focus:outline-none group"
-                title="点击抚摸伴侣"
+                title="点击抚摸伴侣（触发随机 3D 动作）"
               >
                 {pops.map((p) => (
                   <span
@@ -857,9 +876,22 @@ export function PetSanctuaryModal({
                     pose={effectivePose}
                     size={144}
                     eyeOffset={eyeOffset}
+                    action={avatarAction}
+                    actionNonce={avatarActionNonce}
                   />
                 </div>
               </button>
+
+              {onOpenAvatarLibrary && (
+                <button
+                  type="button"
+                  onClick={onOpenAvatarLibrary}
+                  className="mt-1 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#D97757]/12 hover:bg-[#D97757]/20 border border-[#D97757]/30 text-[10.5px] font-medium text-[#B95738] dark:text-[#F09A7B] transition-colors cursor-pointer"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  <span>打开完整 3D 形象库（含 8 位大模型娘）</span>
+                </button>
+              )}
 
               <div className="text-[10.5px] text-[var(--text-muted)] h-4 flex items-center">
                 {statusNote ?? "点击角色或下方按钮即可实时互动"}
@@ -1206,6 +1238,95 @@ export function PetSanctuaryModal({
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* AI Model Girls 3D Cast inside Sanctuary */}
+              {activeSpecies === "anime_girl" && (
+                <div className="rounded-xl border border-[#D97757]/25 bg-gradient-to-br from-[#FFF8F2]/80 to-[var(--bg-card)]/80 dark:from-[#261E1B]/70 dark:to-[var(--bg-card)]/80 p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-primary)]">
+                      <Sparkles className="w-3.5 h-3.5 text-[#D97757]" />
+                      <span>AI 大模型娘 3D 天团（{AI_CHARACTER_3D_AVATARS.length} 款）</span>
+                    </span>
+                    {onOpenAvatarLibrary && (
+                      <button
+                        type="button"
+                        onClick={onOpenAvatarLibrary}
+                        className="text-[10.5px] font-medium text-[#D97757] hover:underline cursor-pointer"
+                      >
+                        进入独立形象库试演动作 →
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {AI_CHARACTER_3D_AVATARS.map((c) => {
+                      const isActive = pet.custom_avatar_id === c.id;
+                      return (
+                        <div
+                          key={c.id}
+                          className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border transition-colors ${
+                            isActive
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <img
+                              src={c.imageUrl}
+                              alt={c.name}
+                              className="w-9 h-9 rounded-lg object-cover shrink-0 border border-[var(--border-subtle)]"
+                            />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-[11.5px] font-semibold truncate">
+                                  {c.shortName}
+                                </span>
+                                <span className="px-1.5 py-0.2 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[9.5px]">
+                                  {c.archetype}
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-[var(--text-muted)] truncate mt-0.5">
+                                {c.tagline}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="shrink-0">
+                            {isActive ? (
+                              <span className="px-2 py-1 rounded-lg bg-[var(--accent)]/15 text-[var(--accent)] text-[10.5px] font-medium">
+                                使用中
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  trigger3DAction(
+                                    (c.defaultAction as ThreeAvatarAction) ||
+                                      "wave"
+                                  );
+                                  void runAction(
+                                    {
+                                      action: "customize",
+                                      species: "anime_girl",
+                                      customAvatarId: c.id,
+                                    },
+                                    {
+                                      pop: `${c.shortName} ✨`,
+                                      pose: "happy",
+                                      note: `已切换至「${c.name}」`,
+                                    }
+                                  );
+                                }}
+                                className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--accent-soft)] hover:border-[var(--accent)]/40 text-[10.5px] font-medium cursor-pointer"
+                              >
+                                切换
+                              </button>
+                            )}
+                          </div>
                         </div>
                       );
                     })}

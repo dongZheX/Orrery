@@ -97,6 +97,13 @@ import {
   type PetCareAction,
   type PetMoodPose,
 } from "./PetAvatar";
+import { AI_CHARACTER_3D_AVATARS } from "../utils/aiCharacterAvatars";
+import {
+  mapPetInteractionToAction,
+  nextClickReactionAction,
+  THREE_AVATAR_ACTIONS,
+  type ThreeAvatarAction,
+} from "../utils/avatarMotionEngine";
 
 export interface PersonalAgentViewProps {
   pet: PetState;
@@ -108,6 +115,7 @@ export interface PersonalAgentViewProps {
   turnsCompleted: number;
   onPetChange: (next: PetState) => void;
   onOpenSanctuary: () => void;
+  onOpenAvatarLibrary?: () => void;
   onOpenMemory?: () => void;
   onOpenSyncSettings?: () => void;
   onAskClipboardText?: (prompt: string) => void;
@@ -430,6 +438,7 @@ export function PersonalAgentView({
   turnsCompleted,
   onPetChange,
   onOpenSanctuary,
+  onOpenAvatarLibrary,
   onOpenMemory,
   onOpenSyncSettings,
   onAskClipboardText,
@@ -485,6 +494,14 @@ export function PersonalAgentView({
     "interact" | "schedule" | "care" | "journal" | "persona"
   >("interact");
   const [tempPose, setTempPose] = useState<PetMoodPose | null>(null);
+  const [avatarAction, setAvatarAction] = useState<ThreeAvatarAction | null>(
+    null
+  );
+  const [avatarActionNonce, setAvatarActionNonce] = useState(0);
+  const trigger3DAction = useCallback((act: ThreeAvatarAction) => {
+    setAvatarAction(act);
+    setAvatarActionNonce((n) => n + 1);
+  }, []);
   const [speechLine, setSpeechLine] = useState<string>(
     pet.last_interaction_line?.trim() ||
       getPersonalityBubble(pet.personality, "idle")
@@ -751,8 +768,9 @@ export function PersonalAgentView({
   );
 
   const handleCareAction = useCallback(
-    (action: PetCareAction) => {
+    (action: PetCareAction, custom3DAction?: ThreeAvatarAction) => {
       const meta = PET_INTERACTIONS.find((i) => i.action === action);
+      trigger3DAction(custom3DAction ?? mapPetInteractionToAction(action));
       void runPetInteract(
         { action },
         {
@@ -762,7 +780,7 @@ export function PersonalAgentView({
         }
       );
     },
-    [runPetInteract]
+    [runPetInteract, trigger3DAction]
   );
 
   const handleSavePersona = useCallback(async () => {
@@ -2024,23 +2042,35 @@ export function PersonalAgentView({
                   }}
                 />
 
-                {/* Top Status Pills: Emotion + Personality */}
+                {/* Top Status Pills: Emotion + Avatar Library + Personality */}
                 <div className="relative z-10 w-full flex items-center justify-between gap-1.5 mb-2">
                   <span
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10.5px] font-medium backdrop-blur-xs ${emotionMeta.pillClass}`}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10.5px] font-medium backdrop-blur-xs shrink-0 ${emotionMeta.pillClass}`}
                   >
                     <span>{emotionMeta.glyph}</span>
                     <span>{emotionMeta.label}</span>
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setLeftTab("persona")}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-elevated)]/85 hover:bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--accent)] transition-colors cursor-pointer truncate max-w-[140px]"
-                    title="点击编辑性格与 System Setting"
-                  >
-                    <Sparkles className="w-2.5 h-2.5 text-[#D97757] shrink-0" />
-                    <span className="truncate">{personalityPillLabel}</span>
-                  </button>
+                  <div className="flex items-center gap-1 min-w-0">
+                    {onOpenAvatarLibrary && (
+                      <button
+                        type="button"
+                        onClick={onOpenAvatarLibrary}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#D97757]/14 hover:bg-[#D97757]/24 border border-[#D97757]/35 text-[10.5px] font-medium text-[#B95738] dark:text-[#F09A7B] transition-colors cursor-pointer shrink-0"
+                        title="打开 3D 形象库（DeepSeek / Qwen / Kimi / Codex / Claude / GLM / 文心一言 / 豆包）"
+                      >
+                        <Sparkles className="w-2.5 h-2.5 shrink-0" />
+                        <span>形象库</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setLeftTab("persona")}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-elevated)]/85 hover:bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--accent)] transition-colors cursor-pointer truncate max-w-[100px]"
+                      title="点击编辑性格与 System Setting"
+                    >
+                      <span className="truncate">{personalityPillLabel}</span>
+                    </button>
+                  </div>
                 </div>
 
                 {/* Live Speech Bubble */}
@@ -2052,9 +2082,11 @@ export function PersonalAgentView({
                 {/* Clickable 188px Live Portrait */}
                 <button
                   type="button"
-                  onClick={() => handleCareAction("pet")}
+                  onClick={() =>
+                    handleCareAction("pet", nextClickReactionAction())
+                  }
                   className="relative z-10 mt-0.5 cursor-pointer focus:outline-none group"
-                  title="点击抚摸伴侣（♥ +8 XP）"
+                  title="点击与伴侣互动（触发随机 3D 动作 · ♥ +8 XP）"
                 >
                   {pops.map((p) => (
                     <span
@@ -2071,9 +2103,30 @@ export function PersonalAgentView({
                       size={188}
                       eyeOffset={eyeOffset}
                       animate={stageOpen && leftTab === "interact"}
+                      action={avatarAction}
+                      actionNonce={avatarActionNonce}
                     />
                   </div>
                 </button>
+
+                {/* Quick 3D Motion Chips */}
+                <div className="relative z-10 w-full flex items-center justify-center flex-wrap gap-1 mt-1 mb-0.5">
+                  {THREE_AVATAR_ACTIONS.slice(0, 6).map((act) => (
+                    <button
+                      key={act.id}
+                      type="button"
+                      onClick={() => {
+                        trigger3DAction(act.id);
+                        spawnPop(`${act.emoji} ${act.label}`);
+                      }}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[var(--bg-elevated)]/85 hover:bg-[#D97757]/12 border border-[var(--border-subtle)] hover:border-[#D97757]/40 text-[10px] text-[var(--text-secondary)] hover:text-[#D97757] transition-colors cursor-pointer"
+                      title={act.description}
+                    >
+                      <span>{act.emoji}</span>
+                      <span>{act.label.slice(0, 2)}</span>
+                    </button>
+                  ))}
+                </div>
 
                 {/* Bond Tier Progress Strip inside Portrait Card */}
                 <div className="relative z-10 w-full mt-1 pt-2.5 border-t border-[#D97757]/15">
@@ -3753,6 +3806,29 @@ export function PersonalAgentView({
           ) : leftTab === "persona" ? (
             /* TAB 4: INLINE 性格 & SYSTEM SETTING DRAWER */
             <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3.5">
+              {/* Entry Card to Dedicated Full-Page Avatar Library */}
+              {onOpenAvatarLibrary && (
+                <button
+                  type="button"
+                  onClick={onOpenAvatarLibrary}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-2xl bg-gradient-to-r from-[#FFF3EB] via-[#FDF2F8] to-[#EFF6FF] dark:from-[#2C211D] dark:via-[#261E27] dark:to-[#1D2430] border border-[#D97757]/30 hover:border-[#D97757]/60 shadow-2xs transition-all cursor-pointer text-left group"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-primary)]">
+                      <Sparkles className="w-3.5 h-3.5 text-[#D97757] shrink-0" />
+                      <span>打开 3D 形象库管理中心</span>
+                      <span className="px-1.5 py-0.2 rounded-full bg-[#D97757] text-white text-[9px] font-semibold">
+                        +{AI_CHARACTER_3D_AVATARS.length} 大模型娘
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-[var(--text-muted)] mt-0.5 truncate">
+                      360° 试演 14 种丰富动作 · 一键切换 DeepSeek / Qwen / Claude / 豆包等
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-[#D97757] shrink-0 group-hover:translate-x-0.5 transition-transform" />
+                </button>
+              )}
+
               {/* Name Input */}
               <div className="space-y-1">
                 <label className="block text-[11px] font-semibold text-[var(--text-secondary)]">
@@ -3833,6 +3909,71 @@ export function PersonalAgentView({
                   })}
                 </div>
               </div>
+
+              {/* AI Model Girls 3D Cast Inline Section (always visible in anime_girl) */}
+              {activeSpecies === "anime_girl" && (
+                <div className="rounded-2xl border border-[#D97757]/25 bg-[var(--bg-elevated)]/95 p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-primary)]">
+                      <Sparkles className="w-3.5 h-3.5 text-[#D97757] shrink-0" />
+                      <span>AI 大模型娘 3D 天团（{AI_CHARACTER_3D_AVATARS.length} 款）</span>
+                    </span>
+                    {onOpenAvatarLibrary && (
+                      <button
+                        type="button"
+                        onClick={onOpenAvatarLibrary}
+                        className="text-[10px] text-[#D97757] hover:underline cursor-pointer shrink-0"
+                      >
+                        全屏试演 →
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {AI_CHARACTER_3D_AVATARS.map((c) => {
+                      const isActive = pet.custom_avatar_id === c.id;
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => {
+                            trigger3DAction(
+                              (c.defaultAction as ThreeAvatarAction) || "wave"
+                            );
+                            void runPetInteract(
+                              {
+                                action: "customize",
+                                species: "anime_girl",
+                                customAvatarId: c.id,
+                              },
+                              { pop: `${c.shortName} 登场 ✨`, pose: "happy" }
+                            );
+                          }}
+                          className={`flex items-center gap-2 p-1.5 rounded-xl border text-left transition-all cursor-pointer ${
+                            isActive
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)] shadow-2xs"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-[#D97757]/45"
+                          }`}
+                          title={`${c.name} · ${c.tagline}`}
+                        >
+                          <img
+                            src={c.imageUrl}
+                            alt={c.shortName}
+                            className="w-8 h-8 rounded-lg object-cover shrink-0 border border-[var(--border-subtle)]"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[11px] font-semibold truncate text-[var(--text-primary)]">
+                              {c.shortName}
+                            </div>
+                            <div className="text-[9.5px] text-[var(--text-muted)] truncate">
+                              {c.archetype}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Context-Aware 3D Gallery strictly following active base species */}
               {activeSpecies === "anime_girl" ||

@@ -41,6 +41,13 @@ import {
   type VoiceRecorderHandle,
 } from "../utils/voicePlayer";
 import { sanitizeInputText } from "../utils/inputSanitizer";
+import { AI_CHARACTER_3D_AVATARS } from "../utils/aiCharacterAvatars";
+import {
+  mapPetInteractionToAction,
+  nextClickReactionAction,
+  THREE_AVATAR_ACTIONS,
+  type ThreeAvatarAction,
+} from "../utils/avatarMotionEngine";
 import { api, isTauriRuntime } from "../api";
 import type {
   AgentEvent,
@@ -184,6 +191,14 @@ export function DesktopPetWindow() {
   >({});
   const [agentPose, setAgentPose] = useState<PetMoodPose | null>(null);
   const [overridePose, setOverridePose] = useState<PetMoodPose | null>(null);
+  const [avatarAction, setAvatarAction] = useState<ThreeAvatarAction | null>(
+    null
+  );
+  const [avatarActionNonce, setAvatarActionNonce] = useState(0);
+  const trigger3DAction = useCallback((act: ThreeAvatarAction) => {
+    setAvatarAction(act);
+    setAvatarActionNonce((n) => n + 1);
+  }, []);
   const [bubble, setBubble] = useState<string | null>(null);
   const [proactiveBubble, setProactiveBubble] = useState(false);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
@@ -908,8 +923,6 @@ export function DesktopPetWindow() {
 
   // Open the pet's dedicated persistent Personal-Agent Companion Studio inside the main window
   const handleOpenPersonalSession = useCallback(async () => {
-    setPanelOpen(false);
-    setMiniChatOpen(false);
     try {
       let sid = activePersonalSessionIdRef.current ?? pet.personal_session_id;
       if (isTauriRuntime()) {
@@ -918,9 +931,13 @@ export function DesktopPetWindow() {
           sid = sess.id;
           activePersonalSessionIdRef.current = sid;
         }
-        await emit("pet-open-personal-session", { session_id: sid });
-        await api.focusMainWindow();
+        // Single atomic backend call: restores/recreates main window, brings it to front on macOS,
+        // and emits `pet-open-personal-session` directly to `"main"` without frontend event ACL races.
+        await api.focusMainWindow(sid || "");
       }
+      setPanelOpen(false);
+      setMiniChatOpen(false);
+      setMiniChatExpanded(false);
     } catch (err) {
       flashBubble(`无法展开伴侣工作台：${String(err)}`, 3400);
     }
@@ -1027,8 +1044,9 @@ export function DesktopPetWindow() {
   );
 
   const triggerCareAction = useCallback(
-    (action: PetCareAction) => {
+    (action: PetCareAction, custom3DAction?: ThreeAvatarAction) => {
       const meta = PET_INTERACTIONS.find((i) => i.action === action);
+      trigger3DAction(custom3DAction ?? mapPetInteractionToAction(action));
       void handleInteract(
         { action },
         {
@@ -1038,7 +1056,7 @@ export function DesktopPetWindow() {
         }
       );
     },
-    [handleInteract]
+    [handleInteract, trigger3DAction]
   );
 
   // Mascot drag (>4px threshold) + click/double-click handling
@@ -1100,7 +1118,7 @@ export function DesktopPetWindow() {
     }
     clickTimerRef.current = window.setTimeout(() => {
       clickTimerRef.current = null;
-      triggerCareAction("pet");
+      triggerCareAction("pet", nextClickReactionAction());
     }, 220);
   }, [triggerCareAction]);
 
@@ -1881,6 +1899,76 @@ export function DesktopPetWindow() {
                     </button>
                   ))}
                 </div>
+                {/* AI Model Girls 3D Cast Quick Switcher */}
+                <div className="space-y-1 pt-1">
+                  <div className="text-[9.5px] font-medium text-[var(--text-muted)]">
+                    AI 大模型娘 3D 天团（{AI_CHARACTER_3D_AVATARS.length} 款）
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {AI_CHARACTER_3D_AVATARS.map((charMeta) => {
+                      const active = pet.custom_avatar_id === charMeta.id;
+                      return (
+                        <button
+                          key={charMeta.id}
+                          type="button"
+                          onClick={() => {
+                            trigger3DAction(
+                              (charMeta.defaultAction as ThreeAvatarAction) ||
+                                "wave"
+                            );
+                            void handleInteract(
+                              {
+                                action: "customize",
+                                species: "anime_girl",
+                                customAvatarId: charMeta.id,
+                              },
+                              { pop: `${charMeta.shortName} 登场 ✨`, pose: "happy" }
+                            );
+                          }}
+                          className={`inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full text-[10px] border transition-colors cursor-pointer ${
+                            active
+                              ? "bg-[#D97757]/16 border-[#D97757]/45 text-[#D97757] font-semibold"
+                              : "bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                          }`}
+                          title={`${charMeta.name} · ${charMeta.tagline}`}
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0 ring-1 ring-black/10"
+                            style={{ backgroundColor: charMeta.accentColor }}
+                          />
+                          <span className="truncate max-w-[84px]">
+                            {charMeta.shortName}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Rich 3D Action Triggers */}
+                <div className="space-y-1 pt-1">
+                  <div className="text-[9.5px] font-medium text-[var(--text-muted)]">
+                    3D 动作表演
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {THREE_AVATAR_ACTIONS.slice(0, 8).map((act) => (
+                      <button
+                        key={act.id}
+                        type="button"
+                        onClick={() => {
+                          trigger3DAction(act.id);
+                          spawnPop(`${act.emoji} ${act.label}`);
+                        }}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:border-[#D97757]/45 hover:text-[#D97757] transition-colors cursor-pointer"
+                        title={act.description}
+                      >
+                        <span>{act.emoji}</span>
+                        <span>{act.label.slice(0, 2)}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 {(pet.species === "puppy" || pet.species === "kitten") && (
                   <div className="space-y-1 pt-1">
                     <div className="text-[9.5px] font-medium text-[var(--text-muted)]">
@@ -2209,6 +2297,8 @@ export function DesktopPetWindow() {
             pose={effectivePose}
             size={hasTallOverlay ? 104 : 122}
             eyeOffset={eyeOffset}
+            action={avatarAction}
+            actionNonce={avatarActionNonce}
           />
         </div>
       </div>

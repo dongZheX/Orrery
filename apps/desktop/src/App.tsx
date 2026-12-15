@@ -57,6 +57,7 @@ import {
   ThumbsDown,
   ThumbsUp,
   Trash2,
+  Users,
   Volume2,
   VolumeX,
   Wrench,
@@ -67,6 +68,7 @@ import { sanitizeInputText } from "./utils/inputSanitizer";
 import { api, isTauriRuntime } from "./api";
 import { ArtifactStreamCard } from "./components/ArtifactStreamCard";
 import { ArtifactsView, type LibraryCreateKind } from "./components/ArtifactsView";
+import { AvatarLibraryView } from "./components/AvatarLibraryView";
 import {
   countDesignArtboards,
   createStarterDesignCanvas,
@@ -1635,6 +1637,7 @@ type NavView =
   | "personal_agent"
   | "projects"
   | "artifacts"
+  | "avatars"
   | "scheduled"
   | "design"
   | "explore"
@@ -2783,6 +2786,20 @@ export function App() {
     openPersonalAgentStudioRef.current = openPersonalAgentStudio;
   }, [openPersonalAgentStudio]);
 
+  // If the main window was recreated specifically to open Personal Agent Studio (`?open_personal=1`)
+  const openedFromQueryRef = useRef(false);
+  useEffect(() => {
+    if (openedFromQueryRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("open_personal") === "1") {
+      openedFromQueryRef.current = true;
+      const t = window.setTimeout(() => {
+        void openPersonalAgentStudioRef.current();
+      }, 180);
+      return () => window.clearTimeout(t);
+    }
+  }, []);
+
   // Listen for live pet state, floating pet quick-ask, & open-personal-session events
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -2826,17 +2843,25 @@ export function App() {
         );
       }
     );
-    const unlistenOpenPersonal = listen<{ session_id: string }>(
+    const unlistenOpenPersonal = listen<{ session_id?: string }>(
       "pet-open-personal-session",
       (ev) => {
-        const sid = ev.payload?.session_id;
+        const sid = ev.payload?.session_id?.trim();
         if (!sid) {
-          void openPersonalAgentStudio();
+          void openPersonalAgentStudioRef.current();
           return;
         }
         api
           .listSessions()
           .then((list) => setSessions(list))
+          .catch(() => {});
+        api
+          .listMessages(sid)
+          .then((fresh) => {
+            if (activeSessionIdRef.current === sid) {
+              setMessages(fresh);
+            }
+          })
           .catch(() => {});
         setPetState((prev) =>
           prev.personal_session_id === sid
@@ -5074,7 +5099,9 @@ export function App() {
                   : navView === "projects"
                   ? "项目"
                   : navView === "artifacts"
-                  ? "Artifacts"
+                  ? "您的资料库"
+                  : navView === "avatars"
+                  ? "形象库"
                   : navView === "scheduled"
                   ? "定时任务"
                   : navView === "design"
@@ -5447,6 +5474,7 @@ export function App() {
                   { id: "projects", label: "项目", icon: FolderKanban },
                   { id: "artifacts", label: "您的资料库", icon: Layers },
                   { id: "design", label: "Design", icon: Palette },
+                  { id: "avatars", label: "形象库", icon: Users, badge: "3D" },
                   { id: "scheduled", label: "定时任务", icon: Clock },
                   { id: "explore", label: "探索", icon: Compass, badge: "测试版" },
                   { id: "plugins", label: "插件", icon: Plug },
@@ -5512,25 +5540,39 @@ export function App() {
                     <span className="text-[11px] font-medium tracking-wide text-[var(--text-muted)]">
                       私人伴侣
                     </span>
-                    <button
-                      type="button"
-                      onClick={toggleFloating}
-                      className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-                      title={
-                        petState.enabled
-                          ? "桌面悬浮陪伴已开启（点击收起）"
-                          : "开启桌面悬浮陪伴窗口"
-                      }
-                    >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full transition-colors ${
-                          petState.enabled
-                            ? "bg-[var(--accent)]"
-                            : "bg-[var(--text-muted)]/40"
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => navigateTo("avatars")}
+                        className={`text-[11px] transition-colors cursor-pointer ${
+                          navView === "avatars"
+                            ? "text-[var(--accent)] font-medium"
+                            : "text-[var(--text-muted)] hover:text-[var(--accent)]"
                         }`}
-                      />
-                      <span>{petState.enabled ? "悬浮中" : "悬浮窗"}</span>
-                    </button>
+                        title="管理 3D 形象库（含 8 位 AI 大模型娘与 14 种动作试演）"
+                      >
+                        形象库
+                      </button>
+                      <button
+                        type="button"
+                        onClick={toggleFloating}
+                        className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                        title={
+                          petState.enabled
+                            ? "桌面悬浮陪伴已开启（点击收起）"
+                            : "开启桌面悬浮陪伴窗口"
+                        }
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full transition-colors ${
+                            petState.enabled
+                              ? "bg-[var(--accent)]"
+                              : "bg-[var(--text-muted)]/40"
+                          }`}
+                        />
+                        <span>{petState.enabled ? "悬浮中" : "悬浮窗"}</span>
+                      </button>
+                    </div>
                   </div>
 
                   <button
@@ -6580,6 +6622,16 @@ export function App() {
               onCreateNew={(kind) => void handleLibraryCreateNew(kind)}
               onOpenScheduledView={() => navigateTo("scheduled")}
             />
+          ) : navView === "avatars" ? (
+            <AvatarLibraryView
+              pet={petState}
+              onPetChange={setPetState}
+              onOpenPersonalAgent={() => void openPersonalAgentStudio()}
+              onNotice={(msg, isErr) => {
+                if (isErr) showToast(msg, true);
+                else showSteerNotice(msg);
+              }}
+            />
           ) : navView === "scheduled" ? (
             <ScheduledView
               tasks={scheduledTasks}
@@ -7619,6 +7671,7 @@ export function App() {
                   )}
                   onPetChange={setPetState}
                   onOpenSanctuary={() => setShowPetModal(true)}
+                  onOpenAvatarLibrary={() => navigateTo("avatars")}
                   onOpenMemory={() => setShowMemory(true)}
                   onOpenSyncSettings={() => {
                     setSettingsInitialTab("sync");
@@ -7935,6 +7988,10 @@ export function App() {
           livePose={livePetPose}
           onPetChange={setPetState}
           onOpenPersonalSession={openPersonalAgentStudio}
+          onOpenAvatarLibrary={() => {
+            setShowPetModal(false);
+            navigateTo("avatars");
+          }}
           onClose={() => setShowPetModal(false)}
         />
       )}

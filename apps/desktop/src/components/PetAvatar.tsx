@@ -1,6 +1,11 @@
 import { lazy, Suspense, useEffect, useId, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, isTauriRuntime } from "../api";
+import {
+  AI_CHARACTER_3D_AVATARS,
+  findAiCharacter3DAvatar,
+} from "../utils/aiCharacterAvatars";
+import type { ThreeAvatarAction } from "../utils/avatarMotionEngine";
 import type {
   CompanionCareConfig,
   CompanionReminder,
@@ -311,6 +316,10 @@ export function getAvatarThumbnailUrl(
   customAvatar?: CustomAvatarDescriptor | null
 ): string | null {
   if (avatarId) {
+    if (avatarId.startsWith("ai3d:")) {
+      const aiChar = findAiCharacter3DAvatar(avatarId);
+      if (aiChar?.imageUrl) return aiChar.imageUrl;
+    }
     if (avatarId.startsWith("pet3d:")) {
       const breed = PET_3D_ANIMAL_BREEDS.find((b) => b.id === avatarId);
       if (breed?.imageUrl) return breed.imageUrl;
@@ -1388,6 +1397,14 @@ export interface PetAvatarProps {
   eyeOffset?: { x: number; y: number };
   className?: string;
   animate?: boolean;
+  /** Optional triggerable rich 3D motion (wave, cheer, wink, shy, think, dance, spin, etc.) */
+  action?: ThreeAvatarAction | null;
+  actionNonce?: number;
+  /** Allow drag-to-orbit 360° preview in 3D stages */
+  interactiveOrbit?: boolean;
+  /** Optional stage framing overrides (used in Avatar Library studio preview) */
+  cameraZoomOverride?: number;
+  cameraOffsetYOverride?: number;
 }
 
 function starPath(cx: number, cy: number, r: number): string {
@@ -1407,15 +1424,29 @@ export function PetAvatar({
   eyeOffset,
   className = "",
   animate = true,
+  action = null,
+  actionNonce = 0,
+  interactiveOrbit = false,
+  cameraZoomOverride,
+  cameraOffsetYOverride,
 }: PetAvatarProps) {
   const uid = useId().replace(/:/g, "");
   const customAvatars = useCustomAvatars();
+  const matchedAiCharacter =
+    !speciesOverride && pet.custom_avatar_id?.startsWith("ai3d:")
+      ? findAiCharacter3DAvatar(pet.custom_avatar_id)
+      : null;
   const matched3DAnimalBreed =
-    !speciesOverride && pet.custom_avatar_id?.startsWith("pet3d:")
+    !speciesOverride &&
+    !matchedAiCharacter &&
+    pet.custom_avatar_id?.startsWith("pet3d:")
       ? PET_3D_ANIMAL_BREEDS.find((b) => b.id === pet.custom_avatar_id) ?? null
       : null;
   const matchedCustomAvatar =
-    !speciesOverride && !matched3DAnimalBreed && pet.custom_avatar_id
+    !speciesOverride &&
+    !matchedAiCharacter &&
+    !matched3DAnimalBreed &&
+    pet.custom_avatar_id
       ? customAvatars.find((av) => av.id === pet.custom_avatar_id) ?? null
       : null;
 
@@ -1431,6 +1462,7 @@ export function PetAvatar({
       speciesOverride ||
       !targetId ||
       targetId.startsWith("pet3d:") ||
+      targetId.startsWith("ai3d:") ||
       matchedCustomAvatar ||
       retriedMissingAvatarId === targetId
     ) {
@@ -1445,7 +1477,9 @@ export function PetAvatar({
     speciesOverride,
   ]);
 
-  const currentAvatarKey = matched3DAnimalBreed
+  const currentAvatarKey = matchedAiCharacter
+    ? `${matchedAiCharacter.id}:${matchedAiCharacter.modelUrl}`
+    : matched3DAnimalBreed
     ? matched3DAnimalBreed.id
     : matchedCustomAvatar
     ? `${matchedCustomAvatar.id}:${matchedCustomAvatar.model_url}`
@@ -4972,6 +5006,57 @@ export function PetAvatar({
     );
   };
 
+  if (matchedAiCharacter && !customAvatarFailed) {
+    if (size <= 56) {
+      return renderPortraitWith3DTilt(
+        matchedAiCharacter.imageUrl,
+        matchedAiCharacter.name,
+        true
+      );
+    }
+
+    return (
+      <div
+        style={{ width: size, height: size }}
+        className={`relative select-none ${className}`}
+        role="img"
+        aria-label={`${matchedAiCharacter.name} (3D GLB)`}
+      >
+        <Suspense
+          fallback={renderPortraitWith3DTilt(
+            matchedAiCharacter.imageUrl,
+            matchedAiCharacter.name,
+            false
+          )}
+        >
+          <LazyThreeAvatarRenderer
+            modelUrl={matchedAiCharacter.modelUrl}
+            kind="glb"
+            size={size}
+            emotion={emotion}
+            pose={pose}
+            accessory={effective3DAccessory}
+            eyeOffset={eyeOffset}
+            cameraOffsetY={
+              cameraOffsetYOverride ?? matchedAiCharacter.cameraOffsetY
+            }
+            cameraZoom={cameraZoomOverride ?? matchedAiCharacter.cameraZoom}
+            animate={animate}
+            autoRigHumanoid={matchedAiCharacter.rigProfile}
+            action={action}
+            actionNonce={actionNonce}
+            interactiveOrbit={interactiveOrbit}
+            onError={() => {
+              if (currentAvatarKey) {
+                setFailedAvatarKey(currentAvatarKey);
+              }
+            }}
+          />
+        </Suspense>
+      </div>
+    );
+  }
+
   if (matched3DAnimalBreed && !customAvatarFailed) {
     if (size <= 56) {
       return renderPortraitWith3DTilt(
@@ -4997,9 +5082,12 @@ export function PetAvatar({
             pose={pose}
             accessory={effective3DAccessory}
             eyeOffset={eyeOffset}
-            cameraOffsetY={0}
-            cameraZoom={1.06}
+            cameraOffsetY={cameraOffsetYOverride ?? 0}
+            cameraZoom={cameraZoomOverride ?? 1.06}
             animate={animate}
+            action={action}
+            actionNonce={actionNonce}
+            interactiveOrbit={interactiveOrbit}
             onError={() => {
               if (currentAvatarKey) {
                 setFailedAvatarKey(currentAvatarKey);
@@ -5072,9 +5160,16 @@ export function PetAvatar({
               pose={pose}
               accessory={effective3DAccessory}
               eyeOffset={eyeOffset}
-              cameraOffsetY={matchedCustomAvatar.camera_offset_y}
-              cameraZoom={matchedCustomAvatar.camera_zoom}
+              cameraOffsetY={
+                cameraOffsetYOverride ?? matchedCustomAvatar.camera_offset_y
+              }
+              cameraZoom={
+                cameraZoomOverride ?? matchedCustomAvatar.camera_zoom
+              }
               animate={animate}
+              action={action}
+              actionNonce={actionNonce}
+              interactiveOrbit={interactiveOrbit}
               onError={() => {
                 if (currentAvatarKey) {
                   setFailedAvatarKey(currentAvatarKey);

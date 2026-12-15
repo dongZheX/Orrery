@@ -6,6 +6,22 @@ import {
 } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { VRM, VRMLoaderPlugin, VRMUtils } from "@pixiv/three-vrm";
 import { getVoiceLevel } from "../utils/voicePlayer";
+import type { CharacterStyleSpec } from "../utils/aiCharacterAvatars";
+import {
+  applyCharacterStyleToVrm,
+  type AnimatedCharacterProps,
+} from "../utils/characterStyling3d";
+import {
+  autoRigHumanoidGlb,
+  type HumanoidRigProfile,
+  type RiggedHumanoidHandle,
+} from "../utils/autoRigHumanoidGlb";
+import {
+  VrmMotionController,
+  type ThreeAvatarAction,
+} from "../utils/avatarMotionEngine";
+
+export type { ThreeAvatarAction };
 
 export type ThreeAvatarAccessory =
   | "none"
@@ -26,6 +42,18 @@ export interface ThreeAvatarRendererProps {
   cameraOffsetY?: number;
   cameraZoom?: number;
   animate?: boolean;
+  /** Optional custom 3D character recolor & sculpted bone-mounted props (e.g. AI model cast) */
+  characterStyle?: CharacterStyleSpec | null;
+  /** Key identifying characterStyle so WebGL scene cleanly rebuilds when switching AI cast members sharing a base VRM */
+  characterStyleKey?: string | null;
+  /** Triggerable expressive 3D motion action (wave, cheer, wink, shy, think, dance, spin, stretch, bow, nod, petted, typing, surprised, sleepy) */
+  action?: ThreeAvatarAction | null;
+  /** Incrementing nonce to re-trigger the same action cleanly */
+  actionNonce?: number;
+  /** Allow drag-to-orbit 360° preview rotation (ideal for the Avatar Library stage) */
+  interactiveOrbit?: boolean;
+  /** Automatically bind an articulated 9-bone humanoid skeleton to static A-pose figurine GLBs */
+  autoRigHumanoid?: HumanoidRigProfile | null;
   onError?: () => void;
 }
 
@@ -522,6 +550,12 @@ export default function ThreeAvatarRenderer({
   cameraOffsetY = 0,
   cameraZoom = 1,
   animate = true,
+  characterStyle = null,
+  characterStyleKey = null,
+  action = null,
+  actionNonce = 0,
+  interactiveOrbit = false,
+  autoRigHumanoid = null,
   onError,
 }: ThreeAvatarRendererProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -535,6 +569,8 @@ export default function ThreeAvatarRenderer({
   const cameraOffsetYRef = useRef(cameraOffsetY);
   const cameraZoomRef = useRef(cameraZoom);
   const animateRef = useRef(animate);
+  const characterStyleRef = useRef<CharacterStyleSpec | null>(characterStyle);
+  const autoRigHumanoidRef = useRef<HumanoidRigProfile | null>(autoRigHumanoid);
   const onErrorRef = useRef(onError);
   const sizeRef = useRef(size);
 
@@ -543,6 +579,14 @@ export default function ThreeAvatarRenderer({
   const framingRef = useRef<FramingMetrics | null>(null);
   const accessoryAnchorRef = useRef<THREE.Group | null>(null);
   const activeAccessoryObjRef = useRef<THREE.Group | null>(null);
+  const motionControllerRef = useRef<VrmMotionController>(
+    new VrmMotionController()
+  );
+  const orbitYawRef = useRef(0);
+  const draggingRef = useRef<{ active: boolean; lastX: number }>({
+    active: false,
+    lastX: 0,
+  });
   const renderNowRef = useRef<(() => void) | null>(null);
   const ensureLoopRef = useRef<(() => void) | null>(null);
 
@@ -553,6 +597,8 @@ export default function ThreeAvatarRenderer({
   cameraOffsetYRef.current = cameraOffsetY;
   cameraZoomRef.current = cameraZoom;
   animateRef.current = animate;
+  characterStyleRef.current = characterStyle;
+  autoRigHumanoidRef.current = autoRigHumanoid;
   onErrorRef.current = onError;
   sizeRef.current = size;
 
@@ -626,7 +672,19 @@ export default function ThreeAvatarRenderer({
     }
   }, [animate, loaded]);
 
-  // Main WebGL + GLTF/VRM lifecycle (re-runs only when modelUrl or kind changes)
+  // Trigger rich one-shot 3D action whenever action or actionNonce changes
+  useEffect(() => {
+    if (!action) return;
+    motionControllerRef.current.triggerAction(action);
+    ensureLoopRef.current?.();
+  }, [action, actionNonce]);
+
+  // Reset orbit yaw cleanly when model/character changes
+  useEffect(() => {
+    orbitYawRef.current = 0;
+  }, [modelUrl, characterStyleKey]);
+
+  // Main WebGL + GLTF/VRM lifecycle (re-runs when modelUrl, kind, or characterStyleKey changes)
   useEffect(() => {
     const container = containerRef.current;
     if (!container || !modelUrl) return;
@@ -705,11 +763,14 @@ export default function ThreeAvatarRenderer({
 
     let vrm: VRM | null = null;
     let glbRoot: THREE.Object3D | null = null;
+    let riggedGlb: RiggedHumanoidHandle | null = null;
     let mixer: THREE.AnimationMixer | null = null;
+    let styledProps: AnimatedCharacterProps | null = null;
     let isVrm0 = false;
     let baseRootY = 0;
     let headWorldY = 1.45;
     let rafId: number | null = null;
+    motionControllerRef.current = new VrmMotionController();
 
     // Live animation state
     const exprWeights: Record<ExpressionPreset, number> = {
@@ -765,59 +826,118 @@ export default function ThreeAvatarRenderer({
       smoothPitch += (ny - smoothPitch) * gazeLerp;
 
       if (vrm) {
+        // Compute speaking RMS once for both mouth lip-sync & expressive gestures
+        const voiceLevel = isAnim ? getVoiceLevel() : 0;
+        const mouthLerp = isAnim ? 1 - Math.exp(-delta * 24) : 1;
+        smoothMouth += (voiceLevel - smoothMouth) * mouthLerp;
+
+        // Drive full-body humanoid bones, interactive actions, organic idle micro-motions & 3D character props
+        const actionExprOverride = motionControllerRef.current.stepVrm({
+          vrm,
+          rootGroup,
+          baseRootY,
+          isVrm0,
+          delta,
+          elapsed,
+          isAnim,
+          pose: poseRef.current,
+          emotion: emotionRef.current,
+          smoothYaw,
+          smoothPitch,
+          voiceLevel: smoothMouth,
+          userOrbitYaw: orbitYawRef.current,
+          props: styledProps,
+        });
+
         const expr = vrm.expressionManager;
         if (expr) {
           const targets = resolveExpressionTargets(
             emotionRef.current,
             poseRef.current
           );
-          const exprLerp = isAnim ? 1 - Math.exp(-delta * 7.5) : 1;
+          if (actionExprOverride) {
+            if (typeof actionExprOverride.happy === "number") {
+              targets.happy = Math.max(targets.happy, actionExprOverride.happy);
+            }
+            if (typeof actionExprOverride.relaxed === "number") {
+              targets.relaxed = Math.max(
+                targets.relaxed,
+                actionExprOverride.relaxed
+              );
+            }
+            if (typeof actionExprOverride.surprised === "number") {
+              targets.surprised = Math.max(
+                targets.surprised,
+                actionExprOverride.surprised
+              );
+            }
+            if (typeof actionExprOverride.angry === "number") {
+              targets.angry = Math.max(targets.angry, actionExprOverride.angry);
+            }
+            if (typeof actionExprOverride.sad === "number") {
+              targets.sad = Math.max(targets.sad, actionExprOverride.sad);
+            }
+            if (actionExprOverride.sleepClosed) {
+              targets.sleepClosed = true;
+            }
+          }
 
+          const exprLerp = isAnim ? 1 - Math.exp(-delta * 8.5) : 1;
           for (const key of EXPRESSION_PRESETS) {
             if (key === "blink") continue;
             exprWeights[key] += (targets[key] - exprWeights[key]) * exprLerp;
             expr.setValue(key, exprWeights[key]);
           }
 
-          // Natural randomized auto-blinking every 3–5.5s, or closed eyes when sleeping
-          let targetBlink = 0;
-          if (targets.sleepClosed) {
-            targetBlink = 1;
-          } else if (isAnim) {
-            if (blinkProgress >= 0) {
-              blinkProgress += delta / 0.16;
-              if (blinkProgress >= 1) {
-                blinkProgress = -1;
-                nextBlinkIn = 3.0 + Math.random() * 2.5;
-                targetBlink = 0;
+          // Natural randomized auto-blinking, sleeping closed eyes, or playful single-eye wink!
+          const hasWink =
+            actionExprOverride &&
+            (typeof actionExprOverride.blinkLeft === "number" ||
+              typeof actionExprOverride.blinkRight === "number");
+
+          if (hasWink) {
+            exprWeights.blink *= 1 - Math.min(1, delta * 18);
+            expr.setValue("blink", exprWeights.blink);
+            expr.setValue("blinkLeft", actionExprOverride.blinkLeft ?? 0);
+            expr.setValue("blinkRight", actionExprOverride.blinkRight ?? 0);
+          } else {
+            expr.setValue("blinkLeft", 0);
+            expr.setValue("blinkRight", 0);
+            let targetBlink = 0;
+            if (targets.sleepClosed) {
+              targetBlink = 1;
+            } else if (isAnim) {
+              if (blinkProgress >= 0) {
+                blinkProgress += delta / 0.16;
+                if (blinkProgress >= 1) {
+                  blinkProgress = -1;
+                  nextBlinkIn = 3.0 + Math.random() * 2.5;
+                  targetBlink = 0;
+                } else {
+                  targetBlink = Math.sin(blinkProgress * Math.PI);
+                }
               } else {
-                targetBlink = Math.sin(blinkProgress * Math.PI);
+                nextBlinkIn -= delta;
+                if (nextBlinkIn <= 0) {
+                  blinkProgress = 0;
+                }
               }
-            } else {
-              nextBlinkIn -= delta;
-              if (nextBlinkIn <= 0) {
-                blinkProgress = 0;
+              if (exprWeights.happy > 0.65) {
+                targetBlink *= 1 - (exprWeights.happy - 0.65) * 1.4;
               }
             }
-            // Dampen auto-blink slightly when happy smile already narrows eyes
-            if (exprWeights.happy > 0.65) {
-              targetBlink *= 1 - (exprWeights.happy - 0.65) * 1.4;
-            }
+
+            const blinkLerp = isAnim
+              ? targets.sleepClosed
+                ? 1 - Math.exp(-delta * 6)
+                : 1 - Math.exp(-delta * 26)
+              : 1;
+            exprWeights.blink +=
+              (clamp(targetBlink, 0, 1) - exprWeights.blink) * blinkLerp;
+            expr.setValue("blink", exprWeights.blink);
           }
 
-          const blinkLerp = isAnim
-            ? targets.sleepClosed
-              ? 1 - Math.exp(-delta * 6)
-              : 1 - Math.exp(-delta * 26)
-            : 1;
-          exprWeights.blink +=
-            (clamp(targetBlink, 0, 1) - exprWeights.blink) * blinkLerp;
-          expr.setValue("blink", exprWeights.blink);
-
           // Live TTS lip-sync mouth blendshapes driven by WebAudio RMS amplitude
-          const voiceLevel = isAnim ? getVoiceLevel() : 0;
-          const mouthLerp = isAnim ? 1 - Math.exp(-delta * 24) : 1;
-          smoothMouth += (voiceLevel - smoothMouth) * mouthLerp;
           if (smoothMouth > 0.01) {
             const aa = clamp(smoothMouth * 0.92, 0, 0.92);
             const ih = clamp(
@@ -840,47 +960,6 @@ export default function ThreeAvatarRenderer({
           }
         }
 
-        // Gentle breathing chest/root sway
-        const breath = isAnim ? Math.sin(elapsed * 1.6) : 0;
-        const slowSway = isAnim ? Math.sin(elapsed * 0.85) : 0;
-        const isCelebratory =
-          poseRef.current === "celebrate" || emotionRef.current === "ecstatic";
-        const bounceOffset =
-          isAnim && isCelebratory
-            ? Math.abs(Math.sin(elapsed * 4.2)) * 0.014
-            : 0;
-        rootGroup.position.y = baseRootY + breath * 0.0045 + bounceOffset;
-
-        const pitchSign = isVrm0 ? -1 : 1;
-        const chestNode =
-          vrm.humanoid?.getNormalizedBoneNode("upperChest") ??
-          vrm.humanoid?.getNormalizedBoneNode("chest") ??
-          vrm.humanoid?.getNormalizedBoneNode("spine");
-        if (chestNode) {
-          chestNode.rotation.x = breath * 0.022 * pitchSign;
-          chestNode.rotation.z = slowSway * 0.015;
-        }
-
-        // Subtle head + neck gaze tracking & organic sway
-        const headNode = vrm.humanoid?.getNormalizedBoneNode("head");
-        const neckNode = vrm.humanoid?.getNormalizedBoneNode("neck");
-        const targetYaw = smoothYaw * 0.24 + slowSway * 0.032;
-        const targetPitch =
-          (smoothPitch * 0.14 +
-            (poseRef.current === "sleeping" || emotionRef.current === "sleepy"
-              ? 0.12
-              : 0)) *
-          pitchSign;
-        if (neckNode) {
-          neckNode.rotation.y = targetYaw * 0.35;
-          neckNode.rotation.x = targetPitch * 0.35;
-        }
-        if (headNode) {
-          headNode.rotation.y = targetYaw * 0.65;
-          headNode.rotation.x = targetPitch * 0.65;
-          headNode.rotation.z = slowSway * 0.028 - smoothYaw * 0.04;
-        }
-
         // Keep VRM lookAt target aligned with gaze in world space
         if (vrm.lookAt) {
           lookAtTarget.position.set(
@@ -895,14 +974,39 @@ export default function ThreeAvatarRenderer({
         if (mixer && isAnim) {
           mixer.update(delta);
         }
-        const breath = isAnim ? Math.sin(elapsed * 1.6) : 0;
-        const slowSway = isAnim ? Math.sin(elapsed * 0.85) : 0;
         const glbVoice = isAnim ? getVoiceLevel() : 0;
-        smoothMouth += (glbVoice - smoothMouth) * (isAnim ? 1 - Math.exp(-delta * 18) : 1);
-        const speakBob = smoothMouth * 0.022;
-        rootGroup.position.y = baseRootY + breath * 0.012 + speakBob;
-        rootGroup.rotation.y = smoothYaw * 0.24 + slowSway * 0.06;
-        rootGroup.rotation.x = smoothPitch * 0.12 + breath * 0.018 - smoothMouth * 0.06;
+        smoothMouth +=
+          (glbVoice - smoothMouth) * (isAnim ? 1 - Math.exp(-delta * 18) : 1);
+        if (riggedGlb) {
+          motionControllerRef.current.stepRiggedGlb({
+            rig: riggedGlb,
+            rootGroup,
+            baseRootY,
+            delta,
+            elapsed,
+            isAnim,
+            pose: poseRef.current,
+            emotion: emotionRef.current,
+            smoothYaw,
+            smoothPitch,
+            voiceLevel: smoothMouth,
+            userOrbitYaw: orbitYawRef.current,
+          });
+        } else {
+          motionControllerRef.current.stepGlb({
+            rootGroup,
+            baseRootY,
+            delta,
+            elapsed,
+            isAnim,
+            pose: poseRef.current,
+            emotion: emotionRef.current,
+            smoothYaw,
+            smoothPitch,
+            voiceLevel: smoothMouth,
+            userOrbitYaw: orbitYawRef.current,
+          });
+        }
       }
 
       renderer.render(scene, camera);
@@ -1038,6 +1142,13 @@ export default function ThreeAvatarRenderer({
         vrm.update(0);
         rootGroup.updateMatrixWorld(true);
 
+        // Apply custom AI Model Girl recoloring & 3D bone-mounted signature props when configured
+        if (characterStyleRef.current) {
+          styledProps = applyCharacterStyleToVrm(vrm, characterStyleRef.current);
+          vrm.update(0);
+          rootGroup.updateMatrixWorld(true);
+        }
+
         // Auto-frame expressive upper-body bust portrait from humanoid bones
         const box = new THREE.Box3().setFromObject(vrm.scene);
         const boxSize = new THREE.Vector3();
@@ -1117,11 +1228,25 @@ export default function ThreeAvatarRenderer({
         accessoryAnchorRef.current = accessoryAnchor;
         syncAccessoryMesh(accessoryRef.current);
       } else {
-        // Generic Blender GLB / GLTF model
+        // Generic Blender / AI-sculpted GLB / GLTF model
         glbRoot = gltf.scene;
+        const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
         glbRoot.traverse((obj) => {
           if (obj instanceof THREE.Mesh) {
             obj.frustumCulled = false;
+            const mats = Array.isArray(obj.material)
+              ? obj.material
+              : [obj.material];
+            for (const mat of mats) {
+              if (!mat) continue;
+              const m = mat as THREE.MeshStandardMaterial;
+              for (const tex of [m.map, m.emissiveMap, m.normalMap, m.roughnessMap]) {
+                if (tex instanceof THREE.Texture) {
+                  tex.anisotropy = maxAniso;
+                  tex.needsUpdate = true;
+                }
+              }
+            }
           }
         });
         rootGroup.add(glbRoot);
@@ -1135,13 +1260,21 @@ export default function ThreeAvatarRenderer({
 
         glbRoot.position.sub(boxCenter);
         baseRootY = rootGroup.position.y;
+        rootGroup.updateMatrixWorld(true);
+
+        // Bind articulated 9-bone humanoid skeleton for A-pose anime/chibi 3D figurines
+        if (autoRigHumanoidRef.current) {
+          riggedGlb = autoRigHumanoidGlb(glbRoot, autoRigHumanoidRef.current);
+        }
 
         const maxDim = Math.max(boxSize.x, boxSize.y, boxSize.z, 0.2);
         const halfFovRad = THREE.MathUtils.degToRad(fov / 2);
-        const baseDist = (maxDim * 0.62) / Math.tan(halfFovRad);
+        const baseDist = riggedGlb
+          ? (boxSize.y * 0.6) / Math.tan(halfFovRad)
+          : (maxDim * 0.62) / Math.tan(halfFovRad);
 
         framingRef.current = {
-          baseTargetY: 0,
+          baseTargetY: riggedGlb ? boxSize.y * 0.02 : 0,
           baseDist,
           offsetScale: maxDim * 0.35,
         };
@@ -1149,10 +1282,22 @@ export default function ThreeAvatarRenderer({
 
         const accessoryAnchor = new THREE.Group();
         accessoryAnchor.name = "orrery-accessory-anchor";
-        const glbHeadScale = clamp((boxSize.y * 0.36) / 0.22, 0.6, 2.2);
-        accessoryAnchor.position.set(0, boxSize.y * 0.22, 0);
-        accessoryAnchor.scale.setScalar(glbHeadScale);
-        rootGroup.add(accessoryAnchor);
+        if (riggedGlb) {
+          const isChibi = riggedGlb.profile === "chibi";
+          const headScale = isChibi ? 1.42 : 1.05;
+          accessoryAnchor.scale.setScalar(headScale);
+          accessoryAnchor.position.set(
+            0,
+            isChibi ? boxSize.y * 0.14 : boxSize.y * 0.095,
+            0
+          );
+          riggedGlb.bones.head.add(accessoryAnchor);
+        } else {
+          const glbHeadScale = clamp((boxSize.y * 0.36) / 0.22, 0.6, 2.2);
+          accessoryAnchor.position.set(0, boxSize.y * 0.22, 0);
+          accessoryAnchor.scale.setScalar(glbHeadScale);
+          rootGroup.add(accessoryAnchor);
+        }
         accessoryAnchorRef.current = accessoryAnchor;
         syncAccessoryMesh(accessoryRef.current);
 
@@ -1201,11 +1346,16 @@ export default function ThreeAvatarRenderer({
         mixer.stopAllAction();
         mixer = null;
       }
+      if (styledProps) {
+        styledProps.dispose();
+        styledProps = null;
+      }
       if (vrm) {
         scene.remove(vrm.scene);
         VRMUtils.deepDispose(vrm.scene);
         vrm = null;
       }
+      riggedGlb = null;
       if (glbRoot) {
         disposeObject3D(glbRoot);
         glbRoot = null;
@@ -1230,12 +1380,47 @@ export default function ThreeAvatarRenderer({
       accessoryAnchorRef.current = null;
       framingRef.current = null;
     };
-  }, [modelUrl, kind]);
+  }, [modelUrl, kind, characterStyleKey, autoRigHumanoid]);
 
   return (
     <div
       style={{ width: size, height: size }}
-      className="relative select-none overflow-hidden"
+      className={`relative select-none overflow-hidden ${
+        interactiveOrbit ? "cursor-grab active:cursor-grabbing" : ""
+      }`}
+      onPointerDown={(e) => {
+        if (!interactiveOrbit) return;
+        draggingRef.current = { active: true, lastX: e.clientX };
+        try {
+          (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+      }}
+      onPointerMove={(e) => {
+        if (!interactiveOrbit || !draggingRef.current.active) return;
+        const dx = e.clientX - draggingRef.current.lastX;
+        draggingRef.current.lastX = e.clientX;
+        orbitYawRef.current += dx * 0.012;
+        renderNowRef.current?.();
+      }}
+      onPointerUp={(e) => {
+        if (!interactiveOrbit) return;
+        draggingRef.current.active = false;
+        try {
+          (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+      }}
+      onPointerCancel={() => {
+        draggingRef.current.active = false;
+      }}
+      onDoubleClick={() => {
+        if (!interactiveOrbit) return;
+        orbitYawRef.current = 0;
+        renderNowRef.current?.();
+      }}
     >
       <div
         ref={containerRef}

@@ -4708,12 +4708,61 @@ async fn toggle_pet_window(
     Ok(pet)
 }
 
+fn ensure_main_window(
+    app: &AppHandle,
+    open_personal: bool,
+) -> Result<tauri::WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window("main") {
+        return Ok(existing);
+    }
+    let url = if open_personal {
+        WebviewUrl::App("index.html?open_personal=1".into())
+    } else {
+        WebviewUrl::App("index.html".into())
+    };
+    let mut builder = tauri::WebviewWindowBuilder::new(app, "main", url)
+        .title("Orrery")
+        .inner_size(1380.0, 880.0)
+        .min_inner_size(960.0, 640.0)
+        .resizable(true);
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
+    builder.build().map_err(err_str)
+}
+
+fn bring_main_window_to_front(app: &AppHandle, main: &tauri::WebviewWindow) -> Result<(), String> {
+    let _ = main.unminimize();
+    main.show().map_err(err_str)?;
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.show();
+    }
+    // Brief always-on-top pulse reliably orders the main window above other apps on macOS
+    // even when invoked from a floating visible-on-all-workspaces pet window.
+    let _ = main.set_always_on_top(true);
+    let _ = main.set_focus();
+    let _ = main.set_always_on_top(false);
+    let _ = main.set_focus();
+    Ok(())
+}
+
 #[tauri::command]
-fn focus_main_window(app: AppHandle) -> Result<(), String> {
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.unminimize();
-        main.show().map_err(err_str)?;
-        main.set_focus().map_err(err_str)?;
+fn focus_main_window(
+    app: AppHandle,
+    open_personal_session_id: Option<String>,
+) -> Result<(), String> {
+    let wants_personal = open_personal_session_id.is_some();
+    let main = ensure_main_window(&app, wants_personal)?;
+    bring_main_window_to_front(&app, &main)?;
+
+    if let Some(sid) = open_personal_session_id {
+        let payload = serde_json::json!({ "session_id": sid });
+        let _ = app.emit_to("main", "pet-open-personal-session", &payload);
+        let _ = app.emit("pet-open-personal-session", &payload);
     }
     Ok(())
 }
@@ -8217,6 +8266,18 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
+        .on_window_event(|window, event| {
+            // On macOS, clicking the red close button on the main window hides it instead of
+            // destroying it while the floating pet companion stays active (Cmd+Q still quits).
+            #[cfg(target_os = "macos")]
+            if window.label() == "main"
+                && let tauri::WindowEvent::CloseRequested { api, .. } = event
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+            let _ = (window, event);
+        })
         .setup(|app| {
             let state = app.state::<AppState>();
             let avatars_dir = state.data_dir.join("avatars");
@@ -8354,11 +8415,9 @@ pub fn run() {
         .run(|app_handle, event| {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = event
-                && let Some(main_win) = app_handle.get_webview_window("main")
+                && let Ok(main_win) = ensure_main_window(app_handle, false)
             {
-                let _ = main_win.unminimize();
-                let _ = main_win.show();
-                let _ = main_win.set_focus();
+                let _ = bring_main_window_to_front(app_handle, &main_win);
             }
             let _ = (app_handle, event);
         });

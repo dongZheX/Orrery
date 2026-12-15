@@ -380,7 +380,10 @@ export const api = {
   setPetWindowMode: (
     mode: "compact" | "bubble" | "popover" | "chat" | "expanded"
   ) => invoke<void>("set_pet_window_mode", { mode }),
-  focusMainWindow: () => invoke<void>("focus_main_window"),
+  focusMainWindow: (openPersonalSessionId?: string | null) =>
+    invoke<void>("focus_main_window", {
+      openPersonalSessionId: openPersonalSessionId ?? null,
+    }),
   petQuickAsk: (
     prompt: string,
     sessionId?: string | null,
