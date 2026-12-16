@@ -5167,6 +5167,11 @@ export function PetAvatar({
                 cameraZoomOverride ?? matchedCustomAvatar.camera_zoom
               }
               animate={animate}
+              autoRigHumanoid={
+                matchedCustomAvatar.kind === "glb"
+                  ? matchedCustomAvatar.rig_profile ?? null
+                  : null
+              }
               action={action}
               actionNonce={actionNonce}
               interactiveOrbit={interactiveOrbit}

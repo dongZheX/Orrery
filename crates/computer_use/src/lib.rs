@@ -1,10 +1,16 @@
+pub mod input_tap;
+pub mod safety;
+
 use base64::Engine;
-use cr_core::{CoreError, Result, ToolDefinition};
+use cr_core::{ComputerUseMode, CoreError, Result, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
+#[cfg(any(test, target_os = "macos"))]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowInfo {
@@ -37,12 +43,95 @@ pub struct AxNodeInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AxFoundElement {
+    pub ax_path: String,
+    pub role: String,
+    pub title: String,
+    pub value: String,
+    pub description: String,
+    pub center_x: f64,
+    pub center_y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub pressable: bool,
+    pub editable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ActionTimingMs {
+    #[serde(default)]
+    pub observe_ms: u64,
+    #[serde(default)]
+    pub dispatch_ms: u64,
+    #[serde(default)]
+    pub verify_ms: u64,
+    #[serde(default)]
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CodeSignInfo {
+    #[serde(default)]
+    pub adhoc_signed: bool,
+    #[serde(default)]
+    pub is_app_bundle: bool,
+    #[serde(default)]
+    pub bundle_id: String,
+    #[serde(default)]
+    pub app_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PermissionRequestOutcome {
+    pub accessibility: bool,
+    pub screen_recording: bool,
+    pub input_monitoring: bool,
+    #[serde(default)]
+    pub reset_services: Vec<String>,
+    #[serde(default)]
+    pub adhoc_signed: bool,
+    #[serde(default)]
+    pub bundle_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorStatus {
+    pub accessibility: bool,
+    pub screen_recording: bool,
+    pub input_monitoring: bool,
+    pub event_tap_active: bool,
+    pub screen: ScreenInfo,
+    pub window_count: usize,
+    pub hints: Vec<String>,
+    #[serde(default)]
+    pub adhoc_signed: bool,
+    #[serde(default)]
+    pub is_app_bundle: bool,
+    #[serde(default)]
+    pub bundle_id: String,
+    #[serde(default)]
+    pub app_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CursorEvent {
     pub x: f64,
     pub y: f64,
     pub action: String,
     pub label: String,
     pub visible: bool,
+    #[serde(default = "default_cursor_state")]
+    pub state: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+fn default_cursor_state() -> String {
+    "working".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +139,10 @@ pub struct ComputerActionResult {
     pub message: String,
     pub screenshot_base64: Option<String>,
     pub cursor: Option<CursorEvent>,
+    #[serde(default)]
+    pub via: String,
+    #[serde(default)]
+    pub timing: ActionTimingMs,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -59,9 +152,13 @@ pub struct ComputerActionInput<'a> {
     pub y: Option<f64>,
     pub from_x: Option<f64>,
     pub from_y: Option<f64>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
     pub duration_ms: Option<u64>,
     pub text: Option<&'a str>,
     pub key: Option<&'a str>,
+    pub query: Option<&'a str>,
+    pub role: Option<&'a str>,
     pub delta_y: Option<i32>,
     pub delta_x: Option<i32>,
     pub window_id: Option<u32>,
@@ -69,16 +166,19 @@ pub struct ComputerActionInput<'a> {
     pub target_pid: Option<i32>,
     pub ax_path: Option<&'a str>,
     pub prefer_non_conflicting: bool,
+    pub relative: bool,
+    pub execution_mode: ComputerUseMode,
 }
 
 /// macOS-native Computer-Use controller supporting non-conflicting dual-cursor execution:
-/// 1. Native Accessibility (`AXUIElement`) semantic tree inspection, background press (`AXPress`),
-///    and direct text injection (`AXValue`) with ZERO mouse/focus conflict.
-/// 2. Independent click-through virtual AI cursor overlay events for smooth visual feedback.
-/// 3. CoreGraphics `CGEventPostToPid` + hardware cursor preservation fallback.
+/// 1. Native ScreenCaptureKit visual grounding with 1:1 coordinate rulers & click crosshair feedback.
+/// 2. Optional Accessibility (`AXUIElement`) semantic lookup & background `AXPress` on native AppKit apps.
+/// 3. DSH-inspired geometry tracking (`WINDOW_CHANGED` / bounds guard + `relative: 0..999` coords) and
+///    AppKit `NSWindow.windowNumberAtPoint:` occlusion hit-testing.
 #[derive(Clone)]
 pub struct MacComputerUse {
     emergency_stopped: Arc<AtomicBool>,
+    observed_frames: Arc<Mutex<HashMap<u32, (f64, f64, bool)>>>,
 }
 
 impl Default for MacComputerUse {
@@ -91,7 +191,82 @@ impl MacComputerUse {
     pub fn new() -> Self {
         Self {
             emergency_stopped: Arc::new(AtomicBool::new(false)),
+            observed_frames: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn record_observed_window(&self, win: &WindowInfo, has_screenshot: bool) {
+        if let Ok(mut map) = self.observed_frames.lock() {
+            let entry = map
+                .entry(win.window_id)
+                .or_insert((win.width, win.height, false));
+            let resized =
+                (entry.0 - win.width).abs() > 2.0 || (entry.1 - win.height).abs() > 2.0;
+            if resized {
+                *entry = (win.width, win.height, has_screenshot);
+            } else {
+                entry.2 |= has_screenshot;
+            }
+        }
+    }
+
+    fn validate_and_resolve_window_point(
+        &self,
+        raw_x: f64,
+        raw_y: f64,
+        relative: bool,
+        target_win: Option<&WindowInfo>,
+    ) -> Result<(f64, f64)> {
+        if !raw_x.is_finite() || !raw_y.is_finite() {
+            return Err(CoreError::Tool(
+                "x and y coordinates must be finite numbers".into(),
+            ));
+        }
+        let Some(w) = target_win else {
+            if relative {
+                let info = self.screen_info();
+                let x = (raw_x.clamp(0.0, 999.0) / 1000.0 * info.logical_width)
+                    .min((info.logical_width - 1.0).max(0.0));
+                let y = (raw_y.clamp(0.0, 999.0) / 1000.0 * info.logical_height)
+                    .min((info.logical_height - 1.0).max(0.0));
+                return Ok((x, y));
+            }
+            return Ok((raw_x, raw_y));
+        };
+
+        // DSH-style WINDOW_CHANGED check: reject stale coordinates if window resized since observation
+        if let Ok(map) = self.observed_frames.lock()
+            && let Some(&(obs_w, obs_h, had_shot)) = map.get(&w.window_id)
+            && had_shot
+            && ((obs_w - w.width).abs() > 2.0 || (obs_h - w.height).abs() > 2.0)
+        {
+            return Err(CoreError::Tool(format!(
+                "WINDOW_CHANGED: Window #{} ('{}') resized from {:.0}x{:.0} to {:.0}x{:.0} since last screenshot — call screenshot(window_id={}) before clicking.",
+                w.window_id, w.app_name, obs_w, obs_h, w.width, w.height, w.window_id
+            )));
+        }
+
+        if relative {
+            if !(0.0..=1000.0).contains(&raw_x) || !(0.0..=1000.0).contains(&raw_y) {
+                return Err(CoreError::Tool(format!(
+                    "INVALID_ARGUMENT: relative coordinates ({raw_x:.0}, {raw_y:.0}) must be in 0..999."
+                )));
+            }
+            let x = (raw_x / 1000.0 * w.width).min((w.width - 1.0).max(0.0));
+            let y = (raw_y / 1000.0 * w.height).min((w.height - 1.0).max(0.0));
+            return Ok((x, y));
+        }
+
+        if raw_x < 0.0 || raw_y < 0.0 || raw_x >= w.width + 2.0 || raw_y >= w.height + 2.0 {
+            return Err(CoreError::Tool(format!(
+                "INVALID_ARGUMENT: window-local coordinate ({raw_x:.0}, {raw_y:.0}) is outside window #{} bounds ({:.0}x{:.0}). Take a fresh screenshot and read coordinates from the ruler.",
+                w.window_id, w.width, w.height
+            )));
+        }
+        Ok((
+            raw_x.clamp(0.0, (w.width - 1.0).max(0.0)),
+            raw_y.clamp(0.0, (w.height - 1.0).max(0.0)),
+        ))
     }
 
     pub fn trigger_emergency_stop(&self) {
@@ -114,6 +289,203 @@ impl MacComputerUse {
         #[cfg(not(target_os = "macos"))]
         {
             false
+        }
+    }
+
+    pub fn is_screen_recording_granted(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            macos_cg::preflight_screen_recording() || macos_sck::is_verified_ok()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Live non-cached ScreenCaptureKit probe (invoked when the user explicitly clicks "刷新").
+    pub fn probe_screen_recording_live(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            macos_sck::probe_live()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    pub fn is_input_monitoring_granted(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            macos_cg::preflight_listen_event()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    pub fn codesign_info(&self) -> CodeSignInfo {
+        #[cfg(target_os = "macos")]
+        {
+            macos_sck::codesign_info()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            CodeSignInfo::default()
+        }
+    }
+
+    /// Resets a stale TCC entry for the given macOS service (`Accessibility`, `ScreenCapture`,
+    /// `ListenEvent`) using Apple's official `/usr/bin/tccutil reset` CLI. Only called for
+    /// currently-ungranted services on real `.app` bundles so valid grants are never disturbed
+    /// and mismatched ad-hoc CDHash rows stop blocking new permission prompts.
+    #[cfg(target_os = "macos")]
+    fn reset_stale_tcc_service(service: &str, bundle_id: &str) -> bool {
+        if !is_valid_bundle_id(bundle_id) {
+            return false;
+        }
+        if !matches!(service, "Accessibility" | "ScreenCapture" | "ListenEvent") {
+            return false;
+        }
+        Command::new("/usr/bin/tccutil")
+            .args(["reset", service, bundle_id])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Explicitly triggers macOS system permission prompts for missing Computer-Use permissions.
+    ///
+    /// Why stale `Accessibility` is cleared before prompting:
+    /// `AXIsProcessTrusted()` is queried live from `tccd` (never stale-cached per process).
+    /// When it returns `false` while an older ad-hoc build's CDHash row is still stored in
+    /// `Privacy & Security → Accessibility`, macOS neither shows a useful prompt nor updates
+    /// the stored code requirement when the user toggles the switch off/on. Resetting the
+    /// ungranted `Accessibility` row via `tccutil reset` lets macOS register the current
+    /// binary cleanly so checking the toggle takes effect immediately.
+    ///
+    /// When `reset_all_stale` is `true`, also clears ungranted `ScreenCapture` and `ListenEvent`
+    /// rows before re-prompting.
+    pub fn request_permissions_with_reset(&self, reset_all_stale: bool) -> PermissionRequestOutcome {
+        #[cfg(target_os = "macos")]
+        {
+            let cs = self.codesign_info();
+            let can_reset_bundle = cs.is_app_bundle && is_valid_bundle_id(&cs.bundle_id);
+            let mut reset_services = Vec::new();
+
+            let mut ax = macos_ax::is_trusted();
+            if !ax {
+                if can_reset_bundle
+                    && Self::reset_stale_tcc_service("Accessibility", &cs.bundle_id)
+                {
+                    reset_services.push("Accessibility".to_string());
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+                ax = macos_sck::request_accessibility_prompt();
+            }
+
+            let mut scr = self.is_screen_recording_granted() || self.probe_screen_recording_live();
+            if !scr {
+                if reset_all_stale
+                    && can_reset_bundle
+                    && Self::reset_stale_tcc_service("ScreenCapture", &cs.bundle_id)
+                {
+                    reset_services.push("ScreenCapture".to_string());
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+                scr = macos_sck::request_screen_recording_prompt();
+            }
+
+            let mut inp = self.is_input_monitoring_granted();
+            if !inp {
+                if reset_all_stale
+                    && can_reset_bundle
+                    && Self::reset_stale_tcc_service("ListenEvent", &cs.bundle_id)
+                {
+                    reset_services.push("ListenEvent".to_string());
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+                inp = macos_sck::request_input_monitoring_prompt();
+            }
+
+            PermissionRequestOutcome {
+                accessibility: ax,
+                screen_recording: scr,
+                input_monitoring: inp,
+                reset_services,
+                adhoc_signed: cs.adhoc_signed,
+                bundle_id: cs.bundle_id,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = reset_all_stale;
+            PermissionRequestOutcome::default()
+        }
+    }
+
+    /// Explicitly triggers macOS one-time system permission prompts for Accessibility and
+    /// Screen Recording. Only call this when the user clicks the onboarding button — never
+    /// inside an automated agent loop.
+    pub fn request_permissions_once(&self) -> (bool, bool) {
+        let out = self.request_permissions_with_reset(false);
+        (out.accessibility, out.screen_recording)
+    }
+
+    /// Freefall-style local doctor: checks macOS permissions without prompting, returns plain guidance.
+    pub fn doctor_status(&self, event_tap_active: bool) -> DoctorStatus {
+        let accessibility = self.is_accessibility_trusted();
+        let screen_recording = self.is_screen_recording_granted();
+        let input_monitoring = self.is_input_monitoring_granted();
+        let cs = self.codesign_info();
+        let screen = self.screen_info();
+        let window_count = self.list_windows().map(|w| w.len()).unwrap_or(0);
+        let mut hints = Vec::new();
+        if !screen_recording {
+            hints.push("请开启「屏幕录制」权限，否则模型无法看到目标窗口画面（勾选后需点「重启生效」）。".into());
+        }
+        if !accessibility {
+            hints.push("请开启「辅助功能」权限，用于模拟点击、输入与无焦点后台操控（AXPress）。".into());
+        }
+        if !input_monitoring {
+            hints.push("建议开启「输入监控」权限，以支持全局连按两次 Esc 紧急停止与用户随时接管。".into());
+        }
+        if cs.adhoc_signed && (!accessibility || !screen_recording || !input_monitoring) {
+            hints.push(
+                "检测到当前 Orrery 为临时签名（ad-hoc）：每次重新打包都会改变签名哈希，系统设置里「直接关掉再打开开关」不会刷新旧签名记录！请点击「一键申请」（自动清理失效旧记录）或在权限列表中选中 Orrery 点「-」移除再重新添加；运行 scripts/setup-dev-cert.sh 配置本地固定证书后可永久免重授。"
+                    .into(),
+            );
+        }
+        DoctorStatus {
+            accessibility,
+            screen_recording,
+            input_monitoring,
+            event_tap_active,
+            screen,
+            window_count,
+            hints,
+            adhoc_signed: cs.adhoc_signed,
+            is_app_bundle: cs.is_app_bundle,
+            bundle_id: cs.bundle_id,
+            app_path: cs.app_path,
+        }
+    }
+
+    fn accessibility_denied_message(&self) -> String {
+        let cs = self.codesign_info();
+        if cs.adhoc_signed {
+            let bid = if cs.bundle_id.is_empty() {
+                "com.orrery.desktop"
+            } else {
+                cs.bundle_id.as_str()
+            };
+            format!(
+                "未授予 macOS「辅助功能」权限（当前为临时 ad-hoc 签名，系统会静默拦截所有模拟点击与按键）。注意：若系统设置里 Orrery 已经是开启状态，直接关掉再打开开关不会刷新旧的构建签名哈希！请点击 Orrery 里的「一键申请」按钮（会自动清理失效记录），或在「系统设置 → 隐私与安全性 → 辅助功能」中选中 Orrery 点「-」移除后再点「+」重新添加（或终端执行 `tccutil reset Accessibility {bid}` 后重新勾选）。"
+            )
+        } else {
+            "未授予 macOS「辅助功能」权限，系统会静默拦截所有模拟点击与按键。请点击 Orrery 里的「一键申请」或在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 Orrery（勾选后立即生效，无需重启）。".into()
         }
     }
 
@@ -234,9 +606,7 @@ impl MacComputerUse {
         #[cfg(target_os = "macos")]
         {
             if !macos_ax::is_trusted() {
-                return Err(CoreError::Permission(
-                    "macOS Accessibility permission is required to inspect AXUIElement trees. Grant it in System Settings > Privacy & Security > Accessibility.".into(),
-                ));
+                return Err(CoreError::Permission(self.accessibility_denied_message()));
             }
             Ok(macos_ax::inspect_app_tree(pid, max_nodes.clamp(10, 200)))
         }
@@ -248,125 +618,70 @@ impl MacComputerUse {
     }
 
     pub fn capture_screenshot(&self) -> Result<(String, ScreenInfo)> {
+        self.capture_screenshot_annotated(100, None)
+    }
+
+    fn capture_screenshot_annotated(
+        &self,
+        grid_step: i32,
+        click_marker: Option<(f64, f64)>,
+    ) -> Result<(String, ScreenInfo)> {
         self.ensure_not_stopped()?;
         let info = self.screen_info();
-        let tmp = std::env::temp_dir().join(format!("cr_cu_{}.png", uuid::Uuid::new_v4()));
-        let status = Command::new("screencapture")
-            .arg("-x")
-            .arg("-t")
-            .arg("png")
-            .arg(&tmp)
-            .status()?;
-        if !status.success() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(CoreError::Permission(
-                "macOS Screen Recording permission is required for screencapture. Enable it in System Settings > Privacy & Security > Screen Recording.".into(),
-            ));
+        #[cfg(target_os = "macos")]
+        {
+            let target_w = info.logical_width.round().max(1.0) as u32;
+            let target_h = info.logical_height.round().max(1.0) as u32;
+            let bytes =
+                macos_sck::capture_display_png(target_w, target_h, grid_step, click_marker)?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            return Ok((b64, info));
         }
-        let target_width = info.logical_width.round() as u32;
-        if target_width > 0 {
-            let sips_out = Command::new("sips")
-                .arg("--resampleWidth")
-                .arg(target_width.to_string())
-                .arg(&tmp)
-                .output()?;
-            if !sips_out.status.success() {
-                let _ = std::fs::remove_file(&tmp);
-                let stderr = String::from_utf8_lossy(&sips_out.stderr);
-                return Err(CoreError::Tool(format!(
-                    "sips failed to resample screenshot to width {target_width}: {}",
-                    stderr.trim()
-                )));
-            }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (grid_step, click_marker);
+            Err(CoreError::Tool("Screen capture is only supported on macOS.".into()))
         }
-
-        let bytes = match std::fs::read(&tmp) {
-            Ok(b) => {
-                let _ = std::fs::remove_file(&tmp);
-                b
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e.into());
-            }
-        };
-        if bytes.is_empty() {
-            return Err(CoreError::Tool(
-                "screencapture produced an empty image file.".into(),
-            ));
-        }
-        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-        Ok((b64, info))
     }
 
     fn capture_window_png_bytes(&self, window: &WindowInfo) -> Result<Vec<u8>> {
+        self.capture_window_png_bytes_annotated(window, 100, None)
+    }
+
+    fn capture_window_png_bytes_annotated(
+        &self,
+        window: &WindowInfo,
+        grid_step: i32,
+        click_marker: Option<(f64, f64)>,
+    ) -> Result<Vec<u8>> {
         self.ensure_not_stopped()?;
         if window.window_id == 0 {
             return Err(CoreError::Tool(
                 "window_id must be a positive CGWindowID".into(),
             ));
         }
-        let tmp = std::env::temp_dir().join(format!(
-            "cr_cu_win_{}_{}.png",
-            window.window_id,
-            uuid::Uuid::new_v4()
-        ));
-        let status = Command::new("screencapture")
-            .arg("-x")
-            .arg("-o")
-            .arg("-t")
-            .arg("png")
-            .arg("-l")
-            .arg(window.window_id.to_string())
-            .arg(&tmp)
-            .status()?;
-        if !status.success() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(CoreError::Permission(format!(
-                "Failed to capture isolated window #{} ('{}'). Ensure macOS Screen Recording permission is granted and the window is still open.",
-                window.window_id, window.app_name
-            )));
+        #[cfg(target_os = "macos")]
+        {
+            let target_w = window.width.round().max(1.0) as u32;
+            let target_h = window.height.round().max(1.0) as u32;
+            return macos_sck::capture_window_png(
+                window.window_id,
+                target_w,
+                target_h,
+                None,
+                grid_step,
+                click_marker,
+            );
         }
-
-        let target_width = window.width.round().max(1.0) as u32;
-        if target_width > 0 {
-            let sips_out = Command::new("sips")
-                .arg("--resampleWidth")
-                .arg(target_width.to_string())
-                .arg(&tmp)
-                .output()?;
-            if !sips_out.status.success() {
-                let _ = std::fs::remove_file(&tmp);
-                let stderr = String::from_utf8_lossy(&sips_out.stderr);
-                return Err(CoreError::Tool(format!(
-                    "sips failed to resample window #{} screenshot to width {target_width}: {}",
-                    window.window_id,
-                    stderr.trim()
-                )));
-            }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (window, grid_step, click_marker);
+            Err(CoreError::Tool("Window capture is only supported on macOS.".into()))
         }
-
-        let bytes = match std::fs::read(&tmp) {
-            Ok(b) => {
-                let _ = std::fs::remove_file(&tmp);
-                b
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e.into());
-            }
-        };
-        if bytes.is_empty() {
-            return Err(CoreError::Tool(format!(
-                "Isolated window screenshot for #{} produced an empty image.",
-                window.window_id
-            )));
-        }
-        Ok(bytes)
     }
 
     pub fn capture_window_screenshot(&self, window: &WindowInfo) -> Result<(String, ScreenInfo)> {
-        let bytes = self.capture_window_png_bytes(window)?;
+        let bytes = self.capture_window_png_bytes_annotated(window, 100, None)?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
         Ok((
             b64,
@@ -386,7 +701,8 @@ impl MacComputerUse {
     }
 
     /// Capture an isolated window and optionally crop to a logical sub-rectangle
-    /// `(x, y, width, height)` inside that window (e.g. Orrery's embedded browser pane).
+    /// `(x, y, width, height)` inside that window via in-process ScreenCaptureKit.
+    /// Overlays a fine 50px ruler grid labeled in ORIGINAL window-local coordinates.
     pub fn capture_window_region_screenshot(
         &self,
         window: &WindowInfo,
@@ -398,102 +714,65 @@ impl MacComputerUse {
                 "window_id must be a positive CGWindowID".into(),
             ));
         }
-        let tmp = std::env::temp_dir().join(format!(
-            "cr_cu_region_{}_{}.png",
-            window.window_id,
-            uuid::Uuid::new_v4()
-        ));
-        let status = Command::new("screencapture")
-            .args([
-                "-x",
-                "-o",
-                "-t",
-                "png",
-                "-l",
-                &window.window_id.to_string(),
-            ])
-            .arg(&tmp)
-            .status()?;
-        if !status.success() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(CoreError::Permission(format!(
-                "Failed to capture isolated window #{} ('{}'). Check Screen Recording permission.",
-                window.window_id, window.app_name
-            )));
-        }
-
-        let target_w = window.width.round().max(1.0) as u32;
-        let sips_out = Command::new("sips")
-            .args(["--resampleWidth", &target_w.to_string()])
-            .arg(&tmp)
-            .output()?;
-        if !sips_out.status.success() {
-            let _ = std::fs::remove_file(&tmp);
-            let stderr = String::from_utf8_lossy(&sips_out.stderr);
-            return Err(CoreError::Tool(format!(
-                "sips failed to resample window #{} region screenshot to width {target_w}: {}",
-                window.window_id,
-                stderr.trim()
-            )));
-        }
-
-        if let Some((rx, ry, rw, rh)) = crop_rect {
-            let (img_w, img_h) = read_png_dimensions(&tmp)
-                .unwrap_or((target_w, window.height.round().max(1.0) as u32));
-            let Some((cx, cy, cw, ch)) = compute_clamped_crop_rect(img_w, img_h, rx, ry, rw, rh)
-            else {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(CoreError::Tool(
-                    "invalid crop_rect coordinates for window region screenshot".into(),
-                ));
+        #[cfg(target_os = "macos")]
+        {
+            let target_w = window.width.round().max(1.0) as u32;
+            let target_h = window.height.round().max(1.0) as u32;
+            let clamped = if let Some((rx, ry, rw, rh)) = crop_rect {
+                let Some((cx, cy, cw, ch)) =
+                    compute_clamped_crop_rect(target_w, target_h, rx, ry, rw, rh)
+                else {
+                    return Err(CoreError::Tool(
+                        "invalid crop_rect coordinates for window region screenshot".into(),
+                    ));
+                };
+                Some((cx as f64, cy as f64, cw as f64, ch as f64))
+            } else {
+                None
             };
-            let crop_out = Command::new("sips")
-                .args([
-                    "--cropOffset",
-                    &cy.to_string(),
-                    &cx.to_string(),
-                    "-c",
-                    &ch.to_string(),
-                    &cw.to_string(),
-                ])
-                .arg(&tmp)
-                .output()?;
-            if !crop_out.status.success() {
-                let _ = std::fs::remove_file(&tmp);
-                let stderr = String::from_utf8_lossy(&crop_out.stderr);
-                return Err(CoreError::Tool(format!(
-                    "sips failed to crop window region ({cx},{cy},{cw}x{ch}) from {img_w}x{img_h}: {}",
-                    stderr.trim()
-                )));
-            }
+            let grid_step = if clamped.is_some() { 50 } else { 100 };
+            let bytes = macos_sck::capture_window_png(
+                window.window_id,
+                target_w,
+                target_h,
+                clamped,
+                grid_step,
+                None,
+            )?;
+            return Ok(base64::engine::general_purpose::STANDARD.encode(bytes));
         }
-
-        let bytes = match std::fs::read(&tmp) {
-            Ok(b) => {
-                let _ = std::fs::remove_file(&tmp);
-                b
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e.into());
-            }
-        };
-        if bytes.is_empty() {
-            return Err(CoreError::Tool(
-                "Window region screenshot produced an empty image.".into(),
-            ));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (window, crop_rect);
+            Err(CoreError::Tool("Window capture is only supported on macOS.".into()))
         }
-        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
     }
 
     fn capture_screenshot_for_target(
         &self,
         target_window: Option<&WindowInfo>,
     ) -> Result<(String, ScreenInfo)> {
+        self.capture_screenshot_for_target_annotated(target_window, 100, None)
+    }
+
+    fn capture_screenshot_for_target_annotated(
+        &self,
+        target_window: Option<&WindowInfo>,
+        grid_step: i32,
+        click_marker: Option<(f64, f64)>,
+    ) -> Result<(String, ScreenInfo)> {
         if let Some(win) = target_window {
-            self.capture_window_screenshot(win)
+            let bytes = self.capture_window_png_bytes_annotated(win, grid_step, click_marker)?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            Ok((
+                b64,
+                ScreenInfo {
+                    logical_width: win.width.max(1.0),
+                    logical_height: win.height.max(1.0),
+                },
+            ))
         } else {
-            self.capture_screenshot()
+            self.capture_screenshot_annotated(grid_step, click_marker)
         }
     }
 
@@ -501,8 +780,17 @@ impl MacComputerUse {
         &self,
         target_window: Option<&WindowInfo>,
     ) -> Result<(String, ScreenInfo, Option<u64>)> {
+        self.capture_screenshot_for_target_with_hash_annotated(target_window, 100, None)
+    }
+
+    fn capture_screenshot_for_target_with_hash_annotated(
+        &self,
+        target_window: Option<&WindowInfo>,
+        grid_step: i32,
+        click_marker: Option<(f64, f64)>,
+    ) -> Result<(String, ScreenInfo, Option<u64>)> {
         if let Some(win) = target_window {
-            let bytes = self.capture_window_png_bytes(win)?;
+            let bytes = self.capture_window_png_bytes_annotated(win, grid_step, click_marker)?;
             let hash = fnv1a_hash(&bytes);
             let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
             Ok((
@@ -514,7 +802,7 @@ impl MacComputerUse {
                 Some(hash),
             ))
         } else {
-            let (b64, info) = self.capture_screenshot()?;
+            let (b64, info) = self.capture_screenshot_annotated(grid_step, click_marker)?;
             Ok((b64, info, None))
         }
     }
@@ -584,18 +872,45 @@ impl MacComputerUse {
 
     pub fn execute_action(&self, input: ComputerActionInput<'_>) -> Result<ComputerActionResult> {
         self.ensure_not_stopped()?;
+        let t_start = Instant::now();
+        let mode = input.execution_mode;
+        let is_dry_run = mode == ComputerUseMode::DryRun;
+        let is_background = mode == ComputerUseMode::Background;
+        let mode_str = mode.to_string();
+
+        // Pre-check Accessibility trust before any real mutating OS input so macOS
+        // never silently drops CGEventPost clicks/keys into /dev/null while returning Ok.
+        #[cfg(target_os = "macos")]
+        if !is_dry_run
+            && matches!(
+                input.action,
+                "left_click"
+                    | "click"
+                    | "double_click"
+                    | "right_click"
+                    | "drag"
+                    | "type_text"
+                    | "key_press"
+                    | "scroll"
+                    | "ax_press"
+                    | "ax_set_value"
+            )
+            && !macos_ax::is_trusted()
+        {
+            return Err(CoreError::Permission(self.accessibility_denied_message()));
+        }
 
         // Resolve optional isolated target window once per action so screenshot + input
         // stay locked to that exact CGWindowID (desktop/Space independent).
         let target_win = match input.action {
             "list_windows" | "inspect_ax_tree" | "hide_cursor" => None,
-            "ax_press" | "ax_set_value" => {
-                self.resolve_target_window(input.window_id, input.app_name, None)?
+            "ax_press" | "ax_set_value" | "find_element" | "send_to_back" => {
+                self.resolve_target_window(input.window_id, input.app_name, input.target_pid)?
             }
             _ => self.resolve_target_window(
                 input.window_id,
                 input.app_name,
-                if input.action == "screenshot" {
+                if matches!(input.action, "screenshot" | "inspect_region") {
                     input.target_pid
                 } else {
                     None
@@ -611,7 +926,12 @@ impl MacComputerUse {
 
         match input.action {
             "screenshot" => {
+                let t_obs = Instant::now();
                 let (b64, info) = self.capture_screenshot_for_target(target_win.as_ref())?;
+                if let Some(ref w) = target_win {
+                    self.record_observed_window(w, true);
+                }
+                let obs_ms = t_obs.elapsed().as_millis() as u64;
                 let msg = if let Some(ref w) = target_win {
                     let vis = if w.onscreen {
                         "onscreen"
@@ -619,7 +939,7 @@ impl MacComputerUse {
                         "background/other-Space"
                     };
                     format!(
-                        "Captured isolated window #{} ('{}' — '{}', {}, {}x{} logical points at screen origin {},{}). Use window-local coordinates (0..{}, 0..{}) with window_id={} for all subsequent actions.",
+                        "Captured isolated window #{} ('{}' — '{}', {}, {}x{} logical points at screen origin {},{}, {}ms). A 100px 1:1 coordinate ruler grid is overlaid directly on this image — read exact window-local (x, y) coordinates off the ruler labels (0..{}, 0..{}) and pass them with window_id={}. For tiny icons/buttons, call `inspect_region` for a zoomed 50px ruler.",
                         w.window_id,
                         w.app_name,
                         w.title,
@@ -628,39 +948,161 @@ impl MacComputerUse {
                         info.logical_height as u32,
                         w.x as i32,
                         w.y as i32,
+                        obs_ms,
                         info.logical_width as u32,
                         info.logical_height as u32,
                         w.window_id
                     )
                 } else {
                     format!(
-                        "Captured full macOS display ({}x{} logical points). Tip: pass `window_id` or `app_name` (from `list_windows`) to capture a single window cleanly independent of the current desktop.",
-                        info.logical_width as u32, info.logical_height as u32
+                        "Captured full macOS display ({}x{} logical points, {}ms) with a 100px 1:1 coordinate ruler grid. Tip: pass `window_id` or `app_name` (from `list_windows`) to capture a single window cleanly.",
+                        info.logical_width as u32, info.logical_height as u32, obs_ms
                     )
                 };
                 Ok(ComputerActionResult {
                     message: msg,
                     screenshot_base64: Some(b64),
                     cursor: None,
+                    via: "observe".into(),
+                    timing: ActionTimingMs {
+                        observe_ms: obs_ms,
+                        dispatch_ms: 0,
+                        verify_ms: 0,
+                        total_ms: t_start.elapsed().as_millis() as u64,
+                    },
+                })
+            }
+            "inspect_region" => {
+                let rx = input
+                    .x
+                    .ok_or_else(|| CoreError::Tool("x coordinate required for inspect_region".into()))?;
+                let ry = input
+                    .y
+                    .ok_or_else(|| CoreError::Tool("y coordinate required for inspect_region".into()))?;
+                let rw = input.width.unwrap_or(280.0).clamp(32.0, 2400.0);
+                let rh = input.height.unwrap_or(180.0).clamp(32.0, 1800.0);
+                let t_obs = Instant::now();
+                let b64 = if let Some(ref w) = target_win {
+                    let s = self.capture_window_region_screenshot(w, Some((rx, ry, rw, rh)))?;
+                    self.record_observed_window(w, true);
+                    s
+                } else {
+                    // Fallback: capture full screenshot and return it if no target window resolved
+                    let (full_b64, _) = self.capture_screenshot_for_target(None)?;
+                    full_b64
+                };
+                let obs_ms = t_obs.elapsed().as_millis() as u64;
+                let (gx, gy) = translate_point(rx + rw * 0.5, ry + rh * 0.5, target_win.as_ref());
+                let show_overlay = target_win.as_ref().map(|w| w.onscreen).unwrap_or(true);
+                Ok(ComputerActionResult {
+                    message: format!(
+                        "Zoom-inspected region ({rx:.0}, {ry:.0}, {rw:.0}x{rh:.0}) in {}ms. The overlaid 50px ruler grid is ALREADY labeled in original window-local coordinates — pass the exact (x, y) numbers shown on the ruler directly to left_click/double_click without adding any offset.",
+                        obs_ms
+                    ),
+                    screenshot_base64: Some(b64),
+                    cursor: show_overlay.then(|| CursorEvent {
+                        x: gx,
+                        y: gy,
+                        action: "inspect".into(),
+                        label: "Inspecting".into(),
+                        visible: true,
+                        state: "thinking".into(),
+                        mode: mode_str.clone(),
+                        via: Some("inspect".into()),
+                        latency_ms: Some(obs_ms),
+                    }),
+                    via: "inspect".into(),
+                    timing: ActionTimingMs {
+                        observe_ms: obs_ms,
+                        dispatch_ms: 0,
+                        verify_ms: 0,
+                        total_ms: t_start.elapsed().as_millis() as u64,
+                    },
+                })
+            }
+            "find_element" => {
+                let pid = effective_pid.ok_or_else(|| {
+                    CoreError::Tool(
+                        "target_pid, window_id, or app_name required for find_element".into(),
+                    )
+                })?;
+                let query = input.query.or(input.text).unwrap_or("").trim();
+                let role_filter = input.role.map(str::trim).filter(|s| !s.is_empty());
+                let t_obs = Instant::now();
+                #[cfg(target_os = "macos")]
+                let found = macos_ax::find_elements(
+                    pid,
+                    query,
+                    role_filter,
+                    target_win.as_ref(),
+                    16,
+                );
+                #[cfg(not(target_os = "macos"))]
+                let found: Vec<AxFoundElement> = Vec::new();
+                let obs_ms = t_obs.elapsed().as_millis() as u64;
+                let total_ms = t_start.elapsed().as_millis() as u64;
+                let note = if found.is_empty() {
+                    Some(
+                        "No native macOS AX elements matched. This app is likely Electron/Flutter/Chromium/Web-based (e.g. 如流, QQMusic, WeChat, Chrome) where macOS drops pure background input. Use visual coordinates from `screenshot` with `left_click` / `type_text` / `key_press` — Orrery will automatically bring the app to front for input, and you can call `action: \"send_to_back\"` afterwards to tuck it back into the background.",
+                    )
+                } else {
+                    None
+                };
+                Ok(ComputerActionResult {
+                    message: serde_json::to_string_pretty(&json!({
+                        "query": query,
+                        "role": role_filter,
+                        "pid": pid,
+                        "window_id": effective_wid,
+                        "elapsed_ms": obs_ms,
+                        "matches": found,
+                        "note": note,
+                    }))?,
+                    screenshot_base64: None,
+                    cursor: None,
+                    via: "ax-find".into(),
+                    timing: ActionTimingMs {
+                        observe_ms: obs_ms,
+                        dispatch_ms: 0,
+                        verify_ms: 0,
+                        total_ms,
+                    },
                 })
             }
             "list_windows" => {
+                let t_obs = Instant::now();
                 let wins = self.list_windows()?;
+                let obs_ms = t_obs.elapsed().as_millis() as u64;
                 Ok(ComputerActionResult {
                     message: serde_json::to_string_pretty(&wins)?,
                     screenshot_base64: None,
                     cursor: None,
+                    via: "observe".into(),
+                    timing: ActionTimingMs {
+                        observe_ms: obs_ms,
+                        dispatch_ms: 0,
+                        verify_ms: 0,
+                        total_ms: t_start.elapsed().as_millis() as u64,
+                    },
                 })
             }
             "inspect_ax_tree" => {
-                let pid = input
-                    .target_pid
+                let t_obs = Instant::now();
+                let pid = effective_pid
                     .ok_or_else(|| CoreError::Tool("target_pid required for inspect_ax_tree".into()))?;
                 let nodes = self.inspect_ui_tree(pid, 120)?;
+                let obs_ms = t_obs.elapsed().as_millis() as u64;
                 Ok(ComputerActionResult {
                     message: serde_json::to_string_pretty(&nodes)?,
                     screenshot_base64: None,
                     cursor: None,
+                    via: "ax-tree".into(),
+                    timing: ActionTimingMs {
+                        observe_ms: obs_ms,
+                        dispatch_ms: 0,
+                        verify_ms: 0,
+                        total_ms: t_start.elapsed().as_millis() as u64,
+                    },
                 })
             }
             "ax_press" => {
@@ -669,18 +1111,74 @@ impl MacComputerUse {
                 let path = input
                     .ax_path
                     .ok_or_else(|| CoreError::Tool("ax_path required for ax_press".into()))?;
+                if is_dry_run {
+                    let (b64, _) = self.capture_screenshot_for_target(target_win.as_ref())?;
+                    let total_ms = t_start.elapsed().as_millis() as u64;
+                    return Ok(ComputerActionResult {
+                        message: format!(
+                            "[Dry-run] Would perform AXPress on PID {pid} element '{path}'. No OS input posted."
+                        ),
+                        screenshot_base64: Some(b64),
+                        cursor: input.x.zip(input.y).map(|(cx, cy)| {
+                            let (gx, gy) = translate_point(cx, cy, target_win.as_ref());
+                            CursorEvent {
+                                x: gx,
+                                y: gy,
+                                action: "left_click".into(),
+                                label: "预演 · AXPress".into(),
+                                visible: true,
+                                state: "working".into(),
+                                mode: mode_str.clone(),
+                                via: Some("dry-run".into()),
+                                latency_ms: Some(total_ms),
+                            }
+                        }),
+                        via: "dry-run".into(),
+                        timing: ActionTimingMs {
+                            observe_ms: 0,
+                            dispatch_ms: 0,
+                            verify_ms: total_ms,
+                            total_ms,
+                        },
+                    });
+                }
+                let t_disp = Instant::now();
                 #[cfg(target_os = "macos")]
                 {
                     macos_ax::perform_press(pid, path)?;
                 }
+                let disp_ms = t_disp.elapsed().as_millis() as u64;
                 std::thread::sleep(std::time::Duration::from_millis(120));
+                let t_ver = Instant::now();
                 let (b64, _) = self.capture_screenshot_for_target(target_win.as_ref())?;
+                let ver_ms = t_ver.elapsed().as_millis() as u64;
+                let total_ms = t_start.elapsed().as_millis() as u64;
                 Ok(ComputerActionResult {
                     message: format!(
-                        "Performed zero-conflict AXPress on PID {pid} element '{path}' (user cursor untouched)."
+                        "Performed zero-conflict AXPress on PID {pid} element '{path}' in {disp_ms}ms (user cursor untouched)."
                     ),
                     screenshot_base64: Some(b64),
-                    cursor: None,
+                    cursor: input.x.zip(input.y).map(|(cx, cy)| {
+                        let (gx, gy) = translate_point(cx, cy, target_win.as_ref());
+                        CursorEvent {
+                            x: gx,
+                            y: gy,
+                            action: "left_click".into(),
+                            label: "AXPress".into(),
+                            visible: true,
+                            state: "working".into(),
+                            mode: mode_str.clone(),
+                            via: Some("ax-press".into()),
+                            latency_ms: Some(disp_ms),
+                        }
+                    }),
+                    via: "ax-press".into(),
+                    timing: ActionTimingMs {
+                        observe_ms: 0,
+                        dispatch_ms: disp_ms,
+                        verify_ms: ver_ms,
+                        total_ms,
+                    },
                 })
             }
             "ax_set_value" => {
@@ -692,18 +1190,48 @@ impl MacComputerUse {
                 let txt = input
                     .text
                     .ok_or_else(|| CoreError::Tool("text required for ax_set_value".into()))?;
+                if is_dry_run {
+                    let (b64, _) = self.capture_screenshot_for_target(target_win.as_ref())?;
+                    let total_ms = t_start.elapsed().as_millis() as u64;
+                    return Ok(ComputerActionResult {
+                        message: format!(
+                            "[Dry-run] Would set AXValue ({} chars) on PID {pid} element '{path}'. No OS input posted.",
+                            txt.chars().count()
+                        ),
+                        screenshot_base64: Some(b64),
+                        cursor: None,
+                        via: "dry-run".into(),
+                        timing: ActionTimingMs {
+                            observe_ms: 0,
+                            dispatch_ms: 0,
+                            verify_ms: total_ms,
+                            total_ms,
+                        },
+                    });
+                }
+                let t_disp = Instant::now();
                 #[cfg(target_os = "macos")]
                 {
                     macos_ax::set_value(pid, path, txt)?;
                 }
+                let disp_ms = t_disp.elapsed().as_millis() as u64;
                 std::thread::sleep(std::time::Duration::from_millis(100));
+                let t_ver = Instant::now();
                 let (b64, _) = self.capture_screenshot_for_target(target_win.as_ref())?;
+                let ver_ms = t_ver.elapsed().as_millis() as u64;
                 Ok(ComputerActionResult {
                     message: format!(
-                        "Set AXValue on PID {pid} element '{path}' without stealing keyboard focus."
+                        "Set AXValue on PID {pid} element '{path}' in {disp_ms}ms without stealing keyboard focus."
                     ),
                     screenshot_base64: Some(b64),
                     cursor: None,
+                    via: "ax-value".into(),
+                    timing: ActionTimingMs {
+                        observe_ms: 0,
+                        dispatch_ms: disp_ms,
+                        verify_ms: ver_ms,
+                        total_ms: t_start.elapsed().as_millis() as u64,
+                    },
                 })
             }
             "move_cursor" | "move" => {
@@ -716,6 +1244,7 @@ impl MacComputerUse {
                 }
                 let (gx, gy) = translate_point(cx, cy, target_win.as_ref());
                 let show_overlay = target_win.as_ref().map(|w| w.onscreen).unwrap_or(true);
+                let total_ms = t_start.elapsed().as_millis() as u64;
                 Ok(ComputerActionResult {
                     message: format!("Moved virtual AI cursor to ({gx:.0}, {gy:.0})"),
                     screenshot_base64: None,
@@ -723,41 +1252,86 @@ impl MacComputerUse {
                         x: gx,
                         y: gy,
                         action: "move".into(),
-                        label: "Moving".into(),
+                        label: if is_dry_run { "预演 · 定位" } else { "Moving" }.into(),
                         visible: true,
+                        state: "working".into(),
+                        mode: mode_str.clone(),
+                        via: Some(if is_dry_run { "dry-run" } else { "virtual" }.into()),
+                        latency_ms: Some(total_ms),
                     }),
+                    via: if is_dry_run { "dry-run" } else { "virtual" }.into(),
+                    timing: ActionTimingMs {
+                        total_ms,
+                        ..Default::default()
+                    },
                 })
             }
             "left_click" | "click" | "double_click" | "right_click" => {
-                let cx = input
+                let raw_cx = input
                     .x
                     .ok_or_else(|| CoreError::Tool("x coordinate required".into()))?;
-                let cy = input
+                let raw_cy = input
                     .y
                     .ok_or_else(|| CoreError::Tool("y coordinate required".into()))?;
-                if !cx.is_finite() || !cy.is_finite() {
-                    return Err(CoreError::Tool(
-                        "x and y coordinates must be finite numbers".into(),
-                    ));
-                }
+                let (cx, cy) = self.validate_and_resolve_window_point(
+                    raw_cx,
+                    raw_cy,
+                    input.relative,
+                    target_win.as_ref(),
+                )?;
                 let canonical = if input.action == "click" {
                     "left_click"
                 } else {
                     input.action
                 };
                 let (mut gx, mut gy) = translate_point(cx, cy, target_win.as_ref());
-                let before_hash = target_win
-                    .as_ref()
-                    .and_then(|w| self.capture_window_png_bytes(w).ok())
-                    .map(|b| fnv1a_hash(&b));
+                let show_overlay = target_win.as_ref().map(|w| w.onscreen).unwrap_or(true);
+                if is_dry_run {
+                    let (b64, info) = self.capture_screenshot_for_target_annotated(
+                        target_win.as_ref(),
+                        100,
+                        Some((cx, cy)),
+                    )?;
+                    let total_ms = t_start.elapsed().as_millis() as u64;
+                    return Ok(ComputerActionResult {
+                        message: format!(
+                            "[Dry-run] Would perform {canonical} at ({cx:.0}, {cy:.0}) ({}x{} -> screen ({gx:.0},{gy:.0})). No OS input posted.",
+                            info.logical_width as u32, info.logical_height as u32
+                        ),
+                        screenshot_base64: Some(b64),
+                        cursor: show_overlay.then(|| CursorEvent {
+                            x: gx,
+                            y: gy,
+                            action: canonical.into(),
+                            label: format!("预演 · {canonical}"),
+                            visible: true,
+                            state: "working".into(),
+                            mode: mode_str.clone(),
+                            via: Some("dry-run".into()),
+                            latency_ms: Some(total_ms),
+                        }),
+                        via: "dry-run".into(),
+                        timing: ActionTimingMs {
+                            observe_ms: total_ms,
+                            dispatch_ms: 0,
+                            verify_ms: 0,
+                            total_ms,
+                        },
+                    });
+                }
+
+                let obs_ms = 0u64;
+                let before_hash: Option<u64> = None;
+                let t_disp = Instant::now();
                 let mut delivery_method = "hid_click";
+                let mut raised_for_non_ax = false;
                 #[cfg(target_os = "macos")]
                 {
                     // Tier 1: Zero-interference background AX hit-test at visual (gx, gy).
                     // Works silently behind occluding windows on native AppKit controls with
                     // ZERO focus change and ZERO mouse cursor movement.
                     let ax_handled = if canonical == "left_click"
-                        && input.prefer_non_conflicting
+                        && (is_background || input.prefer_non_conflicting)
                         && let Some(pid) = effective_pid
                     {
                         macos_ax::hit_click_at_position(pid, gx, gy)
@@ -766,11 +1340,36 @@ impl MacComputerUse {
                     };
                     if let Some(method) = ax_handled {
                         delivery_method = method;
+                    } else if is_background && let Some(pid) = effective_pid {
+                        // Tier 2 in Background mode (non-AX surfaces: Electron / Chrome / 如流 / QQMusic / Canvas):
+                        // - If the target point is unoccluded, deliver a real HID click and immediately
+                        //   restore the user's real mouse cursor (`hid_click_preserved`).
+                        // - If occluded, macOS drops `CGEventPostToPid` mouse clicks on non-AX canvases,
+                        //   so cleanly raise-click-restore (`hid_click_raised`) to guarantee 100% click delivery.
+                        let occluded = target_win
+                            .as_ref()
+                            .is_some_and(|w| !w.onscreen || macos_cg::is_point_occluded(w.window_id, gx, gy));
+                        if !occluded {
+                            macos_cg::click(gx, gy, canonical, None, effective_wid, true);
+                            delivery_method = "hid_click_preserved";
+                        } else if let Some(ref w) = target_win {
+                            let unoccluded = self.activate_and_wait_unoccluded(
+                                w.window_id,
+                                w.pid,
+                                cx,
+                                cy,
+                            )?;
+                            (gx, gy) = unoccluded;
+                            macos_cg::click(gx, gy, canonical, None, effective_wid, true);
+                            delivery_method = "hid_click_raised";
+                            raised_for_non_ax = true;
+                        } else {
+                            macos_cg::click(gx, gy, canonical, Some(pid), effective_wid, true);
+                            delivery_method = "pid-events";
+                        }
                     } else {
-                        // Tier 2: Electron / Flutter / Chromium / Web / Canvas apps drop
-                        // background CGEventPostToPid mouse clicks on macOS. Deliver a real
-                        // HID click via CGEventPost(kCGHIDEventTap) + instant hardware cursor
-                        // restoration; activate & verify unoccluded ONLY if (gx, gy) is covered.
+                        // Drive mode (or full-desktop target): deliver a real HID click;
+                        // raise target window if occluded.
                         if let Some(ref w) = target_win {
                             let occluded =
                                 !w.onscreen || macos_cg::is_point_occluded(w.window_id, gx, gy);
@@ -785,31 +1384,64 @@ impl MacComputerUse {
                                 delivery_method = "hid_click_raised";
                             }
                         }
-                        macos_cg::click(gx, gy, canonical, None, effective_wid, true);
+                        macos_cg::click(
+                            gx,
+                            gy,
+                            canonical,
+                            None,
+                            effective_wid,
+                            mode != ComputerUseMode::Drive,
+                        );
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(180));
-                let (b64, info, after_hash) =
-                    self.capture_screenshot_for_target_with_hash(target_win.as_ref())?;
+                let disp_ms = t_disp.elapsed().as_millis() as u64;
+                std::thread::sleep(std::time::Duration::from_millis(160));
+                let t_ver = Instant::now();
+                let (b64_opt, info_dims, after_hash, verify_note) =
+                    match self.capture_screenshot_for_target_with_hash_annotated(
+                        target_win.as_ref(),
+                        100,
+                        Some((cx, cy)),
+                    ) {
+                        Ok((b64, info, hash)) => (
+                            Some(b64),
+                            (info.logical_width as u32, info.logical_height as u32),
+                            hash,
+                            if raised_for_non_ax {
+                                " (Non-AX app temporarily brought to front for reliable click; call action='send_to_back' when finished.) Red crosshair ⊕ marks the exact clicked coordinate on the screenshot — verify alignment and adjust if off-target."
+                            } else {
+                                " Red crosshair ⊕ marks the exact clicked coordinate on the screenshot — verify alignment and adjust if off-target."
+                            },
+                        ),
+                        Err(_) => (
+                            None,
+                            target_win
+                                .as_ref()
+                                .map(|w| (w.width as u32, w.height as u32))
+                                .unwrap_or((0, 0)),
+                            None,
+                            " (Verification screenshot skipped: Screen Recording permission not active in this process yet — click 重启生效 after granting.)",
+                        ),
+                    };
+                let ver_ms = t_ver.elapsed().as_millis() as u64;
                 let changed_suffix = format_screen_changed_suffix(before_hash, after_hash);
-                let show_overlay = target_win.as_ref().map(|w| w.onscreen).unwrap_or(true);
                 let target_desc = if let Some(ref w) = target_win {
                     format!(
-                        " inside isolated window #{} ('{}', local ({cx:.0},{cy:.0}) -> screen ({gx:.0},{gy:.0}), PID {}, via {delivery_method})",
+                        " inside isolated window #{} ('{}', local ({cx:.0},{cy:.0}) -> screen ({gx:.0},{gy:.0}), PID {}, via {delivery_method}, {disp_ms}ms)",
                         w.window_id, w.app_name, w.pid
                     )
                 } else if let Some(p) = effective_pid {
-                    format!(" targeting PID {p} (non-conflicting via {delivery_method})")
+                    format!(" targeting PID {p} (via {delivery_method}, {disp_ms}ms)")
                 } else {
-                    String::new()
+                    format!(" (via {delivery_method}, {disp_ms}ms)")
                 };
                 Ok(ComputerActionResult {
                     message: format!(
-                        "Performed {canonical} at ({cx:.0}, {cy:.0}) ({}x{}){target_desc}.{changed_suffix} Visually verify the returned screenshot.",
-                        info.logical_width as u32,
-                        info.logical_height as u32,
+                        "Performed {canonical} at ({cx:.0}, {cy:.0}) ({}x{}){target_desc}.{changed_suffix}{verify_note}",
+                        info_dims.0,
+                        info_dims.1,
                     ),
-                    screenshot_base64: Some(b64),
+                    screenshot_base64: b64_opt,
                     cursor: show_overlay.then(|| CursorEvent {
                         x: gx,
                         y: gy,
@@ -821,33 +1453,87 @@ impl MacComputerUse {
                         }
                         .into(),
                         visible: true,
+                        state: "working".into(),
+                        mode: mode_str.clone(),
+                        via: Some(delivery_method.into()),
+                        latency_ms: Some(disp_ms),
                     }),
+                    via: delivery_method.into(),
+                    timing: ActionTimingMs {
+                        observe_ms: obs_ms,
+                        dispatch_ms: disp_ms,
+                        verify_ms: ver_ms,
+                        total_ms: t_start.elapsed().as_millis() as u64,
+                    },
                 })
             }
             "drag" => {
-                let fx = input
+                let raw_fx = input
                     .from_x
                     .ok_or_else(|| CoreError::Tool("from_x coordinate required for drag".into()))?;
-                let fy = input
+                let raw_fy = input
                     .from_y
                     .ok_or_else(|| CoreError::Tool("from_y coordinate required for drag".into()))?;
-                let tx = input
+                let raw_tx = input
                     .x
                     .ok_or_else(|| CoreError::Tool("x coordinate required for drag".into()))?;
-                let ty = input
+                let raw_ty = input
                     .y
                     .ok_or_else(|| CoreError::Tool("y coordinate required for drag".into()))?;
-                if !fx.is_finite() || !fy.is_finite() || !tx.is_finite() || !ty.is_finite() {
-                    return Err(CoreError::Tool(
-                        "drag coordinates must be finite numbers".into(),
-                    ));
-                }
+                let (fx, fy) = self.validate_and_resolve_window_point(
+                    raw_fx,
+                    raw_fy,
+                    input.relative,
+                    target_win.as_ref(),
+                )?;
+                let (tx, ty) = self.validate_and_resolve_window_point(
+                    raw_tx,
+                    raw_ty,
+                    input.relative,
+                    target_win.as_ref(),
+                )?;
                 let (mut gfx, mut gfy) = translate_point(fx, fy, target_win.as_ref());
                 let (mut gtx, mut gty) = translate_point(tx, ty, target_win.as_ref());
+                let show_overlay = target_win.as_ref().map(|w| w.onscreen).unwrap_or(true);
+                if is_dry_run {
+                    let (b64, info) = self.capture_screenshot_for_target_annotated(
+                        target_win.as_ref(),
+                        100,
+                        Some((tx, ty)),
+                    )?;
+                    let total_ms = t_start.elapsed().as_millis() as u64;
+                    return Ok(ComputerActionResult {
+                        message: format!(
+                            "[Dry-run] Would drag from ({fx:.0}, {fy:.0}) to ({tx:.0}, {ty:.0}) ({}x{}). No OS input posted.",
+                            info.logical_width as u32, info.logical_height as u32
+                        ),
+                        screenshot_base64: Some(b64),
+                        cursor: show_overlay.then(|| CursorEvent {
+                            x: gtx,
+                            y: gty,
+                            action: "drag".into(),
+                            label: "预演 · Drag".into(),
+                            visible: true,
+                            state: "working".into(),
+                            mode: mode_str.clone(),
+                            via: Some("dry-run".into()),
+                            latency_ms: Some(total_ms),
+                        }),
+                        via: "dry-run".into(),
+                        timing: ActionTimingMs {
+                            observe_ms: total_ms,
+                            total_ms,
+                            ..Default::default()
+                        },
+                    });
+                }
+                let t_obs = Instant::now();
                 let before_hash = target_win
                     .as_ref()
                     .and_then(|w| self.capture_window_png_bytes(w).ok())
                     .map(|b| fnv1a_hash(&b));
+                let obs_ms = t_obs.elapsed().as_millis() as u64;
+                let t_disp = Instant::now();
                 #[cfg(target_os = "macos")]
                 {
                     if let Some(ref w) = target_win
@@ -861,13 +1547,23 @@ impl MacComputerUse {
                             (gtx, gty) = translate_point(tx, ty, Some(&refreshed));
                         }
                     }
-                    macos_cg::drag(gfx, gfy, gtx, gty, None, effective_wid, true);
+                    macos_cg::drag(
+                        gfx,
+                        gfy,
+                        gtx,
+                        gty,
+                        None,
+                        effective_wid,
+                        mode != ComputerUseMode::Drive,
+                    );
                 }
-                std::thread::sleep(std::time::Duration::from_millis(180));
+                let disp_ms = t_disp.elapsed().as_millis() as u64;
+                std::thread::sleep(std::time::Duration::from_millis(160));
+                let t_ver = Instant::now();
                 let (b64, info, after_hash) =
                     self.capture_screenshot_for_target_with_hash(target_win.as_ref())?;
+                let ver_ms = t_ver.elapsed().as_millis() as u64;
                 let changed_suffix = format_screen_changed_suffix(before_hash, after_hash);
-                let show_overlay = target_win.as_ref().map(|w| w.onscreen).unwrap_or(true);
                 Ok(ComputerActionResult {
                     message: format!(
                         "Dragged from ({fx:.0}, {fy:.0}) to ({tx:.0}, {ty:.0}) ({}x{}){}.{changed_suffix} Visually verify the returned screenshot.",
@@ -885,13 +1581,26 @@ impl MacComputerUse {
                         action: "drag".into(),
                         label: "Drag".into(),
                         visible: true,
+                        state: "working".into(),
+                        mode: mode_str.clone(),
+                        via: Some("hid-events".into()),
+                        latency_ms: Some(disp_ms),
                     }),
+                    via: "hid-events".into(),
+                    timing: ActionTimingMs {
+                        observe_ms: obs_ms,
+                        dispatch_ms: disp_ms,
+                        verify_ms: ver_ms,
+                        total_ms: t_start.elapsed().as_millis() as u64,
+                    },
                 })
             }
             "wait" => {
                 let ms = input.duration_ms.unwrap_or(800).clamp(100, 5000);
                 std::thread::sleep(std::time::Duration::from_millis(ms));
+                let t_ver = Instant::now();
                 let (b64, info) = self.capture_screenshot_for_target(target_win.as_ref())?;
+                let ver_ms = t_ver.elapsed().as_millis() as u64;
                 Ok(ComputerActionResult {
                     message: format!(
                         "Waited {ms}ms and captured fresh verification screenshot ({}x{} logical points{}).",
@@ -904,48 +1613,129 @@ impl MacComputerUse {
                     ),
                     screenshot_base64: Some(b64),
                     cursor: None,
+                    via: "wait".into(),
+                    timing: ActionTimingMs {
+                        observe_ms: 0,
+                        dispatch_ms: ms,
+                        verify_ms: ver_ms,
+                        total_ms: t_start.elapsed().as_millis() as u64,
+                    },
                 })
             }
             "type_text" => {
                 let txt = input
                     .text
                     .ok_or_else(|| CoreError::Tool("text required".into()))?;
-                let before_hash = target_win
-                    .as_ref()
-                    .and_then(|w| self.capture_window_png_bytes(w).ok())
-                    .map(|b| fnv1a_hash(&b));
+                let show_overlay = target_win.as_ref().map(|w| w.onscreen).unwrap_or(true);
+                if is_dry_run {
+                    let (b64, _) = self.capture_screenshot_for_target(target_win.as_ref())?;
+                    let total_ms = t_start.elapsed().as_millis() as u64;
+                    return Ok(ComputerActionResult {
+                        message: format!(
+                            "[Dry-run] Would type {} characters. No OS input posted.",
+                            txt.chars().count()
+                        ),
+                        screenshot_base64: Some(b64),
+                        cursor: show_overlay
+                            .then(|| {
+                                input
+                                    .x
+                                    .zip(input.y)
+                                    .filter(|(cx, cy)| cx.is_finite() && cy.is_finite())
+                                    .map(|(cx, cy)| {
+                                        let (gx, gy) =
+                                            translate_point(cx, cy, target_win.as_ref());
+                                        CursorEvent {
+                                            x: gx,
+                                            y: gy,
+                                            action: "type".into(),
+                                            label: "预演 · 输入".into(),
+                                            visible: true,
+                                            state: "working".into(),
+                                            mode: mode_str.clone(),
+                                            via: Some("dry-run".into()),
+                                            latency_ms: Some(total_ms),
+                                        }
+                                    })
+                            })
+                            .flatten(),
+                        via: "dry-run".into(),
+                        timing: ActionTimingMs {
+                            observe_ms: total_ms,
+                            total_ms,
+                            ..Default::default()
+                        },
+                    });
+                }
+                let obs_ms = 0u64;
+                let before_hash: Option<u64> = None;
+                let t_disp = Instant::now();
+                let mut via = "hid-events";
+                let mut bg_note = "";
                 #[cfg(target_os = "macos")]
                 {
-                    if let Some(pid) = effective_pid {
-                        self.ensure_window_active_for_keyboard(pid, target_win.as_ref());
-                    }
-                    if input.prefer_non_conflicting
-                        && let (Some(pid), Some(cx), Some(cy)) = (
-                            effective_pid,
+                    let already_front = effective_pid
+                        .is_some_and(|pid| macos_sck::frontmost_pid() == Some(pid));
+                    // Native AppKit text fields accept silent background `pid-events` for ASCII
+                    // without stealing focus; Electron/Chromium/如流/CJK clipboard paste require
+                    // real HID delivery to the active foreground window.
+                    let can_use_silent_pid = is_background
+                        && !already_front
+                        && txt.is_ascii()
+                        && txt.chars().count() <= 16
+                        && effective_pid.is_some_and(macos_ax::has_native_focused_text_input);
+                    if can_use_silent_pid && let Some(pid) = effective_pid {
+                        if let (Some(cx), Some(cy)) = (
                             input.x.filter(|v| v.is_finite()),
                             input.y.filter(|v| v.is_finite()),
-                        )
-                    {
-                        let (gx, gy) = translate_point(cx, cy, target_win.as_ref());
-                        macos_ax::hit_focus_text_at_position(pid, gx, gy);
+                        ) {
+                            let (gx, gy) = translate_point(cx, cy, target_win.as_ref());
+                            macos_ax::hit_focus_text_at_position(pid, gx, gy);
+                        }
+                        macos_cg::type_unicode(txt, Some(pid));
+                        via = "pid-events";
+                    } else {
+                        if let Some(pid) = effective_pid
+                            && !already_front
+                        {
+                            self.ensure_window_active_for_keyboard(pid, target_win.as_ref());
+                            if is_background {
+                                bg_note = " (Raised non-AX/CJK target to front for reliable typing; call action='send_to_back' when finished to put it back into background.)";
+                            }
+                        }
+                        if input.prefer_non_conflicting
+                            && let (Some(pid), Some(cx), Some(cy)) = (
+                                effective_pid,
+                                input.x.filter(|v| v.is_finite()),
+                                input.y.filter(|v| v.is_finite()),
+                            )
+                        {
+                            let (gx, gy) = translate_point(cx, cy, target_win.as_ref());
+                            macos_ax::hit_focus_text_at_position(pid, gx, gy);
+                        }
+                        macos_cg::type_unicode(txt, None);
                     }
-                    macos_cg::type_unicode(txt, None);
                 }
+                let disp_ms = t_disp.elapsed().as_millis() as u64;
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                let (b64, _, after_hash) =
-                    self.capture_screenshot_for_target_with_hash(target_win.as_ref())?;
+                let t_ver = Instant::now();
+                let (b64_opt, after_hash) =
+                    match self.capture_screenshot_for_target_with_hash(target_win.as_ref()) {
+                        Ok((b64, _, hash)) => (Some(b64), hash),
+                        Err(_) => (None, None),
+                    };
+                let ver_ms = t_ver.elapsed().as_millis() as u64;
                 let changed_suffix = format_screen_changed_suffix(before_hash, after_hash);
-                let show_overlay = target_win.as_ref().map(|w| w.onscreen).unwrap_or(true);
                 Ok(ComputerActionResult {
                     message: format!(
-                        "Typed {} characters{}{changed_suffix}",
+                        "Typed {} characters{} (via {via}, {disp_ms}ms){changed_suffix}{bg_note}",
                         txt.chars().count(),
                         target_win
                             .as_ref()
                             .map(|w| format!(" into window #{} ('{}')", w.window_id, w.app_name))
                             .unwrap_or_default()
                     ),
-                    screenshot_base64: Some(b64),
+                    screenshot_base64: b64_opt,
                     cursor: show_overlay
                         .then(|| {
                             input
@@ -960,10 +1750,21 @@ impl MacComputerUse {
                                         action: "type".into(),
                                         label: "Typing".into(),
                                         visible: true,
+                                        state: "working".into(),
+                                        mode: mode_str.clone(),
+                                        via: Some(via.into()),
+                                        latency_ms: Some(disp_ms),
                                     }
                                 })
                         })
                         .flatten(),
+                    via: via.into(),
+                    timing: ActionTimingMs {
+                        observe_ms: obs_ms,
+                        dispatch_ms: disp_ms,
+                        verify_ms: ver_ms,
+                        total_ms: t_start.elapsed().as_millis() as u64,
+                    },
                 })
             }
             "key_press" => {
@@ -971,31 +1772,82 @@ impl MacComputerUse {
                     .key
                     .ok_or_else(|| CoreError::Tool("key required".into()))?;
                 let _ = parse_key_spec(k)?;
-                let before_hash = target_win
-                    .as_ref()
-                    .and_then(|w| self.capture_window_png_bytes(w).ok())
-                    .map(|b| fnv1a_hash(&b));
+                if is_dry_run {
+                    let (b64, _) = self.capture_screenshot_for_target(target_win.as_ref())?;
+                    let total_ms = t_start.elapsed().as_millis() as u64;
+                    return Ok(ComputerActionResult {
+                        message: format!(
+                            "[Dry-run] Would press key '{k}'. No OS input posted."
+                        ),
+                        screenshot_base64: Some(b64),
+                        cursor: None,
+                        via: "dry-run".into(),
+                        timing: ActionTimingMs {
+                            observe_ms: total_ms,
+                            total_ms,
+                            ..Default::default()
+                        },
+                    });
+                }
+                let obs_ms = 0u64;
+                let before_hash: Option<u64> = None;
+                let t_disp = Instant::now();
+                let mut via = "hid-events";
+                let mut bg_note = "";
                 #[cfg(target_os = "macos")]
                 {
-                    if let Some(pid) = effective_pid {
-                        self.ensure_window_active_for_keyboard(pid, target_win.as_ref());
+                    let already_front = effective_pid
+                        .is_some_and(|pid| macos_sck::frontmost_pid() == Some(pid));
+                    let has_cmd_or_ctrl = k.to_ascii_lowercase().contains("cmd")
+                        || k.to_ascii_lowercase().contains("command")
+                        || k.to_ascii_lowercase().contains("ctrl")
+                        || k.to_ascii_lowercase().contains("control");
+                    let can_use_silent_pid = is_background
+                        && !already_front
+                        && !has_cmd_or_ctrl
+                        && effective_pid.is_some_and(macos_ax::has_native_focused_text_input);
+                    if can_use_silent_pid && let Some(pid) = effective_pid {
+                        macos_cg::press_key(k, Some(pid))?;
+                        via = "pid-events";
+                    } else {
+                        if let Some(pid) = effective_pid
+                            && !already_front
+                        {
+                            self.ensure_window_active_for_keyboard(pid, target_win.as_ref());
+                            if is_background {
+                                bg_note = " (Raised target app to front for reliable key shortcut; call action='send_to_back' when finished to return it to background.)";
+                            }
+                        }
+                        macos_cg::press_key(k, None)?;
                     }
-                    macos_cg::press_key(k, None)?;
                 }
+                let disp_ms = t_disp.elapsed().as_millis() as u64;
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                let (b64, _, after_hash) =
-                    self.capture_screenshot_for_target_with_hash(target_win.as_ref())?;
+                let t_ver = Instant::now();
+                let (b64_opt, after_hash) =
+                    match self.capture_screenshot_for_target_with_hash(target_win.as_ref()) {
+                        Ok((b64, _, hash)) => (Some(b64), hash),
+                        Err(_) => (None, None),
+                    };
+                let ver_ms = t_ver.elapsed().as_millis() as u64;
                 let changed_suffix = format_screen_changed_suffix(before_hash, after_hash);
                 Ok(ComputerActionResult {
                     message: format!(
-                        "Pressed key '{k}'{}{changed_suffix}",
+                        "Pressed key '{k}'{} (via {via}, {disp_ms}ms){changed_suffix}{bg_note}",
                         target_win
                             .as_ref()
                             .map(|w| format!(" in window #{} ('{}')", w.window_id, w.app_name))
                             .unwrap_or_default()
                     ),
-                    screenshot_base64: Some(b64),
+                    screenshot_base64: b64_opt,
                     cursor: None,
+                    via: via.into(),
+                    timing: ActionTimingMs {
+                        observe_ms: obs_ms,
+                        dispatch_ms: disp_ms,
+                        verify_ms: ver_ms,
+                        total_ms: t_start.elapsed().as_millis() as u64,
+                    },
                 })
             }
             "scroll" => {
@@ -1019,45 +1871,96 @@ impl MacComputerUse {
                     .x
                     .zip(input.y)
                     .map(|(cx, cy)| translate_point(cx, cy, target_win.as_ref()));
+                let show_overlay = target_win.as_ref().map(|w| w.onscreen).unwrap_or(true);
+                if is_dry_run {
+                    let (b64, _) = self.capture_screenshot_for_target(target_win.as_ref())?;
+                    let total_ms = t_start.elapsed().as_millis() as u64;
+                    return Ok(ComputerActionResult {
+                        message: format!(
+                            "[Dry-run] Would scroll by (dx={dx}, dy={dy}). No OS input posted."
+                        ),
+                        screenshot_base64: Some(b64),
+                        cursor: show_overlay
+                            .then(|| {
+                                translated_xy.map(|(gx, gy)| CursorEvent {
+                                    x: gx,
+                                    y: gy,
+                                    action: "scroll".into(),
+                                    label: "预演 · Scroll".into(),
+                                    visible: true,
+                                    state: "working".into(),
+                                    mode: mode_str.clone(),
+                                    via: Some("dry-run".into()),
+                                    latency_ms: Some(total_ms),
+                                })
+                            })
+                            .flatten(),
+                        via: "dry-run".into(),
+                        timing: ActionTimingMs {
+                            observe_ms: total_ms,
+                            total_ms,
+                            ..Default::default()
+                        },
+                    });
+                }
+                let t_obs = Instant::now();
                 let before_hash = target_win
                     .as_ref()
                     .and_then(|w| self.capture_window_png_bytes(w).ok())
                     .map(|b| fnv1a_hash(&b));
+                let obs_ms = t_obs.elapsed().as_millis() as u64;
+                let t_disp = Instant::now();
+                let mut via = "hid-events";
                 #[cfg(target_os = "macos")]
                 {
-                    if let Some(ref w) = target_win {
-                        let (local_x, local_y) = input
-                            .x
-                            .zip(input.y)
-                            .unwrap_or((w.width * 0.5, w.height * 0.5));
-                        let (sx, sy) = translate_point(local_x, local_y, Some(w));
-                        if !w.onscreen || macos_cg::is_point_occluded(w.window_id, sx, sy) {
-                            let (gx, gy) = self.activate_and_wait_unoccluded(
-                                w.window_id,
-                                w.pid,
-                                local_x,
-                                local_y,
-                            )?;
-                            translated_xy = Some((gx, gy));
-                        } else if translated_xy.is_none() {
-                            translated_xy = Some((sx, sy));
+                    if is_background && let Some(pid) = effective_pid {
+                        macos_cg::scroll(
+                            translated_xy.map(|(gx, _)| gx),
+                            translated_xy.map(|(_, gy)| gy),
+                            dy,
+                            dx,
+                            Some(pid),
+                            effective_wid,
+                            true,
+                        );
+                        via = "pid-events";
+                    } else {
+                        if let Some(ref w) = target_win {
+                            let (local_x, local_y) = input
+                                .x
+                                .zip(input.y)
+                                .unwrap_or((w.width * 0.5, w.height * 0.5));
+                            let (sx, sy) = translate_point(local_x, local_y, Some(w));
+                            if !w.onscreen || macos_cg::is_point_occluded(w.window_id, sx, sy) {
+                                let (gx, gy) = self.activate_and_wait_unoccluded(
+                                    w.window_id,
+                                    w.pid,
+                                    local_x,
+                                    local_y,
+                                )?;
+                                translated_xy = Some((gx, gy));
+                            } else if translated_xy.is_none() {
+                                translated_xy = Some((sx, sy));
+                            }
                         }
+                        macos_cg::scroll(
+                            translated_xy.map(|(gx, _)| gx),
+                            translated_xy.map(|(_, gy)| gy),
+                            dy,
+                            dx,
+                            None,
+                            effective_wid,
+                            mode != ComputerUseMode::Drive,
+                        );
                     }
-                    macos_cg::scroll(
-                        translated_xy.map(|(gx, _)| gx),
-                        translated_xy.map(|(_, gy)| gy),
-                        dy,
-                        dx,
-                        None,
-                        effective_wid,
-                        true,
-                    );
                 }
+                let disp_ms = t_disp.elapsed().as_millis() as u64;
                 std::thread::sleep(std::time::Duration::from_millis(100));
+                let t_ver = Instant::now();
                 let (b64, _, after_hash) =
                     self.capture_screenshot_for_target_with_hash(target_win.as_ref())?;
+                let ver_ms = t_ver.elapsed().as_millis() as u64;
                 let changed_suffix = format_screen_changed_suffix(before_hash, after_hash);
-                let show_overlay = target_win.as_ref().map(|w| w.onscreen).unwrap_or(true);
                 let scroll_desc = if dx != 0 {
                     format!("Scrolled by (dx={dx}, dy={dy})")
                 } else {
@@ -1065,7 +1968,7 @@ impl MacComputerUse {
                 };
                 Ok(ComputerActionResult {
                     message: format!(
-                        "{scroll_desc}{}{changed_suffix}",
+                        "{scroll_desc}{} (via {via}, {disp_ms}ms){changed_suffix}",
                         target_win
                             .as_ref()
                             .map(|w| format!(" in window #{} ('{}')", w.window_id, w.app_name))
@@ -1080,9 +1983,65 @@ impl MacComputerUse {
                                 action: "scroll".into(),
                                 label: "Scrolling".into(),
                                 visible: true,
+                                state: "working".into(),
+                                mode: mode_str.clone(),
+                                via: Some(via.into()),
+                                latency_ms: Some(disp_ms),
                             })
                         })
                         .flatten(),
+                    via: via.into(),
+                    timing: ActionTimingMs {
+                        observe_ms: obs_ms,
+                        dispatch_ms: disp_ms,
+                        verify_ms: ver_ms,
+                        total_ms: t_start.elapsed().as_millis() as u64,
+                    },
+                })
+            }
+            "send_to_back" => {
+                let pid = effective_pid.ok_or_else(|| {
+                    CoreError::Tool(
+                        "window_id, app_name, or target_pid required for send_to_back".into(),
+                    )
+                })?;
+                let app_label = target_win
+                    .as_ref()
+                    .map(|w| w.app_name.clone())
+                    .unwrap_or_else(|| format!("PID {pid}"));
+                if is_dry_run {
+                    return Ok(ComputerActionResult {
+                        message: format!(
+                            "[Dry-run] Would hide/send '{app_label}' (PID {pid}) to background. No OS action performed."
+                        ),
+                        screenshot_base64: None,
+                        cursor: None,
+                        via: "dry-run".into(),
+                        timing: ActionTimingMs {
+                            total_ms: t_start.elapsed().as_millis() as u64,
+                            ..Default::default()
+                        },
+                    });
+                }
+                #[cfg(target_os = "macos")]
+                let hidden = macos_sck::hide_pid(pid);
+                #[cfg(not(target_os = "macos"))]
+                let hidden = false;
+                let total_ms = t_start.elapsed().as_millis() as u64;
+                Ok(ComputerActionResult {
+                    message: if hidden {
+                        format!("Sent '{app_label}' (PID {pid}) back into the background cleanly ({total_ms}ms).")
+                    } else {
+                        format!("Requested hiding '{app_label}' (PID {pid}) ({total_ms}ms).")
+                    },
+                    screenshot_base64: None,
+                    cursor: None,
+                    via: "appkit-hide".into(),
+                    timing: ActionTimingMs {
+                        dispatch_ms: total_ms,
+                        total_ms,
+                        ..Default::default()
+                    },
                 })
             }
             "hide_cursor" => Ok(ComputerActionResult {
@@ -1094,7 +2053,16 @@ impl MacComputerUse {
                     action: "idle".into(),
                     label: String::new(),
                     visible: false,
+                    state: "idle".into(),
+                    mode: mode_str,
+                    via: None,
+                    latency_ms: None,
                 }),
+                via: "virtual".into(),
+                timing: ActionTimingMs {
+                    total_ms: t_start.elapsed().as_millis() as u64,
+                    ..Default::default()
+                },
             }),
             other => Err(CoreError::Tool(format!(
                 "Unsupported computer_use action '{other}'"
@@ -1129,6 +2097,7 @@ fn format_screen_changed_suffix(before_hash: Option<u64>, after_hash: Option<u64
     }
 }
 
+#[allow(dead_code)]
 fn read_png_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
@@ -1475,18 +2444,23 @@ fn parse_windows_output(stdout: &str) -> Vec<WindowInfo> {
 pub fn computer_use_tool_definitions() -> Vec<ToolDefinition> {
     vec![ToolDefinition {
         name: "computer_use".into(),
-        description: "Observe and control macOS applications using window-isolated visual grounding (Observe → Act → Visual Verify), matching official Claude Desktop background computer use. Call `list_windows` first to discover open app windows (including occluded or other-Space windows) and their `window_id`. Pass `window_id` (or `app_name`) to `screenshot` to capture ONLY that target window cleanly without being affected by the current desktop view, overlapping windows, or Spaces. Then pass the same `window_id` (or `app_name`) with window-local 1:1 logical coordinates (0..width, 0..height) for `left_click`, `double_click`, `right_click`, `drag`, `type_text`, `key_press`, `scroll`, and `wait` — input is delivered directly to that window in the background without stealing the user's cursor or focus, and every action returns a fresh isolated verification screenshot of that window. Omit `window_id`/`app_name` only when you explicitly need the full desktop.".into(),
+        description: "Observe and control macOS applications using VISUAL-FIRST grounding via native ScreenCaptureKit with overlaid 1:1 coordinate rulers & post-click crosshair feedback (Observe → Zoom Inspect if tiny → Act → Visual Verify). ALWAYS start with `list_windows` → `screenshot(window_id)`: every screenshot automatically includes a crisp 100px 1:1 coordinate ruler grid (`0, 100, 200...`) so you can read exact window-local (x, y) coordinates visually on ANY app (QQ音乐, 如流, 微信, Chrome, Electron, Qt, games) WITHOUT relying on AX trees. For small icons or dense rows, call `inspect_region(window_id, x, y, width, height)` to get a zoomed 50px ruler ALREADY labeled in window-local coordinates. Every `left_click`/`double_click`/`right_click` returns a verification screenshot with a bright red crosshair `⊕` at the exact clicked pixel so you can visually verify and correct any offset. (`find_element` is strictly optional for native macOS Finder/Notes/System Settings only — do NOT rely on AX trees for QQ音乐/如流/Electron/Qt/Web apps.) For non-AX apps that require foreground focus, Orrery automatically activates them for input; call `action: \"send_to_back\"` afterwards to tuck them back into background. Esc×2 stops immediately in every mode.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list_windows", "screenshot", "left_click", "double_click", "right_click", "drag", "type_text", "key_press", "scroll", "wait", "move_cursor", "hide_cursor"]
+                    "enum": ["list_windows", "screenshot", "inspect_region", "find_element", "left_click", "double_click", "right_click", "drag", "type_text", "key_press", "scroll", "wait", "move_cursor", "hide_cursor", "send_to_back"]
                 },
                 "window_id": { "type": "integer", "description": "Preferred: CGWindowID from `list_windows` for desktop-independent isolated window capture & background input delivery. When set, x/y/from_x/from_y are window-local (0..width, 0..height)." },
                 "app_name": { "type": "string", "description": "Optional app name or window title substring (e.g. 'Safari', 'Chrome', 'Notes') to auto-resolve a target window for isolated capture & background input." },
-                "x": { "type": "number", "description": "Target logical X coordinate (window-local 0..width when window_id/app_name is set; screen-global otherwise)" },
-                "y": { "type": "number", "description": "Target logical Y coordinate (window-local 0..height when window_id/app_name is set; screen-global otherwise)" },
+                "query": { "type": "string", "description": "Case-insensitive text/label query for `find_element` (e.g. 'Search', 'Send', '搜索') to obtain exact center_x/center_y." },
+                "role": { "type": "string", "description": "Optional Accessibility role filter for `find_element` (e.g. 'AXButton', 'AXTextField', 'AXLink')." },
+                "x": { "type": "number", "description": "Target X coordinate: window-local logical pixels (0..width) from the screenshot ruler by default, or normalized 0..999 when `relative: true`." },
+                "y": { "type": "number", "description": "Target Y coordinate: window-local logical pixels (0..height) from the screenshot ruler by default, or normalized 0..999 when `relative: true`." },
+                "relative": { "type": "boolean", "description": "Optional DSH-style normalized coordinate mode: when true, x/y (and from_x/from_y) are 0..999 thousandths of the target window width/height." },
+                "width": { "type": "number", "description": "Crop width in logical points for `inspect_region` (default 280)" },
+                "height": { "type": "number", "description": "Crop height in logical points for `inspect_region` (default 180)" },
                 "from_x": { "type": "number", "description": "Starting logical X coordinate for `drag`" },
                 "from_y": { "type": "number", "description": "Starting logical Y coordinate for `drag`" },
                 "duration_ms": { "type": "integer", "description": "Wait duration in milliseconds for `wait` (100-5000)" },
@@ -1499,6 +2473,243 @@ pub fn computer_use_tool_definitions() -> Vec<ToolDefinition> {
             "required": ["action"]
         }),
     }]
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn is_valid_bundle_id(bundle_id: &str) -> bool {
+    let trimmed = bundle_id.trim();
+    !trimmed.is_empty()
+        && trimmed.contains('.')
+        && !trimmed.starts_with('.')
+        && !trimmed.ends_with('.')
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+#[cfg(target_os = "macos")]
+mod macos_sck {
+    use super::CodeSignInfo;
+    use cr_core::{CoreError, Result};
+    use std::ffi::{c_char, CStr};
+
+    unsafe extern "C" {
+        fn orrery_frontmost_pid() -> i32;
+        fn orrery_activate_pid(pid: i32) -> i32;
+        fn orrery_hide_pid(pid: i32) -> i32;
+        fn orrery_window_number_at_point(quartz_x: f64, quartz_y: f64) -> i64;
+        fn orrery_sck_request_permission() -> i32;
+        fn orrery_request_input_monitoring_prompt() -> i32;
+        fn orrery_sck_is_verified_ok() -> i32;
+        fn orrery_sck_probe_live() -> i32;
+        fn orrery_request_accessibility_prompt() -> i32;
+        fn orrery_codesign_info(
+            out_is_adhoc: *mut i32,
+            out_is_app_bundle: *mut i32,
+            bundle_id_buf: *mut c_char,
+            bundle_id_len: usize,
+            app_path_buf: *mut c_char,
+            app_path_len: usize,
+        );
+        fn orrery_sck_free_buf(ptr: *mut u8);
+        fn orrery_sck_capture_display(
+            target_w: u32,
+            target_h: u32,
+            grid_step: i32,
+            click_x: f64,
+            click_y: f64,
+            out_ptr: *mut *mut u8,
+            out_len: *mut usize,
+            err_buf: *mut c_char,
+            err_len: usize,
+        ) -> i32;
+        fn orrery_sck_capture_window(
+            window_id: u32,
+            target_w: u32,
+            target_h: u32,
+            crop_x: f64,
+            crop_y: f64,
+            crop_w: f64,
+            crop_h: f64,
+            grid_step: i32,
+            click_x: f64,
+            click_y: f64,
+            out_ptr: *mut *mut u8,
+            out_len: *mut usize,
+            err_buf: *mut c_char,
+            err_len: usize,
+        ) -> i32;
+    }
+
+    pub fn frontmost_pid() -> Option<i32> {
+        let p = unsafe { orrery_frontmost_pid() };
+        (p > 0).then_some(p)
+    }
+
+    pub fn activate_pid(pid: i32) -> bool {
+        pid > 0 && unsafe { orrery_activate_pid(pid) } == 0
+    }
+
+    pub fn hide_pid(pid: i32) -> bool {
+        pid > 0 && unsafe { orrery_hide_pid(pid) } == 0
+    }
+
+    pub fn window_number_at_point(quartz_x: f64, quartz_y: f64) -> Option<u32> {
+        let wn = unsafe { orrery_window_number_at_point(quartz_x, quartz_y) };
+        (wn > 0).then_some(wn as u32)
+    }
+
+    pub fn request_screen_recording_prompt() -> bool {
+        unsafe { orrery_sck_request_permission() != 0 }
+    }
+
+    pub fn request_input_monitoring_prompt() -> bool {
+        unsafe { orrery_request_input_monitoring_prompt() != 0 }
+    }
+
+    pub fn is_verified_ok() -> bool {
+        unsafe { orrery_sck_is_verified_ok() != 0 }
+    }
+
+    pub fn probe_live() -> bool {
+        unsafe { orrery_sck_probe_live() != 0 }
+    }
+
+    pub fn request_accessibility_prompt() -> bool {
+        unsafe { orrery_request_accessibility_prompt() != 0 }
+    }
+
+    pub fn codesign_info() -> CodeSignInfo {
+        let mut is_adhoc: i32 = 1;
+        let mut is_app_bundle: i32 = 0;
+        let mut bid_buf = vec![0u8; 256];
+        let mut path_buf = vec![0u8; 1024];
+        unsafe {
+            orrery_codesign_info(
+                &mut is_adhoc,
+                &mut is_app_bundle,
+                bid_buf.as_mut_ptr().cast::<c_char>(),
+                bid_buf.len(),
+                path_buf.as_mut_ptr().cast::<c_char>(),
+                path_buf.len(),
+            );
+        }
+        CodeSignInfo {
+            adhoc_signed: is_adhoc != 0,
+            is_app_bundle: is_app_bundle != 0,
+            bundle_id: read_c_err(&bid_buf),
+            app_path: read_c_err(&path_buf),
+        }
+    }
+
+    fn read_c_err(buf: &[u8]) -> String {
+        unsafe { CStr::from_ptr(buf.as_ptr().cast::<c_char>()) }
+            .to_string_lossy()
+            .trim()
+            .to_string()
+    }
+
+    pub fn capture_display_png(
+        target_w: u32,
+        target_h: u32,
+        grid_step: i32,
+        click_marker: Option<(f64, f64)>,
+    ) -> Result<Vec<u8>> {
+        let (mk_x, mk_y) = click_marker.unwrap_or((-1.0, -1.0));
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: usize = 0;
+        let mut err_buf = vec![0u8; 512];
+        let rc = unsafe {
+            orrery_sck_capture_display(
+                target_w,
+                target_h,
+                grid_step,
+                mk_x,
+                mk_y,
+                &mut ptr,
+                &mut len,
+                err_buf.as_mut_ptr().cast::<c_char>(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 || ptr.is_null() || len == 0 {
+            if !ptr.is_null() {
+                unsafe { orrery_sck_free_buf(ptr) };
+            }
+            let msg = read_c_err(&err_buf);
+            return if rc == -2 {
+                Err(CoreError::Permission(if msg.is_empty() {
+                    "macOS Screen Recording permission is required.".into()
+                } else {
+                    msg
+                }))
+            } else {
+                Err(CoreError::Tool(if msg.is_empty() {
+                    format!("ScreenCaptureKit display capture failed (code={rc})")
+                } else {
+                    msg
+                }))
+            };
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+        unsafe { orrery_sck_free_buf(ptr) };
+        Ok(bytes)
+    }
+
+    pub fn capture_window_png(
+        window_id: u32,
+        target_w: u32,
+        target_h: u32,
+        crop: Option<(f64, f64, f64, f64)>,
+        grid_step: i32,
+        click_marker: Option<(f64, f64)>,
+    ) -> Result<Vec<u8>> {
+        let (cx, cy, cw, ch) = crop.unwrap_or((0.0, 0.0, 0.0, 0.0));
+        let (mk_x, mk_y) = click_marker.unwrap_or((-1.0, -1.0));
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: usize = 0;
+        let mut err_buf = vec![0u8; 512];
+        let rc = unsafe {
+            orrery_sck_capture_window(
+                window_id,
+                target_w,
+                target_h,
+                cx,
+                cy,
+                cw,
+                ch,
+                grid_step,
+                mk_x,
+                mk_y,
+                &mut ptr,
+                &mut len,
+                err_buf.as_mut_ptr().cast::<c_char>(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 || ptr.is_null() || len == 0 {
+            if !ptr.is_null() {
+                unsafe { orrery_sck_free_buf(ptr) };
+            }
+            let msg = read_c_err(&err_buf);
+            return if rc == -2 {
+                Err(CoreError::Permission(if msg.is_empty() {
+                    "macOS Screen Recording permission is required.".into()
+                } else {
+                    msg
+                }))
+            } else {
+                Err(CoreError::Tool(if msg.is_empty() {
+                    format!("ScreenCaptureKit window #{window_id} capture failed (code={rc})")
+                } else {
+                    msg
+                }))
+            };
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+        unsafe { orrery_sck_free_buf(ptr) };
+        Ok(bytes)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1835,8 +3046,15 @@ mod macos_ax {
             return;
         }
         let role = unsafe { get_str_attr(el, "AXRole") };
+        let subrole = unsafe { get_str_attr(el, "AXSubrole") };
+        let is_secure = role == "AXSecureTextField" || subrole == "AXSecureTextField";
         let title = unsafe { get_str_attr(el, "AXTitle") };
-        let value = unsafe { get_str_attr(el, "AXValue") };
+        // Privacy guard (aligned with Freefall): NEVER read values from password / secure fields!
+        let value = if is_secure {
+            String::new()
+        } else {
+            unsafe { get_str_attr(el, "AXValue") }
+        };
         let description = unsafe { get_str_attr(el, "AXDescription") };
 
         let interesting = !title.is_empty()
@@ -1892,6 +3110,183 @@ mod macos_ax {
             walk(win.as_ptr(), format!("{wi}"), 0, max_nodes, &mut out);
         }
         out
+    }
+
+    fn walk_find(
+        el: AXUIElementRef,
+        path: String,
+        depth: usize,
+        query_lower: &str,
+        role_lower: Option<&str>,
+        target_win: Option<&super::WindowInfo>,
+        visited: &mut usize,
+        out: &mut Vec<(i32, super::AxFoundElement)>,
+    ) {
+        if *visited >= 650 || depth > 8 || el.is_null() {
+            return;
+        }
+        *visited += 1;
+
+        let role = unsafe { get_str_attr(el, "AXRole") };
+        let subrole = unsafe { get_str_attr(el, "AXSubrole") };
+        let is_secure = role == "AXSecureTextField" || subrole == "AXSecureTextField";
+        let title = unsafe { get_str_attr(el, "AXTitle") };
+        let description = unsafe { get_str_attr(el, "AXDescription") };
+        let placeholder = unsafe { get_str_attr(el, "AXPlaceholderValue") };
+        let value = if is_secure {
+            String::new()
+        } else {
+            unsafe { get_str_attr(el, "AXValue") }
+        };
+
+        let role_ok = role_lower
+            .map(|rf| role.to_ascii_lowercase().contains(rf))
+            .unwrap_or(true);
+
+        if role_ok && !path.is_empty() {
+            let t_l = title.to_ascii_lowercase();
+            let d_l = description.to_ascii_lowercase();
+            let p_l = placeholder.to_ascii_lowercase();
+            let v_l = value.to_ascii_lowercase();
+
+            let mut score = 0i32;
+            if query_lower.is_empty() {
+                if matches!(
+                    role.as_str(),
+                    "AXButton"
+                        | "AXTextField"
+                        | "AXSearchField"
+                        | "AXTextArea"
+                        | "AXLink"
+                        | "AXCheckBox"
+                        | "AXPopUpButton"
+                        | "AXMenuItem"
+                ) {
+                    score = 10;
+                }
+            } else if t_l == query_lower || d_l == query_lower || p_l == query_lower {
+                score = 100;
+            } else if t_l.contains(query_lower)
+                || d_l.contains(query_lower)
+                || p_l.contains(query_lower)
+            {
+                score = 70;
+            } else if !v_l.is_empty() && v_l.contains(query_lower) {
+                score = 45;
+            }
+
+            if score > 0 {
+                let pos = unsafe { get_ax_point(el, "AXPosition") };
+                let sz = unsafe { get_ax_size(el, "AXSize") };
+                let (cx, cy, w, h) = match (pos, sz) {
+                    (Some((px, py)), Some((sw, sh))) if sw > 0.0 && sh > 0.0 => {
+                        let gx = px + sw * 0.5;
+                        let gy = py + sh * 0.5;
+                        if let Some(tw) = target_win {
+                            (gx - tw.x, gy - tw.y, sw, sh)
+                        } else {
+                            (gx, gy, sw, sh)
+                        }
+                    }
+                    _ => (0.0, 0.0, 0.0, 0.0),
+                };
+                let pressable = unsafe { element_supports_action(el, "AXPress") };
+                let editable = matches!(
+                    role.as_str(),
+                    "AXTextField" | "AXSearchField" | "AXTextArea" | "AXComboBox"
+                );
+                if pressable || editable {
+                    score += 15;
+                }
+                if w > 0.0 && h > 0.0 {
+                    score += 10;
+                }
+                let best_desc = if !description.is_empty() {
+                    description
+                } else {
+                    placeholder
+                };
+                out.push((
+                    score,
+                    super::AxFoundElement {
+                        ax_path: path.clone(),
+                        role,
+                        title: title.chars().take(120).collect(),
+                        value: value.chars().take(120).collect(),
+                        description: best_desc.chars().take(120).collect(),
+                        center_x: (cx * 10.0).round() / 10.0,
+                        center_y: (cy * 10.0).round() / 10.0,
+                        width: (w * 10.0).round() / 10.0,
+                        height: (h * 10.0).round() / 10.0,
+                        pressable,
+                        editable,
+                    },
+                ));
+            }
+        }
+
+        let children = unsafe { get_children(el, "AXChildren") };
+        for (idx, child) in children.iter().enumerate() {
+            if *visited >= 650 {
+                break;
+            }
+            let child_path = if path.is_empty() {
+                format!("{idx}")
+            } else {
+                format!("{path}.{idx}")
+            };
+            walk_find(
+                child.as_ptr(),
+                child_path,
+                depth + 1,
+                query_lower,
+                role_lower,
+                target_win,
+                visited,
+                out,
+            );
+        }
+    }
+
+    pub fn find_elements(
+        pid: i32,
+        query: &str,
+        role_filter: Option<&str>,
+        target_win: Option<&super::WindowInfo>,
+        max_results: usize,
+    ) -> Vec<super::AxFoundElement> {
+        if pid <= 0 || super::is_self_pid(pid) || !is_trusted() {
+            return Vec::new();
+        }
+        let Some(app) = CfGuard::from_owned(unsafe { AXUIElementCreateApplication(pid) }) else {
+            return Vec::new();
+        };
+        let query_lower = query.trim().to_ascii_lowercase();
+        let role_lower = role_filter.map(|r| r.trim().to_ascii_lowercase());
+        let mut visited = 0usize;
+        let mut scored: Vec<(i32, super::AxFoundElement)> = Vec::new();
+        let windows = unsafe { get_children(app.as_ptr(), "AXWindows") };
+        for (wi, win) in windows.iter().enumerate() {
+            if visited >= 650 {
+                break;
+            }
+            walk_find(
+                win.as_ptr(),
+                format!("{wi}"),
+                0,
+                &query_lower,
+                role_lower.as_deref(),
+                target_win,
+                &mut visited,
+                &mut scored,
+            );
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored
+            .into_iter()
+            .take(max_results)
+            .map(|(_, el)| el)
+            .collect()
     }
 
     pub(super) fn parse_ax_path(ax_path: &str) -> Result<Vec<usize>> {
@@ -2041,18 +3436,46 @@ mod macos_ax {
 
     /// Bring a target application and (when specified) its exact target window to front.
     /// Guards against `is_self_pid(pid)` so in-process AXUIElement calls never execute.
+    /// Returns true when the process currently exposes a native AppKit focused text input
+    /// (`AXTextField` / `AXTextArea` / `AXSearchField` / `AXComboBox` outside `AXWebArea`),
+    /// indicating that silent background `CGEventPostToPid` ASCII typing will be accepted.
+    pub fn has_native_focused_text_input(pid: i32) -> bool {
+        if pid <= 0 || super::is_self_pid(pid) || !is_trusted() {
+            return false;
+        }
+        let Some(app) = CfGuard::from_owned(unsafe { AXUIElementCreateApplication(pid) }) else {
+            return false;
+        };
+        let Some(attr) = make_cf_string("AXFocusedUIElement") else {
+            return false;
+        };
+        let mut val: CFTypeRef = std::ptr::null();
+        if unsafe { AXUIElementCopyAttributeValue(app.as_ptr(), attr.as_ptr(), &mut val) }
+            != K_AX_ERROR_SUCCESS
+        {
+            return false;
+        }
+        let Some(el) = CfGuard::from_owned(val) else {
+            return false;
+        };
+        if unsafe { has_web_area_ancestor(el.as_ptr()) } {
+            return false;
+        }
+        let role = unsafe { get_str_attr(el.as_ptr(), "AXRole") };
+        matches!(
+            role.as_str(),
+            "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
+        )
+    }
+
     pub fn bring_to_front_window(pid: i32, target_window_id: Option<u32>) {
         if pid <= 0 {
             return;
         }
-        // Primary: sanctioned macOS System Events process activation (reliably raises
-        // Electron / Flutter / Chromium apps even when AXFrontmost is ignored).
-        let script = format!(
-            "tell application \"System Events\" to set frontmost of (first process whose unix id is {pid}) to true"
-        );
-        let _ = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .output();
+        // Primary: native in-process AppKit NSRunningApplication activation (<1ms,
+        // requires ZERO System Events / AppleEvents Automation permission and works
+        // cleanly on Electron / 如流 / Flutter / Chromium / QQMusic).
+        let _ = super::macos_sck::activate_pid(pid);
 
         if !is_trusted() || super::is_self_pid(pid) {
             return;
@@ -2192,11 +3615,15 @@ mod macos_cg {
     const K_CF_NUMBER_SINT64_TYPE: isize = 4;
     const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
 
+    const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGMainDisplayID() -> CGDirectDisplayID;
         fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
         fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGPreflightListenEventAccess() -> bool;
         fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
         fn CGRectMakeWithDictionaryRepresentation(
             dict: CFDictionaryRef,
@@ -2496,6 +3923,12 @@ mod macos_cg {
         if window_id == 0 {
             return false;
         }
+        // DSH-style primary hit-test: AppKit's NSWindow.windowNumber(at:belowWindowWithWindowNumber:0)
+        // natively ignores click-through overlays (AI Cursor), transparent regions, and Dock/Control Center
+        // across every macOS locale. Falls back to CGWindowList in headless CLI tests where NSApp isn't running.
+        if let Some(hit_wid) = super::macos_sck::window_number_at_point(gx, gy) {
+            return hit_wid != window_id;
+        }
         let Some(arr) = CfOwned::new(unsafe {
             CGWindowListCopyWindowInfo(
                 K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ABOVE_WINDOW
@@ -2522,18 +3955,33 @@ mod macos_cg {
             }
             let layer = unsafe { dict_get_i64(item, k_layer.as_ptr()) }.unwrap_or(-1);
             let alpha = unsafe { dict_get_f64(item, k_alpha.as_ptr()) }.unwrap_or(0.0);
-            if !(0..=25).contains(&layer) || alpha < 0.05 {
+            // Normal interactive windows sit at layer 0 (kCGNormalWindowLevel) and floating
+            // panels/dialogs at layers 3..=10. Layer 20 is the full-screen invisible Dock
+            // overlay (owner localized as "Dock" / "程序坞" etc.) and layer 25 is Menu Bar
+            // status items ("Control Center" / "控制中心") — neither should ever count as
+            // occluding a normal application window.
+            if !(0..=10).contains(&layer) || alpha < 0.05 {
                 continue;
             }
             let owner = unsafe { cf_to_string(CFDictionaryGetValue(item, k_owner.as_ptr())) };
             if matches!(
                 owner.as_str(),
-                "Window Server" | "Dock" | "Control Center"
+                "Window Server"
+                    | "Dock"
+                    | "程序坞"
+                    | "Control Center"
+                    | "控制中心"
+                    | "Notification Center"
+                    | "通知中心"
             ) {
                 continue;
             }
             let name = unsafe { cf_to_string(CFDictionaryGetValue(item, k_name.as_ptr())) };
-            if name.to_lowercase().contains("cursor-overlay") {
+            let name_lower = name.to_lowercase();
+            if name == "Dock"
+                || name == "AI Cursor"
+                || name_lower.contains("cursor-overlay")
+            {
                 continue;
             }
             let bounds_val = unsafe { CFDictionaryGetValue(item, k_bounds.as_ptr()) };
@@ -2623,9 +4071,26 @@ mod macos_cg {
             .unwrap_or(std::ptr::null_mut())
     }
 
+    pub fn preflight_screen_recording() -> bool {
+        unsafe { CGPreflightScreenCaptureAccess() }
+    }
+
+    pub fn preflight_listen_event() -> bool {
+        unsafe { CGPreflightListenEventAccess() }
+    }
+
     unsafe fn dispatch(event: CGEventRef, target_pid: Option<i32>) {
         if event.is_null() {
             return;
+        }
+        // Tag every posted event with ORRERY_EVENT_TAG so our listen-only CGEventTap
+        // ignores Orrery's own actions and only reacts to real user input.
+        unsafe {
+            CGEventSetIntegerValueField(
+                event,
+                K_CG_EVENT_SOURCE_USER_DATA,
+                crate::safety::ORRERY_EVENT_TAG,
+            );
         }
         if let Some(pid) = target_pid.filter(|&p| p > 0) {
             unsafe { CGEventPostToPid(pid, event) };
@@ -2675,23 +4140,35 @@ mod macos_cg {
                 ),
             };
 
+            if valid_pid.is_none() {
+                // Warp real cursor directly to target before HID events so Electron / Chromium /
+                // 如流 / QQMusic hover & hit-test layers register the exact target coordinates.
+                let _ = CGWarpMouseCursorPosition(pt);
+            }
             let move_ev = CGEventCreateMouseEvent(src, K_CG_EVENT_MOUSE_MOVED, pt, btn);
-            tag_target_window(move_ev, target_window_id);
+            if valid_pid.is_some() {
+                tag_target_window(move_ev, target_window_id);
+            }
             dispatch(move_ev, valid_pid);
             std::thread::sleep(std::time::Duration::from_millis(16));
 
             for click_idx in 1..=clicks {
                 let down = CGEventCreateMouseEvent(src, down_type, pt, btn);
-                tag_target_window(down, target_window_id);
-                if !down.is_null() && clicks > 1 {
+                if valid_pid.is_some() {
+                    tag_target_window(down, target_window_id);
+                }
+                if !down.is_null() {
+                    // Always populate clickState >= 1 so Chromium/Electron widgets never drop single clicks.
                     CGEventSetIntegerValueField(down, K_CG_MOUSE_EVENT_CLICK_STATE, click_idx);
                 }
                 dispatch(down, valid_pid);
                 std::thread::sleep(std::time::Duration::from_millis(18));
 
                 let up = CGEventCreateMouseEvent(src, up_type, pt, btn);
-                tag_target_window(up, target_window_id);
-                if !up.is_null() && clicks > 1 {
+                if valid_pid.is_some() {
+                    tag_target_window(up, target_window_id);
+                }
+                if !up.is_null() {
                     CGEventSetIntegerValueField(up, K_CG_MOUSE_EVENT_CLICK_STATE, click_idx);
                 }
                 dispatch(up, valid_pid);
@@ -3397,6 +4874,301 @@ app.run()
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "Live macOS 3-mode (DryRun + Background + Drive) + Doctor + CGEventTap E2E probe"]
+    fn real_macos_freefall_three_modes_e2e() {
+        use crate::input_tap::UserInputMonitor;
+        use std::io::Read;
+        use std::process::Stdio;
+        use std::sync::Arc;
+
+        let cu = MacComputerUse::new();
+
+        // 0. Permissions Doctor + real listen-only CGEventTap startup check
+        let monitor = Arc::new(UserInputMonitor::new());
+        monitor.set_callback(|_evt| {});
+        let tap_started = monitor.ensure_started();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let tap_active = monitor.is_active();
+        let doc = cu.doctor_status(tap_active);
+        println!(
+            "DOCTOR: accessibility={} screen_recording={} input_monitoring={} tap_started={} tap_active={} windows={} hints={:?}",
+            doc.accessibility,
+            doc.screen_recording,
+            doc.input_monitoring,
+            tap_started,
+            doc.event_tap_active,
+            doc.window_count,
+            doc.hints
+        );
+        assert!(doc.accessibility, "Accessibility must be enabled for live E2E");
+        assert!(doc.screen_recording, "Screen Recording must be enabled for live E2E");
+        if doc.input_monitoring {
+            assert!(tap_active, "Listen-only CGEventTap must be active when Input Monitoring is granted");
+        }
+        monitor.stop();
+
+        // Spawn a real macOS AppKit window with a button ("TapMe") and text field, initially behind current app
+        let swift_src = r#"
+import Cocoa
+let app = NSApplication.shared
+app.setActivationPolicy(.regular)
+class Handler: NSObject, NSTextFieldDelegate {
+    var clicks = 0
+    @objc func clicked(_ sender: Any?) {
+        clicks += 1
+        print("EVENT:CLICK=\(clicks)")
+        fflush(stdout)
+    }
+    func controlTextDidChange(_ obj: Notification) {
+        if let tf = obj.object as? NSTextField {
+            print("EVENT:TEXT=\(tf.stringValue)")
+            fflush(stdout)
+        }
+    }
+}
+let handler = Handler()
+let win = NSWindow(
+    contentRect: NSRect(x: 200, y: 260, width: 420, height: 260),
+    styleMask: [.titled, .closable],
+    backing: .buffered,
+    defer: false
+)
+win.title = "ORRERY_3MODE_E2E"
+let btn = NSButton(frame: NSRect(x: 40, y: 150, width: 180, height: 48))
+btn.title = "TapMe"
+btn.bezelStyle = .rounded
+btn.target = handler
+btn.action = #selector(Handler.clicked(_:))
+let tf = NSTextField(frame: NSRect(x: 40, y: 70, width: 320, height: 32))
+tf.placeholderString = "BackgroundInput"
+tf.delegate = handler
+win.contentView?.addSubview(btn)
+win.contentView?.addSubview(tf)
+win.makeFirstResponder(tf)
+win.orderBack(nil)
+DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) { NSApp.terminate(nil) }
+app.run()
+"#;
+        let script_path = std::env::temp_dir().join(format!(
+            "orrery_3mode_e2e_{}.swift",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&script_path, swift_src).unwrap();
+
+        let front_before = String::from_utf8_lossy(
+            &Command::new("osascript")
+                .args([
+                    "-e",
+                    "tell application \"System Events\" to get name of first process whose frontmost is true",
+                ])
+                .output()
+                .map(|o| o.stdout)
+                .unwrap_or_default(),
+        )
+        .trim()
+        .to_string();
+
+        let mut child = Command::new("swift")
+            .arg(&script_path)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn 3-mode test app");
+
+        let mut target_win: Option<WindowInfo> = None;
+        for _ in 0..45 {
+            if let Ok(wins) = cu.list_windows()
+                && let Some(w) = wins.into_iter().find(|w| w.title == "ORRERY_3MODE_E2E")
+            {
+                target_win = Some(w);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        let target = target_win.expect("must discover 3-mode AppKit window");
+        println!(
+            "TARGET wid={} pid={} bounds=({},{},{}x{})",
+            target.window_id, target.pid, target.x, target.y, target.width, target.height
+        );
+
+        // 1. find_element + inspect_region (retry briefly while freshly spawned AppKit registers AX tree)
+        let mut found_res = None;
+        let mut first_match = None;
+        for _ in 0..8 {
+            let res = cu
+                .execute_action(ComputerActionInput {
+                    action: "find_element",
+                    window_id: Some(target.window_id),
+                    target_pid: Some(target.pid),
+                    query: Some("TapMe"),
+                    execution_mode: ComputerUseMode::Background,
+                    ..Default::default()
+                })
+                .expect("find_element must succeed");
+            let found_json: serde_json::Value =
+                serde_json::from_str(&res.message).expect("find_element JSON");
+            if let Some(m) = found_json["matches"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .cloned()
+            {
+                found_res = Some(res);
+                first_match = Some(m);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        let found_res = found_res.expect("find_element must locate TapMe button");
+        let first_match = first_match.expect("TapMe match");
+        let bx = first_match["center_x"].as_f64().unwrap();
+        let by = first_match["center_y"].as_f64().unwrap();
+        println!(
+            "FIND_ELEMENT OK: via={} ms={} match=({bx:.0},{by:.0}) path={}",
+            found_res.via, found_res.timing.observe_ms, first_match["ax_path"]
+        );
+
+        let inspect_res = cu
+            .execute_action(ComputerActionInput {
+                action: "inspect_region",
+                window_id: Some(target.window_id),
+                x: Some((bx - 60.0).max(0.0)),
+                y: Some((by - 30.0).max(0.0)),
+                width: Some(160.0),
+                height: Some(80.0),
+                execution_mode: ComputerUseMode::Background,
+                ..Default::default()
+            })
+            .expect("inspect_region must succeed");
+        let crop_bytes = base64::engine::general_purpose::STANDARD
+            .decode(inspect_res.screenshot_base64.as_ref().expect("crop png"))
+            .expect("crop base64");
+        assert!(crop_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+        println!("INSPECT_REGION OK: {} bytes in {}ms", crop_bytes.len(), inspect_res.timing.observe_ms);
+
+        // 2. MODE 1: DRY-RUN (预演) — MUST NOT POST ANY OS INPUT
+        let dry_res = cu
+            .execute_action(ComputerActionInput {
+                action: "left_click",
+                window_id: Some(target.window_id),
+                target_pid: Some(target.pid),
+                x: Some(bx),
+                y: Some(by),
+                execution_mode: ComputerUseMode::DryRun,
+                ..Default::default()
+            })
+            .expect("DryRun click must succeed");
+        assert_eq!(dry_res.via, "dry-run");
+        assert!(dry_res.message.contains("[Dry-run]"));
+        assert!(dry_res.screenshot_base64.is_some());
+        println!("MODE 1 (DRY-RUN) OK: {}", dry_res.message);
+
+        // 3. MODE 2: BACKGROUND (后台) — AXPress click + PID keyboard WITHOUT stealing foreground
+        let bg_click = cu
+            .execute_action(ComputerActionInput {
+                action: "left_click",
+                window_id: Some(target.window_id),
+                target_pid: Some(target.pid),
+                x: Some(bx),
+                y: Some(by),
+                prefer_non_conflicting: true,
+                execution_mode: ComputerUseMode::Background,
+                ..Default::default()
+            })
+            .expect("Background click must succeed");
+        println!("MODE 2 (BACKGROUND CLICK) OK: via={} {}", bg_click.via, bg_click.message);
+        assert_eq!(bg_click.via, "ax_press");
+
+        let bg_type = cu
+            .execute_action(ComputerActionInput {
+                action: "type_text",
+                window_id: Some(target.window_id),
+                target_pid: Some(target.pid),
+                text: Some("Orrery3Modes"),
+                prefer_non_conflicting: true,
+                execution_mode: ComputerUseMode::Background,
+                ..Default::default()
+            })
+            .expect("Background type_text must succeed");
+        println!("MODE 2 (BACKGROUND TYPE) OK: via={} {}", bg_type.via, bg_type.message);
+
+        let front_after_bg = String::from_utf8_lossy(
+            &Command::new("osascript")
+                .args([
+                    "-e",
+                    "tell application \"System Events\" to get name of first process whose frontmost is true",
+                ])
+                .output()
+                .map(|o| o.stdout)
+                .unwrap_or_default(),
+        )
+        .trim()
+        .to_string();
+        println!("FOREGROUND before='{front_before}' after_bg='{front_after_bg}'");
+
+        // 4. MODE 3: DRIVE (接管) — Real HID click raises target window and delivers click #2
+        let drive_click = cu
+            .execute_action(ComputerActionInput {
+                action: "left_click",
+                window_id: Some(target.window_id),
+                target_pid: Some(target.pid),
+                x: Some(bx),
+                y: Some(by),
+                prefer_non_conflicting: false,
+                execution_mode: ComputerUseMode::Drive,
+                ..Default::default()
+            })
+            .expect("Drive click must succeed");
+        println!("MODE 3 (DRIVE CLICK) OK: via={} {}", drive_click.via, drive_click.message);
+        assert!(
+            drive_click.via == "hid_click" || drive_click.via == "hid_click_raised",
+            "Drive mode must use real HID delivery, got {}",
+            drive_click.via
+        );
+
+        // 5. send_to_back — cleanly hides/returns the raised app to background
+        let back_res = cu
+            .execute_action(ComputerActionInput {
+                action: "send_to_back",
+                window_id: Some(target.window_id),
+                target_pid: Some(target.pid),
+                execution_mode: ComputerUseMode::Background,
+                ..Default::default()
+            })
+            .expect("send_to_back must succeed");
+        println!("SEND_TO_BACK OK: via={} {}", back_res.via, back_res.message);
+        assert_eq!(back_res.via, "appkit-hide");
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = child.kill();
+        let mut child_out = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_string(&mut child_out);
+        }
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&script_path);
+
+        println!("CHILD EVENTS:\n{child_out}");
+        assert!(
+            child_out.contains("EVENT:CLICK=1") && child_out.contains("EVENT:CLICK=2"),
+            "Expected exactly 2 real clicks (Background #1 + Drive #2; DryRun must produce 0): {child_out}"
+        );
+        assert!(
+            !child_out.contains("EVENT:CLICK=3"),
+            "DryRun must NOT post any OS click! Got 3 clicks: {child_out}"
+        );
+        assert!(
+            child_out.contains("EVENT:TEXT=Orrery3Modes"),
+            "Background type_text must deliver exact text to unfocused field: {child_out}"
+        );
+        if !front_before.is_empty() && !front_after_bg.is_empty() {
+            assert_eq!(
+                front_before, front_after_bg,
+                "Background mode must not steal foreground focus"
+            );
+        }
+    }
+
     #[test]
     fn screen_info_returns_positive_finite_dimensions() {
         let cu = MacComputerUse::new();
@@ -3770,6 +5542,8 @@ app.run()
         for expected in [
             "screenshot",
             "list_windows",
+            "inspect_region",
+            "find_element",
             "move_cursor",
             "left_click",
             "double_click",
@@ -3790,6 +5564,25 @@ app.run()
             !actions.contains(&"inspect_ax_tree"),
             "primary visual CUA schema must not push Accessibility Tree actions"
         );
+    }
+
+    #[test]
+    fn dry_run_mode_reports_preview_without_posting_os_input() {
+        let cu = MacComputerUse::new();
+        let res = cu
+            .execute_action(ComputerActionInput {
+                action: "move_cursor",
+                x: Some(240.0),
+                y: Some(180.0),
+                execution_mode: ComputerUseMode::DryRun,
+                ..Default::default()
+            })
+            .expect("dry-run move_cursor must succeed");
+        assert_eq!(res.via, "dry-run");
+        let cur = res.cursor.expect("dry-run cursor preview expected");
+        assert_eq!(cur.mode, "dry_run");
+        assert_eq!(cur.via.as_deref(), Some("dry-run"));
+        assert!(cur.visible);
     }
 
     #[cfg(target_os = "macos")]
@@ -4057,5 +5850,30 @@ app.run()
         {
             assert_eq!(macos_ax::hit_click_at_position(my_pid, 10.0, 10.0), None);
         }
+    }
+
+    #[test]
+    fn bundle_id_validation_and_doctor_codesign_metadata() {
+        assert!(is_valid_bundle_id("com.orrery.desktop"));
+        assert!(is_valid_bundle_id("org.example.app-1_test"));
+        assert!(!is_valid_bundle_id(""));
+        assert!(!is_valid_bundle_id("localhost"));
+        assert!(!is_valid_bundle_id(".com.orrery"));
+        assert!(!is_valid_bundle_id("com.orrery."));
+        assert!(!is_valid_bundle_id("com.orrery;rm -rf /"));
+        assert!(!is_valid_bundle_id("com.orrery desktop"));
+
+        let cu = MacComputerUse::new();
+        let cs = cu.codesign_info();
+        // Cargo test binary is not a `.app` bundle
+        assert!(!cs.is_app_bundle);
+        assert!(cs.bundle_id.is_empty());
+
+        let doc = cu.doctor_status(false);
+        assert_eq!(doc.adhoc_signed, cs.adhoc_signed);
+        assert_eq!(doc.is_app_bundle, cs.is_app_bundle);
+        assert_eq!(doc.bundle_id, cs.bundle_id);
+        let msg = cu.accessibility_denied_message();
+        assert!(!msg.is_empty());
     }
 }

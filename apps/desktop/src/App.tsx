@@ -127,6 +127,8 @@ import type {
   ChecklistItem,
   CompanionMaintenanceReport,
   CompanionProactiveEventPayload,
+  ComputerUseMode,
+  ComputerUseSafetyEvent,
   ContentBlock,
   MemoryItem,
   Message,
@@ -1550,16 +1552,16 @@ function ApprovalCard({
         )}
         <div className="flex items-center gap-2 pt-1">
           <button
-            onClick={() => onResolve("approve_once")}
+            onClick={() => onResolve("approve_session")}
             className="px-3.5 py-1.5 rounded-lg bg-[var(--text-primary)] text-[var(--bg-main)] font-medium hover:opacity-90 cursor-pointer"
           >
-            允许一次
+            允许（本会话不再询问）
           </button>
           <button
-            onClick={() => onResolve("approve_session")}
+            onClick={() => onResolve("approve_once")}
             className="px-3.5 py-1.5 rounded-lg border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] font-medium cursor-pointer"
           >
-            本会话自动允许
+            仅这次
           </button>
           <button
             onClick={() => onResolve("deny")}
@@ -1598,6 +1600,11 @@ const FALLBACK_SETTINGS: AppSettings = {
     prefer_non_conflicting_input: true,
     require_action_confirmation: false,
     max_steps_per_turn: 25,
+    execution_mode: "background",
+    allow_drive_mode: false,
+    esc_kill_switch: true,
+    user_input_takeover: true,
+    target_app: null,
   },
   system_prompt_extra: "",
   cowork_require_approval: true,
@@ -2670,12 +2677,14 @@ export function App() {
       const rect = cuMenuRef.current.getBoundingClientRect();
       setCuMenuAlignRight(rect.left + 296 > window.innerWidth);
     }
-    if (isTauriRuntime()) {
+    const probeAx = () => {
+      if (!isTauriRuntime()) return;
       api
         .computerUseAccessibilityStatus()
         .then((ok) => setCuAxGranted(ok))
         .catch(() => setCuAxGranted(null));
-    }
+    };
+    probeAx();
     const onDown = (e: MouseEvent) => {
       if (cuMenuRef.current && !cuMenuRef.current.contains(e.target as Node)) {
         setCuMenuOpen(false);
@@ -2686,9 +2695,11 @@ export function App() {
     };
     window.addEventListener("mousedown", onDown);
     window.addEventListener("keydown", onKey);
+    window.addEventListener("focus", probeAx);
     return () => {
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("focus", probeAx);
     };
   }, [cuMenuOpen]);
 
@@ -2976,6 +2987,23 @@ export function App() {
       unlistenMaintenance.then((u) => u());
     };
   }, [appendProactiveMessage, openPersonalAgentStudio]);
+
+  // Listen to Freefall Esc x2 global kill switch & user-input takeover safety events
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const unlisten = listen<ComputerUseSafetyEvent>(
+      "computer-use-safety",
+      (ev) => {
+        if (ev.payload.decision === "kill_all") {
+          setEmergencyStopped(true);
+        }
+        showExportToast(ev.payload.reason);
+      }
+    );
+    return () => {
+      unlisten.then((u) => u());
+    };
+  }, [showExportToast]);
 
   // Single persistent UAEP stream subscription (per-session streaming map preserves live deltas across session switches)
   useEffect(() => {
@@ -5228,23 +5256,102 @@ export function App() {
                   </div>
 
                   <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
-                    此开关用于控制 AI 是否允许操控本机 macOS 应用（双光标无冲突模式，通过无障碍树与截图执行点击/输入，可随时一键急停）。
+                    <strong>Orrery Freefall 语音屏控</strong>：支持预演 / 后台无打扰 / 接管三档模式，任何模式下<strong>连按两次 Esc</strong> 立即急停。
                   </p>
 
+                  {/* Freefall Three-Mode Quick Switcher */}
+                  <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)]">
+                    {(
+                      [
+                        { id: "dry_run" as ComputerUseMode, label: "预演", hint: "仅指示不点击" },
+                        { id: "background" as ComputerUseMode, label: "后台", hint: "不抢鼠标焦点" },
+                        { id: "drive" as ComputerUseMode, label: "接管", hint: "真实键鼠操作" },
+                      ] as const
+                    ).map((m) => {
+                      const active =
+                        (settings?.computer_use.execution_mode ?? "background") ===
+                        m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={async () => {
+                            const base = settings ?? FALLBACK_SETTINGS;
+                            const next: AppSettings = {
+                              ...base,
+                              computer_use: {
+                                ...base.computer_use,
+                                execution_mode: m.id,
+                                allow_drive_mode:
+                                  m.id === "drive"
+                                    ? true
+                                    : base.computer_use.allow_drive_mode,
+                                prefer_non_conflicting_input:
+                                  m.id !== "drive"
+                                    ? true
+                                    : base.computer_use.prefer_non_conflicting_input,
+                              },
+                            };
+                            setSettings(next);
+                            if (isTauriRuntime()) {
+                              await api.saveSettings(next).catch(() => {});
+                            }
+                            showExportToast(`屏控模式已切换为「${m.label} · ${m.hint}」`);
+                          }}
+                          className={`px-2 py-1 rounded-md text-center cursor-pointer transition-colors ${
+                            active
+                              ? m.id === "dry_run"
+                                ? "bg-amber-500 text-white font-semibold"
+                                : m.id === "drive"
+                                  ? "bg-[#D97757] text-white font-semibold"
+                                  : "bg-sky-600 text-white font-semibold"
+                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          }`}
+                          title={m.hint}
+                        >
+                          <div className="text-[11px] leading-tight">{m.label}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
                   {cuAxGranted !== null && (
-                    <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[11px]">
+                    <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[11px]">
                       <span className="text-[var(--text-secondary)]">
                         macOS 辅助功能权限
                       </span>
-                      <span
-                        className={
-                          cuAxGranted
-                            ? "text-emerald-600 dark:text-emerald-400 font-medium"
-                            : "text-amber-600 dark:text-amber-400 font-medium"
-                        }
-                      >
-                        {cuAxGranted ? "✓ 已授权" : "⚠ 待授权"}
-                      </span>
+                      <div className="inline-flex items-center gap-1.5">
+                        <span
+                          className={
+                            cuAxGranted
+                              ? "text-emerald-600 dark:text-emerald-400 font-medium"
+                              : "text-amber-600 dark:text-amber-400 font-medium"
+                          }
+                        >
+                          {cuAxGranted ? "✓ 已授权" : "⚠ 待授权"}
+                        </span>
+                        {!cuAxGranted && isTauriRuntime() && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              api
+                                .computerUseRequestPermissions(false)
+                                .then((doc) => {
+                                  setCuAxGranted(doc.accessibility);
+                                  showExportToast(
+                                    doc.accessibility
+                                      ? "辅助功能权限已就绪"
+                                      : "已清理旧授权记录并打开系统设置，请勾选 Orrery"
+                                  );
+                                })
+                                .catch(() => {});
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-amber-500 text-white hover:bg-amber-600 text-[10px] font-medium cursor-pointer"
+                          >
+                            一键申请
+                          </button>
+                        )}
+                      </div>
                     </div>
                   )}
 
@@ -6873,6 +6980,14 @@ export function App() {
                         msg.role === "user" &&
                         msg.blocks.every((b) => b.type === "tool_result");
                       if (onlyToolResults) continue;
+                      const isHiddenMemorySummary =
+                        msg.role === "assistant" &&
+                        msg.blocks.every(
+                          (b) =>
+                            b.type === "text" &&
+                            b.text.trimStart().startsWith("<eternal_memory_summary>")
+                        );
+                      if (isHiddenMemorySummary) continue;
 
                       if (msg.role === "user") {
                         streamItems.push({ kind: "user", msg });

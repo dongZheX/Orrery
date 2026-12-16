@@ -365,7 +365,7 @@ export function CompanionVoicePanel({
       });
       setSttRecorder(handle);
     } catch (err) {
-      setSttPreviewText("");
+      setSttPreviewText(`⚠️ ${String(err)}`);
       onNotice?.(`无法开启麦克风：${String(err)}`, true);
     }
   };

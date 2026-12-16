@@ -522,7 +522,7 @@ export function flushStreamingSpeech(opts: {
 // =========================================================================
 
 export interface VoiceRecorderHandle {
-  mode: "web_speech" | "audio_wav";
+  mode: "native_macos" | "web_speech" | "audio_wav";
   stop: () => Promise<string>;
   cancel: () => void;
 }
@@ -613,7 +613,30 @@ export async function startVoiceRecording(
 ): Promise<VoiceRecorderHandle> {
   const cfg = resolveVoiceConfig(voiceConfig);
 
-  // Mode A: Browser/WebView real-time SpeechRecognition when explicitly chosen & supported
+  // Mode 0 (Preferred on macOS Tauri desktop): Native AVAudioRecorder + in-process Speech.framework / Whisper
+  // Completely bypasses WKWebView custom-scheme getUserMedia blocks!
+  if (isTauriRuntime()) {
+    await api.companionMicStart(voiceConfig ? cfg : null);
+    let stopped = false;
+    return {
+      mode: "native_macos",
+      stop: async () => {
+        if (stopped) return "";
+        stopped = true;
+        const res = await api.companionMicStopAndTranscribe(
+          voiceConfig ? cfg : null
+        );
+        return (res.text || "").trim();
+      },
+      cancel: () => {
+        if (stopped) return;
+        stopped = true;
+        void api.companionMicCancel().catch(() => {});
+      },
+    };
+  }
+
+  // Mode A: Browser real-time SpeechRecognition when explicitly chosen & supported
   if (cfg.stt_provider === "web_speech") {
     const win = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionLike;

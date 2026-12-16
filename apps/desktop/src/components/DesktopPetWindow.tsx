@@ -12,7 +12,6 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { MarkdownView } from "./MarkdownView";
 import {
-  Check,
   Cookie,
   ExternalLink,
   EyeOff,
@@ -31,6 +30,7 @@ import {
   Square,
   Volume2,
   X,
+  Zap,
 } from "lucide-react";
 import {
   resolveVoiceConfig,
@@ -51,8 +51,14 @@ import {
 import { api, isTauriRuntime } from "../api";
 import type {
   AgentEvent,
+  AppSettings,
   ApprovalRequest,
   CompanionProactiveEventPayload,
+  ComputerUseMode,
+  ComputerUseSafetyEvent,
+  ComputerUseDoctorStatus,
+  ComputerUseTelemetryEvent,
+  ComputerUseWindowInfo,
   Message,
   PetAccessory,
   PetInteractionAction,
@@ -128,6 +134,8 @@ function messagesToMiniTurns(msgs: Message[]): MiniChatTurn[] {
     if (onlyToolResults) continue;
     const text = extractMessageText(m);
     if (!text) continue;
+    // Hide internal memory-compaction system summaries from the pet chat UI
+    if (text.trimStart().startsWith("<eternal_memory_summary>")) continue;
     const prev = turns[turns.length - 1];
     if (m.role === "assistant" && prev && prev.role === "assistant") {
       prev.text = `${prev.text}\n\n${text}`;
@@ -250,11 +258,181 @@ export function DesktopPetWindow() {
 
   const [voiceRecording, setVoiceRecording] = useState(false);
   const [voiceTranscribing, setVoiceTranscribing] = useState(false);
+  const [voiceNotice, setVoiceNotice] = useState<{
+    text: string;
+    pane?: "microphone" | "speech_recognition";
+  } | null>(null);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [miniPendingImages, setMiniPendingImages] = useState<
     { media_type: string; data_base64: string; name: string }[]
   >([]);
   const voiceRecorderRef = useRef<VoiceRecorderHandle | null>(null);
+
+  // Orrery Freefall "Talk, It Clicks" Voice + Screen Control state
+  const [screenControlMode, setScreenControlMode] = useState(false);
+  const [cuMode, setCuMode] = useState<ComputerUseMode>("background");
+  const [cuAllowDrive, setCuAllowDrive] = useState(false);
+  const [cuTargetApp, setCuTargetApp] = useState<string>("");
+  const [cuWindows, setCuWindows] = useState<ComputerUseWindowInfo[]>([]);
+  const [cuDoctor, setCuDoctor] = useState<ComputerUseDoctorStatus | null>(null);
+  const [cuRequestingPerm, setCuRequestingPerm] = useState(false);
+  const [cuPermNotice, setCuPermNotice] = useState<string | null>(null);
+  const cuPermPollRef = useRef<number | null>(null);
+  const [cuTelemetry, setCuTelemetry] = useState<ComputerUseTelemetryEvent | null>(
+    null
+  );
+  const [cuSafetyBanner, setCuSafetyBanner] =
+    useState<ComputerUseSafetyEvent | null>(null);
+  const [approvalCountdown, setApprovalCountdown] = useState<number | null>(null);
+  const cachedSettingsRef = useRef<AppSettings | null>(null);
+  const screenControlModeRef = useRef(false);
+  screenControlModeRef.current = screenControlMode;
+  const cuModeRef = useRef<ComputerUseMode>("background");
+  cuModeRef.current = cuMode;
+  const cuTargetAppRef = useRef<string>("");
+  cuTargetAppRef.current = cuTargetApp;
+  const dispatchFreefallTextRef = useRef<((text: string) => void) | null>(null);
+
+  const refreshFreefallState = useCallback(async (probeLive = false) => {
+    if (!isTauriRuntime()) return;
+    try {
+      const [settings, [, wins], doctor] = await Promise.all([
+        api.getSettings(),
+        api.computerUseInfo().catch(() => [null, [] as ComputerUseWindowInfo[]] as const),
+        api.computerUseDoctor(probeLive).catch(() => null),
+      ]);
+      cachedSettingsRef.current = settings;
+      setCuMode(settings.computer_use?.execution_mode ?? "background");
+      setCuAllowDrive(Boolean(settings.computer_use?.allow_drive_mode));
+      setCuTargetApp(settings.computer_use?.target_app ?? "");
+      setCuWindows(wins);
+      if (doctor) setCuDoctor(doctor);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const persistFreefallConfig = useCallback(
+    async (patch: {
+      execution_mode?: ComputerUseMode;
+      target_app?: string | null;
+      allow_drive_mode?: boolean;
+    }) => {
+      if (!isTauriRuntime()) return;
+      try {
+        const base = cachedSettingsRef.current ?? (await api.getSettings());
+        const next: AppSettings = {
+          ...base,
+          computer_use: {
+            ...base.computer_use,
+            ...patch,
+            prefer_non_conflicting_input:
+              patch.execution_mode && patch.execution_mode !== "drive"
+                ? true
+                : base.computer_use.prefer_non_conflicting_input,
+          },
+        };
+        cachedSettingsRef.current = next;
+        await api.saveSettings(next);
+        if (patch.execution_mode) setCuMode(patch.execution_mode);
+        if (typeof patch.allow_drive_mode === "boolean") {
+          setCuAllowDrive(patch.allow_drive_mode);
+        }
+        if (patch.target_app !== undefined) {
+          setCuTargetApp(patch.target_app ?? "");
+        }
+      } catch (err) {
+        console.warn("Failed to save Freefall mode:", err);
+      }
+    },
+    []
+  );
+
+  const stopPermPolling = useCallback(() => {
+    if (cuPermPollRef.current !== null) {
+      window.clearInterval(cuPermPollRef.current);
+      cuPermPollRef.current = null;
+    }
+  }, []);
+
+  const startPermPolling = useCallback(() => {
+    if (!isTauriRuntime()) return;
+    stopPermPolling();
+    let ticks = 0;
+    cuPermPollRef.current = window.setInterval(() => {
+      ticks += 1;
+      if (ticks > 30) {
+        stopPermPolling();
+        return;
+      }
+      api
+        .computerUseDoctor(false)
+        .then((doc) => {
+          setCuDoctor(doc);
+          if (doc.accessibility && doc.screen_recording) {
+            setCuPermNotice(null);
+            stopPermPolling();
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+  }, [stopPermPolling]);
+
+  useEffect(() => {
+    return () => stopPermPolling();
+  }, [stopPermPolling]);
+
+  useEffect(() => {
+    if (miniChatOpen && screenControlMode) {
+      void refreshFreefallState();
+    }
+  }, [miniChatOpen, screenControlMode, refreshFreefallState]);
+
+  // Auto-refresh permission doctor when the user returns from macOS System Settings
+  useEffect(() => {
+    if (!miniChatOpen || !screenControlMode || !isTauriRuntime()) return;
+    const onResume = () => {
+      if (document.visibilityState === "hidden") return;
+      api
+        .computerUseDoctor(true)
+        .then((doc) => {
+          setCuDoctor(doc);
+          if (doc.accessibility && doc.screen_recording) {
+            setCuPermNotice(null);
+            stopPermPolling();
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("focus", onResume);
+    document.addEventListener("visibilitychange", onResume);
+    return () => {
+      window.removeEventListener("focus", onResume);
+      document.removeEventListener("visibilitychange", onResume);
+    };
+  }, [miniChatOpen, screenControlMode, stopPermPolling]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const unTelemetry = listen<ComputerUseTelemetryEvent>(
+      "computer-use-telemetry",
+      (ev) => {
+        setCuTelemetry(ev.payload);
+      }
+    );
+    const unSafety = listen<ComputerUseSafetyEvent>(
+      "computer-use-safety",
+      (ev) => {
+        setCuSafetyBanner(ev.payload);
+        setMiniStreaming(false);
+        setSendingAsk(false);
+      }
+    );
+    return () => {
+      unTelemetry.then((u) => u());
+      unSafety.then((u) => u());
+    };
+  }, []);
 
   useEffect(() => {
     return subscribeVoiceSpeaking((id) => setSpeakingId(id));
@@ -284,22 +462,68 @@ export function DesktopPetWindow() {
 
   const handleToggleFloatingMic = useCallback(async () => {
     if (voiceTranscribing) return;
+    setVoiceNotice(null);
     const voiceCfg = resolveVoiceConfig(pet.care?.voice);
     if (voiceRecorderRef.current) {
       const handle = voiceRecorderRef.current;
       voiceRecorderRef.current = null;
       setVoiceRecording(false);
       setVoiceTranscribing(true);
+      if (isTauriRuntime() && screenControlModeRef.current) {
+        api
+          .setCursorOverlayState({
+            overlayState: "thinking",
+            label: "识别语音指令…",
+            mode: cuModeRef.current,
+            visible: true,
+          })
+          .catch(() => {});
+      }
       try {
         const text = await handle.stop();
         if (text) {
-          setMiniChatInput((prev) =>
-            prev.trim() ? `${prev.trim()} ${text}` : text
-          );
-          chatInputRef.current?.focus();
+          if (screenControlModeRef.current && dispatchFreefallTextRef.current) {
+            dispatchFreefallTextRef.current(text);
+          } else {
+            setMiniChatInput((prev) =>
+              prev.trim() ? `${prev.trim()} ${text}` : text
+            );
+            chatInputRef.current?.focus();
+          }
+        } else {
+          setVoiceNotice({ text: "未识别到清晰语音，请靠近麦克风重试" });
+          if (isTauriRuntime() && screenControlModeRef.current) {
+            api
+              .setCursorOverlayState({
+                overlayState: "idle",
+                label: "",
+                visible: false,
+              })
+              .catch(() => {});
+          }
         }
       } catch (err) {
-        console.warn("Floating pet STT failed:", err);
+        const msg = String(err instanceof Error ? err.message : err);
+        console.warn("Floating pet STT failed:", msg);
+        const pane = msg.includes("语音识别")
+          ? "speech_recognition"
+          : msg.includes("麦克风")
+            ? "microphone"
+            : undefined;
+        setVoiceNotice({
+          text: msg || "当前未配置可用语音识别引擎，请检查语音设置",
+          pane,
+        });
+        if (isTauriRuntime() && screenControlModeRef.current) {
+          api
+            .setCursorOverlayState({
+              overlayState: "error",
+              label: "语音识别不可用",
+              mode: cuModeRef.current,
+              visible: true,
+            })
+            .catch(() => {});
+        }
       } finally {
         setVoiceTranscribing(false);
       }
@@ -312,10 +536,46 @@ export function DesktopPetWindow() {
       });
       voiceRecorderRef.current = handle;
       setVoiceRecording(true);
+      if (isTauriRuntime() && screenControlModeRef.current) {
+        api
+          .setCursorOverlayState({
+            overlayState: "listening",
+            label: "正在倾听 · 说完即执行",
+            mode: cuModeRef.current,
+            visible: true,
+          })
+          .catch(() => {});
+      }
     } catch (err) {
-      console.warn("Floating pet mic failed:", err);
+      const msg = String(err instanceof Error ? err.message : err);
+      console.warn("Floating pet mic failed:", msg);
+      const pane = msg.includes("语音识别")
+        ? "speech_recognition"
+        : msg.includes("麦克风")
+          ? "microphone"
+          : undefined;
+      setVoiceNotice({
+        text: msg || "麦克风启动失败，请检查 macOS 麦克风权限",
+        pane,
+      });
     }
   }, [pet.care?.voice, voiceTranscribing]);
+
+  // Support Ctrl+Space push/toggle voice shortcut while companion window is focused (Freefall UX)
+  useEffect(() => {
+    if (!miniChatOpen) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.ctrlKey && ev.code === "Space" && !ev.repeat) {
+        ev.preventDefault();
+        if (!screenControlModeRef.current) {
+          setScreenControlMode(true);
+        }
+        void handleToggleFloatingMic();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [miniChatOpen, handleToggleFloatingMic]);
 
   const updateAgentPose = useCallback((next: PetMoodPose | null) => {
     agentPoseRef.current = next;
@@ -1173,15 +1433,40 @@ export function DesktopPetWindow() {
     ]
   );
 
-  // Persistent Multi-Turn Personal-Agent Mini-Chat Submit (sticky input NEVER vanishes!)
-  const handleMiniChatSubmit = useCallback(
-    async (e: FormEvent) => {
-      e.preventDefault();
-      const prompt = sanitizeInputText(miniChatInput).trim();
-      const imagesToSend = miniPendingImages;
+  // Freefall 30s safety confirmation countdown for computer_use approvals (auto-cancels safely on 0)
+  useEffect(() => {
+    if (!currentApproval || currentApproval.tool_name !== "computer_use") {
+      setApprovalCountdown(null);
+      return;
+    }
+    setApprovalCountdown(30);
+    const id = window.setInterval(() => {
+      setApprovalCountdown((prev) => {
+        if (prev === null) return null;
+        if (prev <= 1) {
+          window.clearInterval(id);
+          void handleResolveApproval("deny");
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [currentApproval?.approval_id, currentApproval?.tool_name, handleResolveApproval]);
+
+  // Shared sender supporting both Companion Chat & Freefall "Talk, It Clicks" Screen Control
+  const sendMiniPrompt = useCallback(
+    async (
+      rawText: string,
+      imagesToSend: { media_type: string; data_base64: string; name: string }[] = [],
+      forceScreenControl?: boolean
+    ) => {
+      const prompt = sanitizeInputText(rawText).trim();
       if ((!prompt && imagesToSend.length === 0) || sendingAsk) return;
+      const isScreenCmd = forceScreenControl ?? screenControlModeRef.current;
       stopCompanionSpeech();
       setSendingAsk(true);
+      setCuSafetyBanner(null);
       lastActivityRef.current = Date.now();
       setIsSleepingIdle(false);
       setMiniChatInput("");
@@ -1190,10 +1475,24 @@ export function DesktopPetWindow() {
       setMiniChatOpen(true);
       miniUserScrolledUpRef.current = false;
 
+      const modeLabel =
+        cuModeRef.current === "dry_run"
+          ? "预演 Dry-run"
+          : cuModeRef.current === "drive"
+            ? "接管 Drive"
+            : "后台 Background";
+      const targetSuffix = cuTargetAppRef.current
+        ? ` · 目标应用「${cuTargetAppRef.current}」`
+        : "";
+      const wirePrompt = isScreenCmd
+        ? `[Freefall 语音屏控 · ${modeLabel}${targetSuffix}] 请立即调用 computer_use 工具在 macOS 屏幕上执行以下操作（以视觉截屏为主：先 list_windows → screenshot 看图上带坐标标尺的画面，小图标用 inspect_region 放大读精准坐标，直接点击/输入并看回传图上的红十字 ⊕ 校准落点；不要对 QQ音乐/如流/微信/Chrome 等应用依赖 AX Tree）：${prompt}`
+        : prompt;
+
       const userTurnId = `local-user-${Date.now()}`;
       const streamPlaceholderId = `local-stream-${Date.now() + 1}`;
-      const displayPrompt =
-        imagesToSend.length > 0
+      const displayPrompt = isScreenCmd
+        ? `⚡ [${modeLabel}${targetSuffix}] ${prompt}`
+        : imagesToSend.length > 0
           ? `${prompt}${prompt ? "\n" : ""}[已附带 ${imagesToSend.length} 张图片]`
           : prompt;
       setMiniTurns((prev) => [
@@ -1205,8 +1504,19 @@ export function DesktopPetWindow() {
 
       try {
         if (isTauriRuntime()) {
+          if (isScreenCmd) {
+            await api.computerUseEmergencyStop(false).catch(() => {});
+            api
+              .setCursorOverlayState({
+                overlayState: "thinking",
+                label: `规划中 · ${prompt.slice(0, 14)}`,
+                mode: cuModeRef.current,
+                visible: true,
+              })
+              .catch(() => {});
+          }
           const returnedSessionId = await api.petQuickAsk(
-            prompt,
+            wirePrompt,
             activePersonalSessionIdRef.current ?? pet.personal_session_id,
             imagesToSend.map(({ media_type, data_base64 }) => ({
               media_type,
@@ -1232,7 +1542,7 @@ export function DesktopPetWindow() {
             );
           }, 480);
         }
-        flashOverridePose("thinking", 2600);
+        flashOverridePose(isScreenCmd ? "automating" : "thinking", 2600);
       } catch (err) {
         setMiniStreaming(false);
         setMiniTurns((prev) =>
@@ -1247,13 +1557,20 @@ export function DesktopPetWindow() {
         window.setTimeout(() => chatInputRef.current?.focus(), 30);
       }
     },
-    [
-      flashOverridePose,
-      miniChatInput,
-      miniPendingImages,
-      pet.personal_session_id,
-      sendingAsk,
-    ]
+    [flashOverridePose, pet.personal_session_id, sendingAsk]
+  );
+
+  dispatchFreefallTextRef.current = (spoken: string) => {
+    void sendMiniPrompt(spoken, [], true);
+  };
+
+  // Persistent Multi-Turn Personal-Agent Mini-Chat Submit (sticky input NEVER vanishes!)
+  const handleMiniChatSubmit = useCallback(
+    async (e: FormEvent) => {
+      e.preventDefault();
+      await sendMiniPrompt(miniChatInput, miniPendingImages);
+    },
+    [miniChatInput, miniPendingImages, sendMiniPrompt]
   );
 
   const handleHidePetWindow = useCallback(() => {
@@ -1360,20 +1677,20 @@ export function DesktopPetWindow() {
               <button
                 type="button"
                 disabled={resolvingApprovalId === currentApproval.approval_id}
-                onClick={() => void handleResolveApproval("approve_once")}
+                onClick={() => void handleResolveApproval("approve_session")}
                 className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#D97757] hover:bg-[#C56546] text-white text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                title="批准当前操作并在本次会话中不再重复询问"
               >
-                <Check className="w-3.5 h-3.5" />
-                <span>批准</span>
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>批准（本会话免审）</span>
               </button>
               <button
                 type="button"
                 disabled={resolvingApprovalId === currentApproval.approval_id}
-                onClick={() => void handleResolveApproval("approve_session")}
-                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] border border-[var(--border-subtle)] text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                onClick={() => void handleResolveApproval("approve_once")}
+                className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] border border-[var(--border-subtle)] text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50"
               >
-                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>免审</span>
+                仅这次
               </button>
               <button
                 type="button"
@@ -1415,6 +1732,19 @@ export function DesktopPetWindow() {
               <div className="flex items-center gap-0.5 shrink-0">
                 <button
                   type="button"
+                  onClick={() => setScreenControlMode((v) => !v)}
+                  className={`inline-flex items-center gap-0.5 px-1.5 py-1 rounded-lg text-[10px] font-medium cursor-pointer transition-colors ${
+                    screenControlMode
+                      ? "bg-amber-500/20 text-amber-700 dark:text-amber-300 ring-1 ring-amber-500/40"
+                      : "hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                  title="切换 Freefall 语音屏控模式（⌃Space 开口即点）"
+                >
+                  <Zap className="w-3 h-3" />
+                  <span>{screenControlMode ? "屏控中" : "屏控"}</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setMiniChatExpanded((v) => !v)}
                   className="p-1 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition-colors"
                   title={miniChatExpanded ? "还原窗口尺寸" : "放大聊天视窗"}
@@ -1447,6 +1777,205 @@ export function DesktopPetWindow() {
                 </button>
               </div>
             </div>
+
+            {/* Freefall Voice + Screen Control Strip (3 modes + target app + telemetry + Escx2 stop) */}
+            {screenControlMode && (
+              <div className="shrink-0 px-2.5 py-1.5 border-b border-[var(--border-subtle)]/70 bg-amber-500/[0.06] space-y-1.5">
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="inline-flex items-center rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] p-0.5 text-[10px]">
+                    {(
+                      [
+                        { id: "dry_run" as ComputerUseMode, label: "预演" },
+                        { id: "background" as ComputerUseMode, label: "后台" },
+                        { id: "drive" as ComputerUseMode, label: "接管" },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => {
+                          if (m.id === "drive" && !cuAllowDrive) {
+                            void persistFreefallConfig({
+                              execution_mode: "drive",
+                              allow_drive_mode: true,
+                            });
+                          } else {
+                            void persistFreefallConfig({ execution_mode: m.id });
+                          }
+                        }}
+                        className={`px-1.5 py-0.5 rounded-md font-medium cursor-pointer transition-colors ${
+                          cuMode === m.id
+                            ? m.id === "dry_run"
+                              ? "bg-amber-500 text-white"
+                              : m.id === "drive"
+                                ? "bg-[#D97757] text-white"
+                                : "bg-sky-600 text-white"
+                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                  <select
+                    value={cuTargetApp}
+                    onChange={(e) =>
+                      void persistFreefallConfig({
+                        target_app: e.target.value || null,
+                      })
+                    }
+                    className="flex-1 min-w-0 max-w-[110px] px-1.5 py-0.5 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[10px] text-[var(--text-primary)] focus:outline-none truncate"
+                    title="锁定目标应用（后台模式仅操作该应用）"
+                  >
+                    <option value="">自动目标</option>
+                    {Array.from(
+                      new Set(
+                        cuWindows
+                          .map((w) => w.app_name)
+                          .filter((n) => n && n !== "Orrery")
+                      )
+                    )
+                      .slice(0, 14)
+                      .map((name) => (
+                        <option key={name} value={name}>
+                          {name}
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isTauriRuntime()) {
+                        api.computerUseEmergencyStop(true).catch(() => {});
+                        setMiniStreaming(false);
+                        setCuSafetyBanner({
+                          decision: "kill_all",
+                          reason: "已手动触发屏控急停",
+                          mode: cuMode,
+                        });
+                      }
+                    }}
+                    className="px-1.5 py-0.5 rounded-md bg-red-500/12 hover:bg-red-500/22 text-red-600 dark:text-red-400 text-[10px] font-medium cursor-pointer shrink-0"
+                    title="紧急停止一切桌面操控（也可随时连按两次 Esc）"
+                  >
+                    急停
+                  </button>
+                </div>
+                <div className="flex items-center justify-between gap-1 text-[9.5px] text-[var(--text-muted)]">
+                  <span>⌃Space / 🎤 说完即点 · 连按 Esc×2 急停</span>
+                  {cuTelemetry && (
+                    <span className="font-code text-[#D97757] truncate max-w-[115px]">
+                      {cuTelemetry.via} · {cuTelemetry.total_ms}ms
+                    </span>
+                  )}
+                </div>
+                {cuDoctor && (!cuDoctor.accessibility || !cuDoctor.screen_recording) && (
+                  <div className="flex flex-col gap-1 px-2 py-1.5 rounded-lg bg-amber-500/12 border border-amber-500/30 text-[10px] text-amber-800 dark:text-amber-200">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="truncate">
+                        需要授权：
+                        {!cuDoctor.accessibility && "辅助功能"}
+                        {!cuDoctor.accessibility && !cuDoctor.screen_recording && "、"}
+                        {!cuDoctor.screen_recording && "屏幕录制"}
+                      </span>
+                      <div className="inline-flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={cuRequestingPerm}
+                          onClick={() => {
+                            if (!isTauriRuntime()) return;
+                            setCuRequestingPerm(true);
+                            api
+                              .computerUseRequestPermissions(false)
+                              .then((doc) => {
+                                setCuDoctor(doc);
+                                if (doc.accessibility && doc.screen_recording) {
+                                  setCuPermNotice(null);
+                                  stopPermPolling();
+                                } else {
+                                  const resetHint =
+                                    doc.reset_services && doc.reset_services.length > 0
+                                      ? "已自动清理旧签名缓存并打开系统设置，勾选 Orrery 即可生效。"
+                                      : "已触发授权并打开系统设置，勾选 Orrery 后将自动刷新。";
+                                  setCuPermNotice(resetHint);
+                                  startPermPolling();
+                                }
+                              })
+                              .catch(() => {})
+                              .finally(() => setCuRequestingPerm(false));
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-amber-500 text-white hover:bg-amber-600 font-medium cursor-pointer disabled:opacity-50"
+                        >
+                          {cuRequestingPerm ? "申请中…" : "一键申请"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!isTauriRuntime()) return;
+                            const pane = !cuDoctor.accessibility
+                              ? "accessibility"
+                              : "screen_recording";
+                            api.openMacosPrivacyPane(pane).catch(() => {});
+                            startPermPolling();
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 font-medium cursor-pointer"
+                        >
+                          去设置
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void refreshFreefallState(true)}
+                          className="px-1 py-0.5 rounded hover:bg-amber-500/20 cursor-pointer"
+                          title="实时探测当前权限状态"
+                        >
+                          刷新
+                        </button>
+                        {!cuDoctor.screen_recording && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!isTauriRuntime()) return;
+                              api.computerUseRelaunchApp().catch(() => {});
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-emerald-600 text-white hover:bg-emerald-700 font-medium cursor-pointer"
+                            title="macOS 勾选屏幕录制后必须重启 Orrery 进程才会刷新生效"
+                          >
+                            重启生效
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {cuPermNotice && (
+                      <div className="text-[9.5px] leading-snug text-amber-900/90 dark:text-amber-100/90">
+                        {cuPermNotice}
+                      </div>
+                    )}
+                    {!cuPermNotice && cuDoctor.adhoc_signed && (
+                      <div className="text-[9.5px] leading-snug opacity-85">
+                        临时签名构建：若列表已有勾选仍拦截，请点「一键申请」清理旧记录后再勾选（勿仅关开开关）。
+                      </div>
+                    )}
+                  </div>
+                )}
+                {cuSafetyBanner && (
+                  <div className="flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg bg-red-500/12 border border-red-500/30 text-[10px] text-red-700 dark:text-red-300">
+                    <span className="truncate">{cuSafetyBanner.reason}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCuSafetyBanner(null);
+                        if (isTauriRuntime()) {
+                          api.computerUseEmergencyStop(false).catch(() => {});
+                        }
+                      }}
+                      className="px-1.5 py-0.2 rounded bg-red-500/20 hover:bg-red-500/30 font-medium cursor-pointer shrink-0"
+                    >
+                      恢复
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Scrollable Multi-Turn History */}
             <div
@@ -1584,17 +2113,26 @@ export function DesktopPetWindow() {
                       <ShieldAlert className="w-3 h-3" />
                     </span>
                     <span className="text-[11px] font-semibold truncate">
-                      需要权限确认
+                      {currentApproval.tool_name === "computer_use"
+                        ? "屏控安全确认"
+                        : "需要权限确认"}
                     </span>
                     <span className="text-[10px] font-code text-[#D97757] truncate">
                       {currentApproval.tool_name}
                     </span>
                   </div>
-                  {approvals.length > 1 && (
-                    <span className="px-1.5 py-0.2 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[9.5px] font-medium shrink-0">
-                      +{approvals.length - 1}
-                    </span>
-                  )}
+                  <div className="flex items-center gap-1 shrink-0">
+                    {approvalCountdown !== null && (
+                      <span className="px-1.5 py-0.2 rounded-full bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[9.5px] font-code font-semibold">
+                        {approvalCountdown}s
+                      </span>
+                    )}
+                    {approvals.length > 1 && (
+                      <span className="px-1.5 py-0.2 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[9.5px] font-medium">
+                        +{approvals.length - 1}
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <div className="text-[10.5px] leading-snug text-[var(--text-secondary)] max-h-[68px] overflow-y-auto mb-2 break-words">
                   {currentApproval.summary || currentApproval.details}
@@ -1603,20 +2141,20 @@ export function DesktopPetWindow() {
                   <button
                     type="button"
                     disabled={resolvingApprovalId === currentApproval.approval_id}
-                    onClick={() => void handleResolveApproval("approve_once")}
+                    onClick={() => void handleResolveApproval("approve_session")}
                     className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg bg-[#D97757] hover:bg-[#C56546] text-white text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                    title="批准当前操作并在本次会话不再重复弹出"
                   >
-                    <Check className="w-3 h-3" />
-                    <span>批准</span>
+                    <ShieldCheck className="w-3 h-3" />
+                    <span>批准（本会话免审）</span>
                   </button>
                   <button
                     type="button"
                     disabled={resolvingApprovalId === currentApproval.approval_id}
-                    onClick={() => void handleResolveApproval("approve_session")}
-                    className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] border border-[var(--border-subtle)] text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                    onClick={() => void handleResolveApproval("approve_once")}
+                    className="px-2 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] border border-[var(--border-subtle)] text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-50"
                   >
-                    <ShieldCheck className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
-                    <span>免审</span>
+                    仅这次
                   </button>
                   <button
                     type="button"
@@ -1657,6 +2195,50 @@ export function DesktopPetWindow() {
                     </button>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {/* Live Voice Recording / Transcribing / Actionable Error Strip (NEVER silent!) */}
+            {(voiceRecording || voiceTranscribing || voiceNotice) && (
+              <div
+                className={`shrink-0 mx-2 mb-1.5 px-2.5 py-1.5 rounded-xl border text-[10.5px] flex items-center justify-between gap-2 ${
+                  voiceRecording
+                    ? "bg-rose-500/10 border-rose-500/35 text-rose-700 dark:text-rose-300"
+                    : voiceTranscribing
+                      ? "bg-amber-500/10 border-amber-500/35 text-amber-700 dark:text-amber-300"
+                      : "bg-red-500/10 border-red-500/35 text-red-700 dark:text-red-300"
+                }`}
+              >
+                <span className="truncate">
+                  {voiceRecording
+                    ? "● 正在录音… 说完再点一次 🎤 停止并识别"
+                    : voiceTranscribing
+                      ? "正在将语音转为文字…"
+                      : voiceNotice?.text}
+                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {voiceNotice?.pane && isTauriRuntime() && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        api.openMacosPrivacyPane(voiceNotice.pane!).catch(() => {})
+                      }
+                      className="px-1.5 py-0.5 rounded bg-red-500/20 hover:bg-red-500/30 font-medium cursor-pointer"
+                    >
+                      去开启
+                    </button>
+                  )}
+                  {!voiceRecording && !voiceTranscribing && voiceNotice && (
+                    <button
+                      type="button"
+                      onClick={() => setVoiceNotice(null)}
+                      className="p-0.5 rounded hover:bg-black/10 cursor-pointer"
+                      title="关闭提示"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -1709,7 +2291,11 @@ export function DesktopPetWindow() {
                     setMiniChatExpanded(false);
                   }
                 }}
-                placeholder={`对 ${pet.name} 说点什么… (支持粘贴图片 · Enter 发送)`}
+                placeholder={
+                  screenControlMode
+                    ? `说或输入要操控的事（${cuMode === "dry_run" ? "预演" : cuMode === "drive" ? "接管" : "后台"} · ⌃Space 开口即点）`
+                    : `对 ${pet.name} 说点什么… (支持粘贴图片 · Enter 发送)`
+                }
                 className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] focus:border-[#D97757] text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none select-text transition-colors"
               />
               <button
@@ -2336,6 +2922,23 @@ export function DesktopPetWindow() {
           title="喂食"
         >
           <Cookie className="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setPanelOpen(false);
+            setScreenControlMode(true);
+            setMiniChatOpen(true);
+          }}
+          className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+            miniChatOpen && screenControlMode
+              ? "bg-amber-500 text-white"
+              : "text-amber-600 dark:text-amber-400 hover:bg-amber-500/14"
+          }`}
+          title="Freefall 语音屏控（开口即点）"
+        >
+          <Zap className="w-3.5 h-3.5" />
         </button>
 
         <button

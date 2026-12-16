@@ -119,6 +119,57 @@ body.cursor-overlay-mode #root {
   -webkit-user-select: none;
 }
 
+@keyframes cursor-voice-ring-kf {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+}
+.cursor-voice-ring {
+  animation: cursor-voice-ring-kf 1.15s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes cursor-shimmer-kf {
+  0%,
+  100% {
+    transform: scale(0.85);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scale(1.25);
+    opacity: 1;
+  }
+}
+.cursor-shimmer-ring {
+  animation: cursor-shimmer-kf 1.05s ease-in-out infinite;
+}
+
+@keyframes cursor-shake-kf {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  20% {
+    transform: translateX(-6px);
+  }
+  45% {
+    transform: translateX(6px);
+  }
+  70% {
+    transform: translateX(-4px);
+  }
+  88% {
+    transform: translateX(3px);
+  }
+}
+.cursor-shake {
+  animation: cursor-shake-kf 0.36s ease-out;
+}
+
 html.pet-window-mode,
 html.pet-window-mode body,
 html.pet-window-mode #root,

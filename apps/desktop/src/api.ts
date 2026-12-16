@@ -14,8 +14,10 @@ import type {
   CustomAvatarDescriptor,
   DailyScheduleItem,
   DesignCritiqueIssue,
+  ComputerUseDoctorStatus,
   ComputerUseScreenInfo,
   ComputerUseWindowInfo,
+  CursorOverlayVisualState,
   DesignCritiqueReport,
   DesignDirection,
   DreamCandidate,
@@ -263,6 +265,39 @@ export const api = {
     }),
   computerUseAccessibilityStatus: () =>
     invoke<boolean>("computer_use_accessibility_status"),
+  computerUseDoctor: (probeLive?: boolean) =>
+    invoke<ComputerUseDoctorStatus>("computer_use_doctor", {
+      probeLive: probeLive ?? false,
+    }),
+  computerUseRequestPermissions: (resetStale = false) =>
+    invoke<ComputerUseDoctorStatus>("computer_use_request_permissions", {
+      resetStale,
+    }),
+  computerUseRelaunchApp: () => invoke<void>("computer_use_relaunch_app"),
+  openMacosPrivacyPane: (
+    pane:
+      | "accessibility"
+      | "screen_recording"
+      | "microphone"
+      | "speech_recognition"
+      | "input_monitoring"
+  ) => invoke<void>("open_macos_privacy_pane", { pane }),
+  setCursorOverlayState: (input: {
+    overlayState: CursorOverlayVisualState;
+    label: string;
+    x?: number;
+    y?: number;
+    mode?: string;
+    visible: boolean;
+  }) =>
+    invoke<void>("set_cursor_overlay_state", {
+      overlayState: input.overlayState,
+      label: input.label,
+      x: input.x ?? null,
+      y: input.y ?? null,
+      mode: input.mode ?? null,
+      visible: input.visible,
+    }),
   computerUseEmergencyStop: (stop: boolean) =>
     invoke<void>("computer_use_emergency_stop", { stop }),
   testDualCursor: (x: number, y: number, label: string, visible: boolean) =>
@@ -484,6 +519,18 @@ export const api = {
       audioBase64: params.audioBase64,
       mimeType: params.mimeType,
       overrideConfig: params.overrideConfig ?? null,
+    }),
+  companionMicStart: (overrideConfig?: CompanionVoiceConfig | null) =>
+    invoke<void>("companion_mic_start", {
+      overrideConfig: overrideConfig ?? null,
+    }),
+  companionMicLevel: () => invoke<number>("companion_mic_level"),
+  companionMicCancel: () => invoke<void>("companion_mic_cancel"),
+  companionMicStopAndTranscribe: (
+    overrideConfig?: CompanionVoiceConfig | null
+  ) =>
+    invoke<SttTranscribeResult>("companion_mic_stop_and_transcribe", {
+      overrideConfig: overrideConfig ?? null,
     }),
 };
 

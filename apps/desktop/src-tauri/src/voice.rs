@@ -1732,113 +1732,319 @@ fn ext_for_mime(mime_type: &str) -> &'static str {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod native_macos_voice {
+    use std::ffi::{c_char, CStr, CString};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    unsafe extern "C" {
+        fn orrery_mic_auth_status() -> i32;
+        fn orrery_speech_auth_status() -> i32;
+        fn orrery_mic_start(wav_path: *const c_char, err_buf: *mut c_char, err_len: usize) -> i32;
+        fn orrery_mic_level() -> f32;
+        fn orrery_mic_stop() -> i32;
+        fn orrery_mic_cancel();
+        fn orrery_speech_transcribe(
+            wav_path: *const c_char,
+            locale_id: *const c_char,
+            out_buf: *mut c_char,
+            out_len: usize,
+            err_buf: *mut c_char,
+            err_len: usize,
+        ) -> i32;
+    }
+
+    static ACTIVE_WAV_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    pub fn mic_auth_status() -> i32 {
+        unsafe { orrery_mic_auth_status() }
+    }
+
+    pub fn speech_auth_status() -> i32 {
+        unsafe { orrery_speech_auth_status() }
+    }
+
+    pub fn start_recording() -> Result<PathBuf, String> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let wav_path = std::env::temp_dir().join(format!("orrery-mic-{id}.wav"));
+        let c_path = CString::new(wav_path.to_string_lossy().as_ref())
+            .map_err(|_| "录音路径包含非法字符".to_string())?;
+        let mut err_buf = vec![0u8; 512];
+        let rc = unsafe {
+            orrery_mic_start(
+                c_path.as_ptr(),
+                err_buf.as_mut_ptr().cast::<c_char>(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr().cast::<c_char>()) }
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            return Err(if msg.is_empty() {
+                format!("启动原生麦克风录音失败 (code={rc})")
+            } else {
+                msg
+            });
+        }
+        if let Ok(mut slot) = ACTIVE_WAV_PATH.lock() {
+            if let Some(old) = slot.replace(wav_path.clone()) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        Ok(wav_path)
+    }
+
+    pub fn live_level() -> f32 {
+        unsafe { orrery_mic_level() }
+    }
+
+    pub fn stop_recording_bytes() -> Result<Vec<u8>, String> {
+        let _ = unsafe { orrery_mic_stop() };
+        let path = ACTIVE_WAV_PATH
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .ok_or_else(|| "当前没有正在进行的原生录音".to_string())?;
+        // Small grace period for AVAudioRecorder file header flush
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let bytes = std::fs::read(&path).map_err(|e| format!("读取录音文件失败: {e}"))?;
+        let _ = std::fs::remove_file(&path);
+        if bytes.len() <= 44 {
+            return Err("录音时间过短或未采集到声音，请再说一次".into());
+        }
+        Ok(bytes)
+    }
+
+    pub fn cancel_recording() {
+        unsafe { orrery_mic_cancel() };
+        if let Ok(mut slot) = ACTIVE_WAV_PATH.lock()
+            && let Some(p) = slot.take()
+        {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    pub fn transcribe_file(wav_path: &std::path::Path, locale: &str) -> Result<String, String> {
+        let c_path = CString::new(wav_path.to_string_lossy().as_ref())
+            .map_err(|_| "音频路径包含非法字符".to_string())?;
+        let c_locale = CString::new(locale).unwrap_or_else(|_| CString::new("zh-CN").unwrap());
+        let mut out_buf = vec![0u8; 16384];
+        let mut err_buf = vec![0u8; 512];
+        let rc = unsafe {
+            orrery_speech_transcribe(
+                c_path.as_ptr(),
+                c_locale.as_ptr(),
+                out_buf.as_mut_ptr().cast::<c_char>(),
+                out_buf.len(),
+                err_buf.as_mut_ptr().cast::<c_char>(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr().cast::<c_char>()) }
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            return Err(if msg.is_empty() {
+                format!("macOS 语音识别失败 (code={rc})")
+            } else {
+                msg
+            });
+        }
+        let txt = unsafe { CStr::from_ptr(out_buf.as_ptr().cast::<c_char>()) }
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        Ok(txt)
+    }
+}
+
+pub fn native_mic_auth_status() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        native_macos_voice::mic_auth_status()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
+pub fn native_speech_auth_status() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        native_macos_voice::speech_auth_status()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
+/// Returns true only when a local Whisper model file is already downloaded on disk
+/// so auto-fallback never stalls silently trying to download 140MB+ weights.
+pub fn has_local_whisper_model() -> bool {
+    if let Ok(home) = std::env::var("HOME") {
+        let whisper_cache = PathBuf::from(&home).join(".cache").join("whisper");
+        if let Ok(entries) = std::fs::read_dir(&whisper_cache) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.ends_with(".pt") || name.ends_with(".bin") {
+                    return true;
+                }
+            }
+        }
+        let ggml_dir = PathBuf::from(&home).join(".local").join("share").join("whisper-cpp");
+        if let Ok(entries) = std::fs::read_dir(&ggml_dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.ends_with(".bin") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Fast pre-flight check before starting recording so users immediately get a clear
+/// "不支持/未配置" notice instead of recording into a dead end.
+pub fn check_stt_readiness(cfg: &CompanionVoiceConfig) -> Result<(), String> {
+    let provider = cfg.stt_provider.trim().to_ascii_lowercase();
+    match provider.as_str() {
+        "openai_whisper" => {
+            if cfg.stt_api_key.trim().is_empty() {
+                return Err(
+                    "当前不支持语音输入：未配置云端 Whisper API Key，请先在「伴侣语音设置」填写 Key 或切换为 macOS 原生语音识别"
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+        "local_whisper" => {
+            if cfg.stt_base_url.trim().is_empty()
+                && (find_local_whisper_bin().is_none() || !has_local_whisper_model())
+            {
+                return Err(
+                    "当前不支持本地 Whisper：未检测到已下载的本地语音模型，也未填写本地 Whisper 服务地址。请切换到 macOS 原生语音识别，或在「伴侣语音设置」配置服务地址"
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+        "" | "macos_native" | "web_speech" => {
+            #[cfg(target_os = "macos")]
+            {
+                let speech_st = native_speech_auth_status();
+                // 1 = Denied, 2 = Restricted
+                if (speech_st == 1 || speech_st == 2) && !has_local_whisper_model() {
+                    return Err(
+                        "语音输入未开启：请在「系统设置 → 隐私与安全性 → 语音识别」勾选 Orrery，或在「伴侣语音设置」配置 Whisper 接口"
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err("当前系统暂不支持原生语音识别，请在「伴侣语音设置」配置 Whisper 接口".into())
+            }
+        }
+        other => Err(format!("暂不支持该语音识别引擎: {other}")),
+    }
+}
+
+pub fn start_native_mic_recording() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        native_macos_voice::start_recording().map(|_| ())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("原生麦克风录音仅支持 macOS".into())
+    }
+}
+
+pub fn native_mic_level() -> f32 {
+    #[cfg(target_os = "macos")]
+    {
+        native_macos_voice::live_level()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        -1.0
+    }
+}
+
+pub fn stop_native_mic_wav_bytes() -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        native_macos_voice::stop_recording_bytes()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("原生麦克风录音仅支持 macOS".into())
+    }
+}
+
+pub fn cancel_native_mic_recording() {
+    #[cfg(target_os = "macos")]
+    {
+        native_macos_voice::cancel_recording();
+    }
+}
+
 async fn transcribe_macos_speech(
     audio_bytes: &[u8],
     mime_type: &str,
     locale: &str,
 ) -> Result<String, String> {
-    if !cfg!(target_os = "macos") {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (audio_bytes, mime_type, locale);
         return Err("macOS 原生语音识别仅支持 macOS".into());
     }
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let tmp_dir = std::env::temp_dir();
-    let ext = ext_for_mime(mime_type);
-    let audio_path = tmp_dir.join(format!("orrery-stt-{id}.{ext}"));
-    let swift_path = tmp_dir.join(format!("orrery-stt-{id}.swift"));
+    #[cfg(target_os = "macos")]
+    {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let tmp_dir = std::env::temp_dir();
+        let ext = ext_for_mime(mime_type);
+        let audio_path = tmp_dir.join(format!("orrery-stt-{id}.{ext}"));
+        std::fs::write(&audio_path, audio_bytes)
+            .map_err(|e| format!("写入临时录音文件失败: {e}"))?;
 
-    std::fs::write(&audio_path, audio_bytes).map_err(|e| format!("写入临时录音文件失败: {e}"))?;
+        let path_clone = audio_path.clone();
+        let loc_owned = locale.to_string();
+        let native_res = tokio::task::spawn_blocking(move || {
+            native_macos_voice::transcribe_file(&path_clone, &loc_owned)
+        })
+        .await
+        .map_err(|e| format!("macOS 语音识别线程异常: {e}"))?;
 
-    let swift_src = r#"
-import Foundation
-import Speech
+        let _ = std::fs::remove_file(&audio_path);
 
-let args = CommandLine.arguments
-guard args.count >= 3 else {
-    fputs("missing arguments\n", stderr)
-    exit(2)
-}
-let audioURL = URL(fileURLWithPath: args[1])
-let localeID = args[2]
-
-let semAuth = DispatchSemaphore(value: 0)
-var authStatus: SFSpeechRecognizerAuthorizationStatus = .notDetermined
-SFSpeechRecognizer.requestAuthorization { status in
-    authStatus = status
-    semAuth.signal()
-}
-_ = semAuth.wait(timeout: .now() + 15)
-
-guard authStatus == .authorized else {
-    fputs("请在「系统设置 → 隐私与安全性 → 语音识别」中授予 Orrery 权限\n", stderr)
-    exit(3)
-}
-
-guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeID)) ?? SFSpeechRecognizer(), recognizer.isAvailable else {
-    fputs("macOS 语音识别服务当前不可用\n", stderr)
-    exit(4)
-}
-
-let req = SFSpeechURLRecognitionRequest(url: audioURL)
-req.shouldReportPartialResults = false
-if recognizer.supportsOnDeviceRecognition {
-    req.requiresOnDeviceRecognition = false
-}
-
-let sem = DispatchSemaphore(value: 0)
-var finalText = ""
-var finalErr: String? = nil
-
-let task = recognizer.recognitionTask(with: req) { result, error in
-    if let r = result {
-        finalText = r.bestTranscription.formattedString
-        if r.isFinal {
-            sem.signal()
+        match native_res {
+            Ok(text) => Ok(text),
+            Err(native_err) => {
+                // Only auto-fallback to local whisper CLI when a model is already cached on disk
+                // so we never hang silently trying to download 140MB+ weights.
+                if find_local_whisper_bin().is_some() && has_local_whisper_model() {
+                    if let Ok(whisper_text) =
+                        transcribe_local_whisper_cli(audio_bytes, mime_type, locale).await
+                        && !whisper_text.trim().is_empty()
+                    {
+                        return Ok(whisper_text);
+                    }
+                }
+                Err(format!(
+                    "暂不支持语音转文字（{native_err}）。可在系统设置开启「语音识别/听写」，或在「伴侣语音设置」配置 Whisper 接口"
+                ))
+            }
         }
     }
-    if let e = error {
-        finalErr = e.localizedDescription
-        sem.signal()
-    }
-}
-
-let waited = sem.wait(timeout: .now() + 30)
-task.cancel()
-if waited == .timedOut {
-    fputs("macOS 语音识别超时\n", stderr)
-    exit(5)
-}
-if !finalText.isEmpty {
-    print(finalText)
-    exit(0)
-}
-if let err = finalErr {
-    fputs("\(err)\n", stderr)
-    exit(6)
-}
-print("")
-"#;
-    std::fs::write(&swift_path, swift_src).map_err(|e| format!("写入语音识别脚本失败: {e}"))?;
-
-    let out = Command::new("/usr/bin/swift")
-        .arg(&swift_path)
-        .arg(&audio_path)
-        .arg(locale)
-        .output()
-        .await;
-
-    let _ = std::fs::remove_file(&audio_path);
-    let _ = std::fs::remove_file(&swift_path);
-
-    let out = out.map_err(|e| format!("调用 macOS Speech.framework 失败: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            "macOS 原生语音识别失败（请确认已授予「语音识别」权限）".into()
-        } else {
-            stderr
-        });
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 async fn transcribe_local_whisper_cli(
@@ -1862,9 +2068,14 @@ async fn transcribe_local_whisper_cli(
 
     let short_lang = locale.split(['-', '_']).next().unwrap_or("zh");
     let is_whisper_cpp = bin.ends_with("whisper-cli");
+    // Ensure Homebrew /usr/local/bin + /opt/homebrew/bin are in PATH so `whisper` finds `ffmpeg`
+    // even when Orrery.app is launched from Finder/Spotlight.
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let enriched_path = format!("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{base_path}");
 
     let output = if is_whisper_cpp {
         Command::new(&bin)
+            .env("PATH", &enriched_path)
             .arg("-f")
             .arg(&audio_path)
             .arg("-l")
@@ -1874,6 +2085,7 @@ async fn transcribe_local_whisper_cli(
             .await
     } else {
         Command::new(&bin)
+            .env("PATH", &enriched_path)
             .arg(&audio_path)
             .arg("--language")
             .arg(short_lang)

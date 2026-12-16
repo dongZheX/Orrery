@@ -2,15 +2,19 @@ mod agent;
 mod voice;
 
 use agent::{
-    animate_cursor_overlay, run_agent_turn, update_cursor_overlay_window, AgentContext,
-    ApprovalDecision, ApprovalMap, BrowserPaneRect, CancelHandle, EvalCallbackMap,
+    animate_cursor_overlay_rich, run_agent_turn, update_cursor_overlay_window,
+    update_cursor_overlay_window_rich, AgentContext, ApprovalDecision, ApprovalMap,
+    BrowserPaneRect, CancelHandle, EvalCallbackMap,
 };
 use chrono::Timelike;
 use cr_acp::{
     discover_acp_harnesses, AcpHarnessDescriptor, AcpInitializeInfo, AcpSessionPool,
 };
 use cr_browser::{BrowserController, BrowserPageSnapshot};
-use cr_computer_use::{AxNodeInfo, MacComputerUse, ScreenInfo, WindowInfo};
+use cr_computer_use::{
+    input_tap::UserInputMonitor, safety::InputDecision, AxNodeInfo, DoctorStatus, MacComputerUse,
+    ScreenInfo, WindowInfo,
+};
 use cr_core::{
     default_app_data_dir, default_model_catalog, normalize_daily_hhmm, AgentEvent, AppSettings,
     Artifact, ArtifactKind, ArtifactVersion, CompanionCareConfig, CompanionReminder,
@@ -49,6 +53,7 @@ pub struct AppState {
     pub memory: MemoryStore,
     pub skills: SkillRegistry,
     pub computer_use: MacComputerUse,
+    pub input_monitor: UserInputMonitor,
     pub inbox: SessionInbox,
     pub trajectory: TrajectoryStore,
     pub acp_pool: Arc<AcpSessionPool>,
@@ -597,6 +602,7 @@ fn dispatch_agent_message(
         memory: state.memory.clone(),
         skills: state.skills.clone(),
         computer_use: state.computer_use.clone(),
+        input_monitor: state.input_monitor.clone(),
         inbox: state.inbox.clone(),
         trajectory: state.trajectory.clone(),
         acp_pool: state.acp_pool.clone(),
@@ -2436,6 +2442,205 @@ fn computer_use_accessibility_status(state: State<'_, AppState>) -> bool {
     state.computer_use.is_accessibility_trusted()
 }
 
+#[derive(serde::Serialize)]
+struct DoctorReport {
+    #[serde(flatten)]
+    base: DoctorStatus,
+    microphone: bool,
+    speech_recognition: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reset_services: Vec<String>,
+}
+
+async fn build_doctor_report(
+    state: &State<'_, AppState>,
+    probe_live: bool,
+    reset_services: Vec<String>,
+) -> Result<DoctorReport, String> {
+    let cu = state.computer_use.clone();
+    let monitor = state.input_monitor.clone();
+    let base = tauri::async_runtime::spawn_blocking(move || {
+        if probe_live {
+            let _ = cu.probe_screen_recording_live();
+        }
+        let mut tap_active = monitor.is_active();
+        if !tap_active && cu.is_input_monitoring_granted() {
+            tap_active = monitor.ensure_started();
+        }
+        cu.doctor_status(tap_active)
+    })
+    .await
+    .map_err(err_str)?;
+    let microphone = voice::native_mic_auth_status() == 3;
+    let speech_recognition = voice::native_speech_auth_status() == 3;
+    Ok(DoctorReport {
+        base,
+        microphone,
+        speech_recognition,
+        reset_services,
+    })
+}
+
+#[tauri::command]
+async fn computer_use_doctor(
+    state: State<'_, AppState>,
+    probe_live: Option<bool>,
+) -> Result<DoctorReport, String> {
+    build_doctor_report(&state, probe_live.unwrap_or(false), Vec::new()).await
+}
+
+#[tauri::command]
+async fn computer_use_request_permissions(
+    state: State<'_, AppState>,
+    reset_stale: Option<bool>,
+) -> Result<DoctorReport, String> {
+    let cu = state.computer_use.clone();
+    let reset_all = reset_stale.unwrap_or(false);
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        cu.request_permissions_with_reset(reset_all)
+    })
+    .await
+    .map_err(err_str)?;
+
+    // Also open the exact macOS Privacy pane for the highest-priority missing permission
+    // so the user always lands directly on the toggle even if macOS suppresses a repeat prompt.
+    #[cfg(target_os = "macos")]
+    {
+        if !outcome.accessibility {
+            let _ = open_macos_privacy_pane("accessibility".into());
+        } else if !outcome.screen_recording {
+            let _ = open_macos_privacy_pane("screen_recording".into());
+        } else if !outcome.input_monitoring {
+            let _ = open_macos_privacy_pane("input_monitoring".into());
+        }
+    }
+
+    build_doctor_report(&state, true, outcome.reset_services).await
+}
+
+#[tauri::command]
+fn computer_use_relaunch_app(app: AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            // If running from `<Bundle>.app/Contents/MacOS/<bin>`, relaunch via LaunchServices
+            // (`open -n <Bundle>.app`) so TCC attribution & NSRunningApplication state stay clean.
+            if let Some(bundle_dir) = exe
+                .parent()
+                .and_then(|macos| macos.parent())
+                .and_then(|contents| contents.parent())
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                })
+            {
+                let bundle_str = bundle_dir.to_string_lossy().to_string();
+                if std::process::Command::new("/bin/sh")
+                    .args(["-c", "sleep 0.35; /usr/bin/open -n \"$1\"", "_", &bundle_str])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .is_ok()
+                {
+                    app.exit(0);
+                    return;
+                }
+            }
+        }
+    }
+    app.restart();
+}
+
+#[tauri::command]
+fn open_macos_privacy_pane(pane: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let target = match pane.trim().to_ascii_lowercase().as_str() {
+            "accessibility" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            }
+            "screen_recording" | "screen" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+            }
+            "microphone" | "mic" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            }
+            "speech_recognition" | "speech" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition"
+            }
+            "input_monitoring" | "input" | "listen_event" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+            }
+            _ => "x-apple.systempreferences:com.apple.preference.security?Privacy",
+        };
+        std::process::Command::new("open")
+            .arg(target)
+            .spawn()
+            .map_err(err_str)?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pane;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn set_cursor_overlay_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    overlay_state: String,
+    label: String,
+    x: Option<f64>,
+    y: Option<f64>,
+    mode: Option<String>,
+    visible: bool,
+) -> Result<(), String> {
+    let (cx, cy) = match (x, y) {
+        (Some(px), Some(py)) if px.is_finite() && py.is_finite() => (px, py),
+        _ => state
+            .last_cursor_pos
+            .lock()
+            .ok()
+            .map(|g| *g)
+            .unwrap_or((560.0, 260.0)),
+    };
+    let mode_str = mode.unwrap_or_default();
+    if visible {
+        animate_cursor_overlay_rich(
+            &app,
+            &state.last_cursor_pos,
+            cx,
+            cy,
+            &overlay_state,
+            &label,
+            true,
+            &overlay_state,
+            &mode_str,
+            None,
+            None,
+        )
+        .await;
+    } else {
+        update_cursor_overlay_window_rich(
+            &app,
+            0.0,
+            0.0,
+            "idle",
+            "",
+            false,
+            "idle",
+            &mode_str,
+            None,
+            None,
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn computer_use_ax_tree(
     state: State<'_, AppState>,
@@ -2451,7 +2656,24 @@ async fn computer_use_ax_tree(
 fn computer_use_emergency_stop(app: AppHandle, state: State<'_, AppState>, stop: bool) {
     if stop {
         state.computer_use.trigger_emergency_stop();
-        update_cursor_overlay_window(&app, 0.0, 0.0, "idle", "", false);
+        state.input_monitor.set_agent_busy(false);
+        if let Ok(cancels) = state.active_cancels.lock() {
+            for handle in cancels.values() {
+                handle.cancel();
+            }
+        }
+        update_cursor_overlay_window_rich(
+            &app,
+            520.0,
+            240.0,
+            "error",
+            "已触发紧急停止",
+            false,
+            "error",
+            "",
+            Some("kill-switch"),
+            None,
+        );
     } else {
         state.computer_use.reset_emergency_stop();
     }
@@ -2466,11 +2688,24 @@ async fn test_dual_cursor(
     label: String,
     visible: bool,
 ) -> Result<(), String> {
-    animate_cursor_overlay(&app, &state.last_cursor_pos, x, y, "click", &label, visible).await;
+    animate_cursor_overlay_rich(
+        &app,
+        &state.last_cursor_pos,
+        x,
+        y,
+        "left_click",
+        &label,
+        visible,
+        "working",
+        "dry_run",
+        Some("dry-run"),
+        Some(18),
+    )
+    .await;
     if visible {
         let app_hide = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
             update_cursor_overlay_window(&app_hide, 0.0, 0.0, "idle", "", false);
         });
     }
@@ -3499,6 +3734,9 @@ pub struct AvatarPackManifest {
     pub author: String,
     #[serde(default)]
     pub license: String,
+    /// Optional humanoid auto-rigging profile for static A-pose GLB figurines ("anime" | "chibi")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3514,6 +3752,8 @@ pub struct CustomAvatarDescriptor {
     pub author: String,
     pub license: String,
     pub file_size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3979,6 +4219,11 @@ fn build_folder_avatar_descriptor(
                     } else {
                         default_avatar_camera_zoom()
                     };
+                    let rig_profile = manifest
+                        .rig_profile
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| s == "anime" || s == "chibi");
                     return Some(CustomAvatarDescriptor {
                         id: slug.to_string(),
                         name: display_name,
@@ -3990,6 +4235,7 @@ fn build_folder_avatar_descriptor(
                         author: manifest.author.trim().to_string(),
                         license: manifest.license.trim().to_string(),
                         file_size_bytes: folder_size_bytes(folder, 0),
+                        rig_profile,
                     });
                 }
             }
@@ -4026,6 +4272,7 @@ fn build_folder_avatar_descriptor(
         author: String::new(),
         license: String::new(),
         file_size_bytes: folder_size_bytes(folder, 0),
+        rig_profile: None,
     })
 }
 
@@ -4165,6 +4412,7 @@ pub(crate) fn discover_custom_avatars(
                 author: String::new(),
                 license: String::new(),
                 file_size_bytes,
+                rig_profile: None,
             });
         }
     }
@@ -4318,6 +4566,7 @@ pub(crate) fn import_custom_avatar_into_dir(
                 camera_zoom: default_avatar_camera_zoom(),
                 author: String::new(),
                 license: String::new(),
+                rig_profile: None,
             };
             let manifest_json = serde_json::to_string_pretty(&manifest).map_err(err_str)?;
             std::fs::write(dest_dir.join("avatar.json"), manifest_json).map_err(err_str)?;
@@ -4370,6 +4619,7 @@ pub(crate) fn import_custom_avatar_into_dir(
                     camera_zoom: default_avatar_camera_zoom(),
                     author: String::new(),
                     license: String::new(),
+                    rig_profile: None,
                 };
                 let manifest_json = serde_json::to_string_pretty(&manifest).map_err(err_str)?;
                 std::fs::write(&manifest_path, manifest_json).map_err(err_str)?;
@@ -4606,6 +4856,7 @@ async fn install_preset_3d_avatar(
         camera_zoom: 1.0,
         author: preset.author.clone(),
         license: preset.license.clone(),
+        rig_profile: None,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest).map_err(err_str)?;
     tokio::fs::write(pack_dir.join("avatar.json"), manifest_json)
@@ -8045,6 +8296,70 @@ async fn companion_stt_transcribe(
     voice::transcribe_audio(&http, &audio_base64, &mime_type, &cfg).await
 }
 
+#[tauri::command]
+async fn companion_mic_start(
+    state: State<'_, AppState>,
+    override_config: Option<CompanionVoiceConfig>,
+) -> Result<(), String> {
+    let cfg = match override_config {
+        Some(c) => c,
+        None => {
+            let storage = state.storage.clone();
+            tauri::async_runtime::spawn_blocking(move || storage.load_pet_state())
+                .await
+                .map_err(err_str)?
+                .map_err(err_str)?
+                .care
+                .voice
+        }
+    };
+    voice::check_stt_readiness(&cfg)?;
+    tauri::async_runtime::spawn_blocking(voice::start_native_mic_recording)
+        .await
+        .map_err(err_str)?
+}
+
+#[tauri::command]
+fn companion_mic_level() -> f32 {
+    voice::native_mic_level()
+}
+
+#[tauri::command]
+fn companion_mic_cancel() {
+    voice::cancel_native_mic_recording();
+}
+
+#[tauri::command]
+async fn companion_mic_stop_and_transcribe(
+    state: State<'_, AppState>,
+    override_config: Option<CompanionVoiceConfig>,
+) -> Result<voice::SttTranscribeResult, String> {
+    let wav_bytes = tauri::async_runtime::spawn_blocking(voice::stop_native_mic_wav_bytes)
+        .await
+        .map_err(err_str)??;
+    let audio_base64 = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(&wav_bytes)
+    };
+    let cfg = match override_config {
+        Some(c) => c,
+        None => {
+            let storage = state.storage.clone();
+            tauri::async_runtime::spawn_blocking(move || storage.load_pet_state())
+                .await
+                .map_err(err_str)?
+                .map_err(err_str)?
+                .care
+                .voice
+        }
+    };
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(45))
+        .build()
+        .map_err(err_str)?;
+    voice::transcribe_audio(&http, &audio_base64, "audio/wav", &cfg).await
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn add_companion_reminder(
@@ -8246,6 +8561,7 @@ pub fn run() {
         memory,
         skills,
         computer_use: MacComputerUse::new(),
+        input_monitor: UserInputMonitor::new(),
         inbox: SessionInbox::new(),
         trajectory: TrajectoryStore::new(),
         acp_pool: Arc::new(AcpSessionPool::new()),
@@ -8282,6 +8598,64 @@ pub fn run() {
             let state = app.state::<AppState>();
             let avatars_dir = state.data_dir.join("avatars");
             let _ = seed_bundled_avatars(app.handle(), &avatars_dir);
+
+            // Wire Freefall-style Esc x2 global kill switch & user-input priority takeover callback
+            {
+                let app_cb = app.handle().clone();
+                let cu_cb = state.computer_use.clone();
+                let cancels_cb = state.active_cancels.clone();
+                let last_pos_cb = state.last_cursor_pos.clone();
+                state.input_monitor.set_callback(move |ev| {
+                    if ev.decision == InputDecision::KillAll {
+                        cu_cb.trigger_emergency_stop();
+                    }
+                    if let Ok(cancels) = cancels_cb.lock() {
+                        for handle in cancels.values() {
+                            handle.cancel();
+                        }
+                    }
+                    let (lx, ly) = last_pos_cb
+                        .lock()
+                        .ok()
+                        .map(|g| *g)
+                        .unwrap_or((520.0, 260.0));
+                    let overlay_state = match ev.decision {
+                        InputDecision::KillAll => "error",
+                        InputDecision::Interrupt => "paused",
+                        InputDecision::Ignore => return,
+                    };
+                    let mode_str = ev.mode.to_string();
+                    update_cursor_overlay_window_rich(
+                        &app_cb,
+                        lx,
+                        ly,
+                        overlay_state,
+                        &ev.reason,
+                        true,
+                        overlay_state,
+                        &mode_str,
+                        Some(if ev.decision == InputDecision::KillAll {
+                            "esc-kill"
+                        } else {
+                            "user-takeover"
+                        }),
+                        None,
+                    );
+                    let _ = app_cb.emit(
+                        "computer-use-safety",
+                        serde_json::json!({
+                            "decision": ev.decision,
+                            "reason": ev.reason,
+                            "mode": mode_str,
+                        }),
+                    );
+                    let app_hide = app_cb.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(1900)).await;
+                        update_cursor_overlay_window(&app_hide, 0.0, 0.0, "idle", "", false);
+                    });
+                });
+            }
             if let Ok(pet) = state.storage.load_pet_state()
                 && pet.enabled
                 && let Err(err) = ensure_pet_window(app.handle(), true)
@@ -8373,6 +8747,11 @@ pub fn run() {
             computer_use_info,
             computer_use_capture_window,
             computer_use_accessibility_status,
+            computer_use_doctor,
+            computer_use_request_permissions,
+            computer_use_relaunch_app,
+            open_macos_privacy_pane,
+            set_cursor_overlay_state,
             computer_use_ax_tree,
             computer_use_emergency_stop,
             test_dual_cursor,
@@ -8409,6 +8788,10 @@ pub fn run() {
             companion_voice_capabilities,
             companion_tts_synthesize,
             companion_stt_transcribe,
+            companion_mic_start,
+            companion_mic_level,
+            companion_mic_cancel,
+            companion_mic_stop_and_transcribe,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Orrery desktop application")
@@ -9994,6 +10377,7 @@ mod tests {
             camera_zoom: 1.25,
             author: "Orrery".into(),
             license: "MIT".into(),
+            rig_profile: None,
         };
         std::fs::write(
             sprite_pack_dir.join("avatar.json"),

@@ -4,11 +4,16 @@ use cr_acp::{
     AcpPermissionDecision, AcpPermissionHandler, AcpPromptContent, AcpSessionPool,
 };
 use cr_browser::{browser_tool_definitions, BrowserController, BrowserPageSnapshot};
-use cr_computer_use::{computer_use_tool_definitions, ComputerActionInput, MacComputerUse};
+use cr_computer_use::{
+    computer_use_tool_definitions,
+    input_tap::UserInputMonitor,
+    safety::{evaluate_action_safety, SafetyGateVerdict},
+    ComputerActionInput, MacComputerUse,
+};
 use cr_core::{
     default_model_catalog, normalize_daily_hhmm, AgentEvent, AppSettings, Artifact, ArtifactKind,
-    ChecklistItem, ContentBlock, CoreError, DailyScheduleItem, FileCheckpoint, Message,
-    ProviderKind, Result, Role, Session, SessionMode, ToolDefinition,
+    ChecklistItem, ComputerUseMode, ContentBlock, CoreError, DailyScheduleItem, FileCheckpoint,
+    Message, ProviderKind, Result, Role, Session, SessionMode, ToolDefinition,
 };
 use cr_cowork::{
     compute_unified_diff, cowork_tool_definitions, inspect_command_policy, is_risky_shell_command,
@@ -98,6 +103,7 @@ pub struct AgentContext {
     pub memory: MemoryStore,
     pub skills: SkillRegistry,
     pub computer_use: MacComputerUse,
+    pub input_monitor: UserInputMonitor,
     pub inbox: SessionInbox,
     pub trajectory: TrajectoryStore,
     pub acp_pool: Arc<AcpSessionPool>,
@@ -171,18 +177,22 @@ fn record_pet_work_batch(
     }
 }
 
-pub fn update_cursor_overlay_window(
+pub fn update_cursor_overlay_window_rich(
     app: &AppHandle,
     x: f64,
     y: f64,
     action: &str,
     label: &str,
     visible: bool,
+    state: &str,
+    mode: &str,
+    via: Option<&str>,
+    latency_ms: Option<u64>,
 ) {
     if let Some(win) = app.get_webview_window("cursor-overlay") {
         let _ = win.set_ignore_cursor_events(true);
         if visible {
-            let _ = win.set_position(LogicalPosition::new(x - 8.0, y - 8.0));
+            let _ = win.set_position(LogicalPosition::new(x - 16.0, y - 16.0));
             let _ = win.show();
         } else {
             let _ = win.hide();
@@ -194,14 +204,46 @@ pub fn update_cursor_overlay_window(
                 "y": y,
                 "action": action,
                 "label": label,
-                "visible": visible
+                "visible": visible,
+                "state": state,
+                "mode": mode,
+                "via": via,
+                "latency_ms": latency_ms
             }),
         );
     }
 }
 
-/// Smoothly glides the floating click-through AI cursor along an ease-out trajectory.
-pub async fn animate_cursor_overlay(
+pub fn update_cursor_overlay_window(
+    app: &AppHandle,
+    x: f64,
+    y: f64,
+    action: &str,
+    label: &str,
+    visible: bool,
+) {
+    let state = if !visible {
+        "idle"
+    } else if action == "error" {
+        "error"
+    } else if action == "paused" {
+        "paused"
+    } else if action == "done" {
+        "done"
+    } else if action == "listening" {
+        "listening"
+    } else if action == "thinking" {
+        "thinking"
+    } else {
+        "working"
+    };
+    update_cursor_overlay_window_rich(app, x, y, action, label, visible, state, "", None, None);
+}
+
+/// Smoothly glides the floating click-through AI cursor along an ease-out trajectory
+/// with Freefall 7-state visual status, mode badge, and action latency telemetry.
+#[allow(clippy::too_many_arguments)]
+pub async fn animate_cursor_overlay_rich(
     app: &AppHandle,
     last_pos: &Arc<Mutex<(f64, f64)>>,
     tx: f64,
@@ -209,9 +251,13 @@ pub async fn animate_cursor_overlay(
     action: &str,
     label: &str,
     visible: bool,
+    state: &str,
+    mode: &str,
+    via: Option<&str>,
+    latency_ms: Option<u64>,
 ) {
     if !visible {
-        update_cursor_overlay_window(app, 0.0, 0.0, action, label, false);
+        update_cursor_overlay_window_rich(app, 0.0, 0.0, action, label, false, "idle", mode, via, latency_ms);
         return;
     }
 
@@ -228,23 +274,54 @@ pub async fn animate_cursor_overlay(
             let eased = 1.0 - (1.0 - t).powi(3);
             let cx = sx + (tx - sx) * eased;
             let cy = sy + (ty - sy) * eased;
-            update_cursor_overlay_window(
+            update_cursor_overlay_window_rich(
                 app,
                 cx,
                 cy,
                 if i == steps { action } else { "move" },
                 label,
                 true,
+                state,
+                mode,
+                if i == steps { via } else { None },
+                if i == steps { latency_ms } else { None },
             );
             tokio::time::sleep(std::time::Duration::from_millis(12)).await;
         }
     } else {
-        update_cursor_overlay_window(app, tx, ty, action, label, true);
+        update_cursor_overlay_window_rich(app, tx, ty, action, label, true, state, mode, via, latency_ms);
     }
 
     if let Ok(mut guard) = last_pos.lock() {
         *guard = (tx, ty);
     }
+}
+
+/// Smoothly glides the floating click-through AI cursor along an ease-out trajectory.
+#[allow(dead_code)]
+pub async fn animate_cursor_overlay(
+    app: &AppHandle,
+    last_pos: &Arc<Mutex<(f64, f64)>>,
+    tx: f64,
+    ty: f64,
+    action: &str,
+    label: &str,
+    visible: bool,
+) {
+    animate_cursor_overlay_rich(
+        app,
+        last_pos,
+        tx,
+        ty,
+        action,
+        label,
+        visible,
+        if visible { "working" } else { "idle" },
+        "",
+        None,
+        None,
+    )
+    .await;
 }
 
 fn should_skip_permissions_for_pet(pet: &cr_core::PetState, session_id: &str) -> bool {
@@ -407,7 +484,7 @@ Use tools seamlessly on demand whenever the task calls for action:
 - Local workspace & coding tasks: inspect and edit files or run commands with `workspace_*` tools (and track multi-step work with `update_checklist`).
 - Web research, live web building & browser verification: use `web_search`, `browser_open` (accepts http/https URLs AND local HTML file paths), and `browser_interact` (`inspect`/`snapshot`, `diff_snapshot`, `click`, `fill`, `type`, `press_key`, `wait_for`, `scroll`, `eval`, `screenshot` with optional `annotate: true`, and `batch`). Elements returned by `inspect`/`snapshot` have stable `@e1`, `@e2`... refs (`ref_id`) across Shadow DOM and same-origin iframes. For web terminals (`xterm.js` / OrbitTerm), `contenteditable`, or React/Vue inputs, prefer `type` (with `press_enter: true` to submit) or `press_key` (`Enter`, `Tab`, `Escape`, `Control+c`, etc.). When building or editing web pages/apps, proactively open the live page in the built-in browser and run `browser_interact` (`inspect` + `click`/`fill`/`type` + `screenshot`) to verify visual layout, zero JS errors, and interactive correctness before finishing.
 - Long-term preferences or facts worth remembering across sessions: store with `memory_save`.
-- macOS desktop automation: use `computer_use` with a window-isolated visual-grounding Observe -> Act -> Visual Verify loop (matching official Claude Desktop background computer use). First call `list_windows` to find the target app's `window_id` (even if occluded or on another desktop Space). Then call `screenshot` with `window_id` (or `app_name`) to capture ONLY that window cleanly without being affected by the current desktop view. Pass the same `window_id` (or `app_name`) with window-local 1:1 logical coordinates (0..width, 0..height) on every action (`left_click`, `double_click`, `right_click`, `drag`, `type_text`, `key_press`, `scroll`, `wait`) so input is delivered directly to that window in the background and every post-action verification screenshot stays locked to that window. Omit `window_id`/`app_name` only when full-desktop capture is genuinely required; call `hide_cursor` when done.";
+- macOS desktop automation (Orrery Visual-First Screen Agent): use `computer_use` with native ScreenCaptureKit visual grounding (`list_windows` → `screenshot(window_id)` → `inspect_region` for small controls → Act → Visual Verify). EVERY `screenshot` automatically overlays a 100px 1:1 coordinate ruler grid (`0, 100, 200...`), and `inspect_region` overlays a zoomed 50px ruler ALREADY labeled in window-local coordinates — read exact `(x, y)` coordinates directly off the image rulers instead of guessing or relying on AX trees! Do NOT rely on `find_element` / AX trees for QQ音乐, 如流, 微信, Chrome, Electron, Qt, or Web apps (only use `find_element` optionally for native macOS Finder/Notes/System Settings). Every `left_click`/`double_click`/`right_click` returns a screenshot with a bright red crosshair `⊕` marking the exact clicked pixel — ALWAYS visually inspect the `⊕` position and refine coordinates if off-target. Prefer keyboard shortcuts (`Cmd+L`, `Cmd+T`, `Cmd+F`, `Cmd+Space`) when reliable. Non-AX apps like QQ音乐/如流 cannot accept pure background input on macOS, so Orrery automatically brings them to front during input; call `action: \"send_to_back\"` when done to tuck them back into background. Call `hide_cursor` when finished.";
 
     let ws_info = session
         .workspace_dir
@@ -1377,9 +1454,11 @@ pub async fn run_agent_turn(
 ) -> Result<()> {
     let app = ctx.app.clone();
     let sid = session_id.clone();
+    let input_monitor = ctx.input_monitor.clone();
     let result = run_agent_turn_inner(ctx, session_id, user_text, attachments).await;
-    // Always dismiss the floating virtual cursor when an agent turn ends (success, cancel, or error)
-    // so the overlay can never remain stuck on the user's screen.
+    // Always disarm the user-input safety monitor and dismiss the floating virtual cursor
+    // when an agent turn ends (success, cancel, or error) so nothing stays stuck on screen.
+    input_monitor.set_agent_busy(false);
     update_cursor_overlay_window(&app, 0.0, 0.0, "idle", "", false);
     match result {
         Ok(()) => Ok(()),
@@ -4647,31 +4726,6 @@ async fn execute_tool(
         }
         "computer_use" => {
             let action = parse_json_str(input, "action")?.to_string();
-            if settings.computer_use.require_action_confirmation
-                && is_computer_use_mutating_action(&action)
-            {
-                let allowed = request_approval(
-                    ctx,
-                    session_id,
-                    name,
-                    format!("Computer-Use action: {action}"),
-                    serde_json::to_string_pretty(input).unwrap_or_default(),
-                    None,
-                )
-                .await?;
-                if !allowed {
-                    return Err(cr_core::CoreError::Permission(format!(
-                        "User denied computer_use '{action}' action."
-                    )));
-                }
-            }
-
-            let cu = ctx.computer_use.clone();
-            let x = input.get("x").and_then(|v| v.as_f64());
-            let y = input.get("y").and_then(|v| v.as_f64());
-            let from_x = input.get("from_x").and_then(|v| v.as_f64());
-            let from_y = input.get("from_y").and_then(|v| v.as_f64());
-            let duration_ms = input.get("duration_ms").and_then(|v| v.as_u64());
             let text = input
                 .get("text")
                 .and_then(|v| v.as_str())
@@ -4680,6 +4734,148 @@ async fn execute_tool(
                 .get("key")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let query = input
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let role = input
+                .get("role")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let app_name = input
+                .get("app_name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| {
+                    settings
+                        .computer_use
+                        .target_app
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            let ax_path = input
+                .get("ax_path")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+
+            // Resolve Freefall execution mode with explicit Drive opt-in guard
+            let mut effective_mode = settings.computer_use.execution_mode;
+            let mut mode_downgrade_note: Option<&'static str> = None;
+            if effective_mode == ComputerUseMode::Drive && !settings.computer_use.allow_drive_mode {
+                effective_mode = ComputerUseMode::Background;
+                mode_downgrade_note = Some(
+                    " [Note: Drive mode requires 'allow_drive_mode' opt-in in Settings; executed safely in Background mode.]",
+                );
+            }
+            let mode_str = effective_mode.to_string();
+
+            // Arm native macOS listen-only CGEventTap (Esc x2 kill switch + Drive/Dry-run user takeover)
+            ctx.input_monitor.configure(
+                effective_mode,
+                settings.computer_use.esc_kill_switch,
+                settings.computer_use.user_input_takeover,
+            );
+            if settings.computer_use.esc_kill_switch || settings.computer_use.user_input_takeover {
+                let _ = ctx.input_monitor.ensure_started();
+            }
+            if is_computer_use_mutating_action(&action) {
+                ctx.input_monitor.set_agent_busy(true);
+            }
+
+            // Freefall 3-layer Safety Gate: Hard-Deny -> Always-Confirm -> Safe-Key Fast-Pass
+            let context_hint = format!(
+                "{} {} {}",
+                app_name.as_deref().unwrap_or(""),
+                query.as_deref().unwrap_or(""),
+                ax_path.as_deref().unwrap_or("")
+            );
+            let verdict = evaluate_action_safety(
+                &action,
+                text.as_deref(),
+                key.as_deref(),
+                Some(&context_hint),
+                settings.computer_use.require_action_confirmation,
+            );
+            let mut dry_run_confirm_note: Option<String> = None;
+            match verdict {
+                SafetyGateVerdict::Deny { reason } => {
+                    if settings.computer_use.dual_cursor_overlay {
+                        let (lx, ly) = ctx
+                            .last_cursor_pos
+                            .lock()
+                            .ok()
+                            .map(|g| *g)
+                            .unwrap_or((520.0, 260.0));
+                        update_cursor_overlay_window_rich(
+                            &ctx.app,
+                            lx,
+                            ly,
+                            "error",
+                            &reason,
+                            true,
+                            "error",
+                            &mode_str,
+                            Some("safety-gate"),
+                            None,
+                        );
+                    }
+                    return Err(cr_core::CoreError::Permission(reason));
+                }
+                SafetyGateVerdict::Confirm { reason } => {
+                    if effective_mode == ComputerUseMode::DryRun {
+                        dry_run_confirm_note = Some(format!(
+                            " [Dry-run safety note: live mode would ask confirmation — {reason}]"
+                        ));
+                    } else {
+                        if settings.computer_use.dual_cursor_overlay {
+                            let (lx, ly) = ctx
+                                .last_cursor_pos
+                                .lock()
+                                .ok()
+                                .map(|g| *g)
+                                .unwrap_or((520.0, 260.0));
+                            update_cursor_overlay_window_rich(
+                                &ctx.app,
+                                lx,
+                                ly,
+                                "paused",
+                                &format!("等待确认 · {reason}"),
+                                true,
+                                "paused",
+                                &mode_str,
+                                Some("safety-gate"),
+                                None,
+                            );
+                        }
+                        let allowed = request_approval(
+                            ctx,
+                            session_id,
+                            name,
+                            format!("屏控确认 ({action}): {reason}"),
+                            serde_json::to_string_pretty(input).unwrap_or_default(),
+                            None,
+                        )
+                        .await?;
+                        if !allowed {
+                            return Err(cr_core::CoreError::Permission(format!(
+                                "User denied computer_use '{action}' action ({reason})."
+                            )));
+                        }
+                    }
+                }
+                SafetyGateVerdict::Allow => {}
+            }
+
+            let cu = ctx.computer_use.clone();
+            let x = input.get("x").and_then(|v| v.as_f64());
+            let y = input.get("y").and_then(|v| v.as_f64());
+            let from_x = input.get("from_x").and_then(|v| v.as_f64());
+            let from_y = input.get("from_y").and_then(|v| v.as_f64());
+            let width = input.get("width").and_then(|v| v.as_f64());
+            let height = input.get("height").and_then(|v| v.as_f64());
+            let duration_ms = input.get("duration_ms").and_then(|v| v.as_u64());
             let delta_x = input
                 .get("delta_x")
                 .and_then(|v| v.as_i64())
@@ -4692,19 +4888,18 @@ async fn execute_tool(
                 .get("window_id")
                 .and_then(|v| v.as_u64())
                 .and_then(|v| u32::try_from(v).ok());
-            let app_name = input
-                .get("app_name")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
             let target_pid = input
                 .get("target_pid")
                 .and_then(|v| v.as_i64())
                 .map(|v| v as i32);
-            let ax_path = input
-                .get("ax_path")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let prefer_non_conflicting = settings.computer_use.prefer_non_conflicting_input;
+            let prefer_non_conflicting =
+                settings.computer_use.prefer_non_conflicting_input
+                    || effective_mode == ComputerUseMode::Background;
+            let relative = input
+                .get("relative")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let action_for_telemetry = action.clone();
 
             let res = tokio::task::spawn_blocking(move || {
                 let cu_input = ComputerActionInput {
@@ -4713,9 +4908,13 @@ async fn execute_tool(
                     y,
                     from_x,
                     from_y,
+                    width,
+                    height,
                     duration_ms,
                     text: text.as_deref(),
                     key: key.as_deref(),
+                    query: query.as_deref(),
+                    role: role.as_deref(),
                     delta_x,
                     delta_y,
                     window_id,
@@ -4723,16 +4922,34 @@ async fn execute_tool(
                     target_pid,
                     ax_path: ax_path.as_deref(),
                     prefer_non_conflicting,
+                    relative,
+                    execution_mode: effective_mode,
                 };
                 cu.execute_action(cu_input)
             })
             .await
             .map_err(|e| cr_core::CoreError::Tool(format!("computer_use worker failed: {e}")))??;
 
+            // Emit Freefall-style per-step Six-Clock telemetry to UI HUD
+            let _ = ctx.app.emit(
+                "computer-use-telemetry",
+                json!({
+                    "session_id": session_id,
+                    "action": action_for_telemetry,
+                    "mode": mode_str,
+                    "via": res.via,
+                    "observe_ms": res.timing.observe_ms,
+                    "dispatch_ms": res.timing.dispatch_ms,
+                    "verify_ms": res.timing.verify_ms,
+                    "total_ms": res.timing.total_ms,
+                    "summary": res.message.chars().take(160).collect::<String>(),
+                }),
+            );
+
             if settings.computer_use.dual_cursor_overlay
                 && let Some(cur) = res.cursor
             {
-                animate_cursor_overlay(
+                animate_cursor_overlay_rich(
                     &ctx.app,
                     &ctx.last_cursor_pos,
                     cur.x,
@@ -4740,6 +4957,10 @@ async fn execute_tool(
                     &cur.action,
                     &cur.label,
                     cur.visible,
+                    &cur.state,
+                    &cur.mode,
+                    cur.via.as_deref(),
+                    cur.latency_ms,
                 )
                 .await;
                 emit_event(
@@ -4753,7 +4974,14 @@ async fn execute_tool(
                     },
                 );
             }
-            Ok((res.message, res.screenshot_base64))
+            let mut final_msg = res.message;
+            if let Some(note) = mode_downgrade_note {
+                final_msg.push_str(note);
+            }
+            if let Some(note) = dry_run_confirm_note {
+                final_msg.push_str(&note);
+            }
+            Ok((final_msg, res.screenshot_base64))
         }
         other => Err(cr_core::CoreError::Tool(format!("Unknown tool '{other}'"))),
     }

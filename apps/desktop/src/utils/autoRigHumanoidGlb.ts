@@ -124,11 +124,38 @@ export function autoRigHumanoidGlb(
   const yNeck = yMin + yNeckF * H;
   const yHead = yMin + yHeadF * H;
 
+  // Measure actual lateral arm reach in the arm/hand height band so compact A-poses
+  // (e.g. dresses with ruffled sleeves or tall hats) align bones dead-center through the sleeves & hands
+  let maxArmReachX = 0;
+  for (const { geom: bakedGeom } of bakedEntries) {
+    const pos = bakedGeom.getAttribute("position");
+    for (let i = 0; i < pos.count; i++) {
+      tmpV.fromBufferAttribute(pos, i);
+      const yn = (tmpV.y - yMin) / H;
+      if (yn >= yHipsF - 0.08 && yn <= yShoulderF - 0.06 && tmpV.z > cz - 0.11 * H) {
+        const dx = Math.abs(tmpV.x - cx);
+        if (dx > maxArmReachX) maxArmReachX = dx;
+      }
+    }
+  }
+  const maxArmReachNorm = maxArmReachX / H;
   const shoulderX = (isChibi ? 0.095 : 0.102) * H;
-  const elbowDx = (isChibi ? 0.068 : 0.078) * H;
+  const defaultHandDx = (isChibi ? 0.22 : 0.25) * H;
+  const fittedHandDx =
+    maxArmReachNorm > 0.14
+      ? Math.max(
+          0.055 * H,
+          Math.min(defaultHandDx, maxArmReachX - shoulderX - 0.008 * H)
+        )
+      : defaultHandDx;
+  const elbowDx = fittedHandDx * 0.42;
   const elbowDy = (isChibi ? -0.092 : -0.098) * H;
-  const handDx = (isChibi ? 0.22 : 0.25) * H;
+  const handDx = fittedHandDx;
   const handDy = (isChibi ? -0.24 : -0.26) * H;
+  const hipWallNorm = Math.min(
+    isChibi ? 0.112 : 0.138,
+    maxArmReachNorm > 0.14 ? Math.max(0.108, maxArmReachNorm * 0.65) : 0.138
+  );
 
   // Bone indices:
   // 0: hips, 1: spine, 2: chest, 3: neck, 4: head,
@@ -223,9 +250,7 @@ export function autoRigHumanoidGlb(
       const torsoT = clamp01((yn - yHipsF) / Math.max(0.05, yShoulderF - yHipsF));
       // Wider torso/jacket exclusion at hip/hem, tapering cleanly up to shoulder socket
       const torsoWall =
-        ((isChibi ? 0.112 : 0.138) * (1 - torsoT) +
-          (isChibi ? 0.088 : 0.098) * torsoT) *
-        H;
+        (hipWallNorm * (1 - torsoT) + (isChibi ? 0.088 : 0.098) * torsoT) * H;
 
       if (
         yn >= yHipsF - 0.095 &&
@@ -243,9 +268,9 @@ export function autoRigHumanoidGlb(
         // Keep back hair locks & lower animal tails cleanly out of arm weights
         const depthOk = z > cz - 0.11 * H;
         // Everything well outside torsoWall in the arm/hand height band is strictly sleeve/hand
+        // (extends down to yHipsF - 0.095 to cover fingertips even on tall-hat figurines)
         const clearlyLateral =
-          absDx > torsoWall + 0.022 * H &&
-          yn >= (isChibi ? yHipsF - 0.09 : yHipsF - 0.045);
+          absDx > torsoWall + 0.022 * H && yn >= yHipsF - 0.095;
         if (depthOk && (clearlyLateral || (seg.rawT > 0.0 && seg.dist < armFadeOuter * 1.4))) {
           const wallMask = smoothstep(torsoWall - 0.012 * H, torsoWall + 0.02 * H, absDx);
           const alongMask = clearlyLateral ? 1.0 : smoothstep(0.0, 0.22, seg.rawT);

@@ -33,6 +33,8 @@ import type {
   AcpHarnessDescriptor,
   AcpInitializeInfo,
   AppSettings,
+  ComputerUseDoctorStatus,
+  ComputerUseMode,
   ComputerUseWindowInfo,
   DreamCandidate,
   DreamDiaryEntry,
@@ -267,8 +269,12 @@ export function SettingsModal({
   const [acpCustomArgs, setAcpCustomArgs] = useState("");
   const [acpCustomModel, setAcpCustomModel] = useState("");
 
-  // Accessibility trust status
+  // Accessibility trust & Freefall Permissions Doctor status
   const [axTrusted, setAxTrusted] = useState<boolean | null>(null);
+  const [cuDoctor, setCuDoctor] = useState<ComputerUseDoctorStatus | null>(null);
+  const [cuLoadingDoctor, setCuLoadingDoctor] = useState(false);
+  const [cuPermNotice, setCuPermNotice] = useState<string | null>(null);
+  const cuDoctorPollRef = useRef<number | null>(null);
   const [settingsSkillCategory, setSettingsSkillCategory] =
     useState<SkillCategory>("all");
   const [settingsSkillQuery, setSettingsSkillQuery] = useState("");
@@ -317,15 +323,82 @@ export function SettingsModal({
       .finally(() => setCuLoadingWindows(false));
   }, []);
 
+  const refreshCuDoctor = useCallback((probeLive = false) => {
+    if (!isTauriRuntime()) return;
+    setCuLoadingDoctor(true);
+    api
+      .computerUseDoctor(probeLive)
+      .then((doc) => {
+        setCuDoctor(doc);
+        setAxTrusted(doc.accessibility);
+      })
+      .catch(() => {
+        api
+          .computerUseAccessibilityStatus()
+          .then(setAxTrusted)
+          .catch(() => setAxTrusted(false));
+      })
+      .finally(() => setCuLoadingDoctor(false));
+  }, []);
+
+  const stopCuDoctorPolling = useCallback(() => {
+    if (cuDoctorPollRef.current !== null) {
+      window.clearInterval(cuDoctorPollRef.current);
+      cuDoctorPollRef.current = null;
+    }
+  }, []);
+
+  const startCuDoctorPolling = useCallback(() => {
+    if (!isTauriRuntime()) return;
+    stopCuDoctorPolling();
+    let ticks = 0;
+    cuDoctorPollRef.current = window.setInterval(() => {
+      ticks += 1;
+      if (ticks > 30) {
+        stopCuDoctorPolling();
+        return;
+      }
+      api
+        .computerUseDoctor(false)
+        .then((doc) => {
+          setCuDoctor(doc);
+          setAxTrusted(doc.accessibility);
+          if (doc.accessibility && doc.screen_recording && doc.input_monitoring) {
+            setCuPermNotice(null);
+            stopCuDoctorPolling();
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+  }, [stopCuDoctorPolling]);
+
+  useEffect(() => {
+    return () => stopCuDoctorPolling();
+  }, [stopCuDoctorPolling]);
+
   useEffect(() => {
     if (tab === "computer_use" && isTauriRuntime()) {
-      api
-        .computerUseAccessibilityStatus()
-        .then(setAxTrusted)
-        .catch(() => setAxTrusted(false));
+      refreshCuDoctor();
       refreshCuWindows();
+    } else {
+      stopCuDoctorPolling();
     }
-  }, [tab, refreshCuWindows]);
+  }, [tab, refreshCuDoctor, refreshCuWindows, stopCuDoctorPolling]);
+
+  // Auto-refresh permissions when switching back from macOS System Settings
+  useEffect(() => {
+    if (tab !== "computer_use" || !isTauriRuntime()) return;
+    const onResume = () => {
+      if (document.visibilityState === "hidden") return;
+      refreshCuDoctor(true);
+    };
+    window.addEventListener("focus", onResume);
+    document.addEventListener("visibilitychange", onResume);
+    return () => {
+      window.removeEventListener("focus", onResume);
+      document.removeEventListener("visibilitychange", onResume);
+    };
+  }, [tab, refreshCuDoctor]);
 
   const refreshAcpHarnesses = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -1508,88 +1581,432 @@ export function SettingsModal({
             )}
 
             {tab === "computer_use" && (
-              <div className="space-y-3">
+              <div className="space-y-3.5">
                 <p className="text-[var(--text-secondary)] leading-relaxed">
-                  对标官方 Claude Desktop 的 <strong>独立窗口视觉操控（Observe → Act → Visual Verify）</strong>：基于 macOS 原生{" "}
-                  <code className="font-code text-[11px]">CGWindowID</code>{" "}
-                  独立截取目标应用窗口画面（不受当前桌面视图、窗口遮挡或其他桌面空间影响），并通过按窗口与进程定向投递的{" "}
-                  <code className="font-code text-[11px]">CGEventPostToPid</code>{" "}
-                  在后台完成无焦点抢占、零冲突人机协作。
+                  <strong>Orrery Freefall 语音屏控引擎</strong>：基于 macOS 原生{" "}
+                  <code className="font-code text-[11px]">AXUIElement</code> 语义定位 +{" "}
+                  <code className="font-code text-[11px]">CGWindowID</code> 独立视窗视觉接地，支持{" "}
+                  <strong>预演（Dry-run）/ 后台（Background）/ 接管（Drive）</strong> 三档操控模式、全局{" "}
+                  <code className="font-code text-[11px]">Esc × 2</code> 急停与 3 层安全门禁。
                 </p>
-                {axTrusted !== null && (
-                  <div
-                    className={`p-2.5 rounded-lg border text-xs ${
-                      axTrusted
-                        ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-400"
-                        : "bg-amber-500/10 border-amber-500/30 text-amber-800 dark:text-amber-300"
-                    }`}
-                  >
-                    macOS 辅助功能权限：
-                    <strong>
-                      {axTrusted
-                        ? "已授权（后台窗口定向输入已就绪，请同时确保已开启「屏幕录制」权限）"
-                        : "未授权 — 请前往「系统设置 › 隐私与安全性 › 辅助功能 / 屏幕录制」中开启"}
-                    </strong>
+
+                {/* Freefall Three-Mode Execution Switcher */}
+                <div className="space-y-1.5">
+                  <div className="text-xs font-medium text-[var(--text-primary)]">
+                    操控执行模式（也可在桌宠语音条中随时一键切换）
                   </div>
-                )}
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={draft.computer_use.dual_cursor_overlay}
-                    onChange={(e) =>
-                      setDraft({
-                        ...draft,
-                        computer_use: {
-                          ...draft.computer_use,
-                          dual_cursor_overlay: e.target.checked,
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        {
+                          id: "dry_run" as ComputerUseMode,
+                          title: "预演 Dry-run",
+                          badge: "零点击",
+                          desc: "仅规划并飞出AI光标指示目标，绝不发送真实键鼠事件",
+                          accent: "border-amber-500/60 bg-amber-500/10",
                         },
-                      })
-                    }
-                    className="accent-[#D97757]"
-                  />
-                  <span>操控前台可见窗口时显示独立的第二 AI 光标浮层（结束后自动收起）</span>
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={draft.computer_use.prefer_non_conflicting_input}
-                    onChange={(e) =>
-                      setDraft({
-                        ...draft,
-                        computer_use: {
-                          ...draft.computer_use,
-                          prefer_non_conflicting_input: e.target.checked,
+                        {
+                          id: "background" as ComputerUseMode,
+                          title: "后台 Background",
+                          badge: "推荐",
+                          desc: "优先 AXPress / 进程定向投递，不抢鼠标与前台焦点",
+                          accent: "border-sky-500/60 bg-sky-500/10",
                         },
-                      })
-                    }
-                    className="accent-[#D97757]"
-                  />
-                  <span>
-                    优先使用后台定向窗口输入（CGEventPostToPid + CGWindowID，不抢占用户鼠标与桌面焦点）
-                  </span>
-                </label>
+                        {
+                          id: "drive" as ComputerUseMode,
+                          title: "接管 Drive",
+                          badge: "需授权",
+                          desc: "使用真实键鼠操作；你一动鼠标或按键立即自动让权",
+                          accent: "border-[#D97757]/70 bg-[#D97757]/10",
+                        },
+                      ] as const
+                    ).map((m) => {
+                      const active =
+                        (draft.computer_use.execution_mode ?? "background") ===
+                        m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() =>
+                            setDraft({
+                              ...draft,
+                              computer_use: {
+                                ...draft.computer_use,
+                                execution_mode: m.id,
+                                prefer_non_conflicting_input:
+                                  m.id !== "drive"
+                                    ? true
+                                    : draft.computer_use.prefer_non_conflicting_input,
+                              },
+                            })
+                          }
+                          className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                            active
+                              ? `${m.accent} ring-1 ring-inset ring-current/20`
+                              : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)]"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1 mb-1">
+                            <span className="text-xs font-semibold text-[var(--text-primary)]">
+                              {m.title}
+                            </span>
+                            <span className="px-1.5 py-0.2 rounded-full text-[9.5px] bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                              {m.badge}
+                            </span>
+                          </div>
+                          <p className="text-[10.5px] leading-snug text-[var(--text-muted)]">
+                            {m.desc}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Freefall Permissions Doctor */}
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
+                      <ShieldCheck className="w-3.5 h-3.5 text-[#D97757]" />
+                      <span>macOS 权限诊断（Freefall Doctor）</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {isTauriRuntime() &&
+                        cuDoctor &&
+                        (!cuDoctor.accessibility ||
+                          !cuDoctor.screen_recording ||
+                          !cuDoctor.input_monitoring) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCuLoadingDoctor(true);
+                              api
+                                .computerUseRequestPermissions(false)
+                                .then((doc) => {
+                                  setCuDoctor(doc);
+                                  setAxTrusted(doc.accessibility);
+                                  const resetMsg =
+                                    doc.reset_services &&
+                                    doc.reset_services.length > 0
+                                      ? `已清理失效旧记录（${doc.reset_services.join("、")}）并打开系统设置，勾选 Orrery 后将自动刷新状态。`
+                                      : "已触发系统授权并打开对应设置面板，勾选 Orrery 后将自动刷新状态。";
+                                  setCuPermNotice(resetMsg);
+                                  startCuDoctorPolling();
+                                })
+                                .catch(() => {})
+                                .finally(() => setCuLoadingDoctor(false));
+                            }}
+                            disabled={cuLoadingDoctor}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#D97757] text-white hover:bg-[#c56747] text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                          >
+                            <span>一键申请权限</span>
+                          </button>
+                        )}
+                      {isTauriRuntime() &&
+                        cuDoctor &&
+                        cuDoctor.adhoc_signed &&
+                        (!cuDoctor.screen_recording || !cuDoctor.input_monitoring) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCuLoadingDoctor(true);
+                              api
+                                .computerUseRequestPermissions(true)
+                                .then((doc) => {
+                                  setCuDoctor(doc);
+                                  setAxTrusted(doc.accessibility);
+                                  setCuPermNotice(
+                                    "已重置所有未生效权限的旧签名缓存并打开系统设置，请重新勾选 Orrery（录屏勾选后点「重启生效」）。"
+                                  );
+                                  startCuDoctorPolling();
+                                })
+                                .catch(() => {})
+                                .finally(() => setCuLoadingDoctor(false));
+                            }}
+                            disabled={cuLoadingDoctor}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                            title="清理所有未生效权限中残留的旧 ad-hoc CDHash 记录并重新申请"
+                          >
+                            <span>重置旧授权</span>
+                          </button>
+                        )}
+                      {isTauriRuntime() &&
+                        cuDoctor &&
+                        !cuDoctor.screen_recording && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              api.computerUseRelaunchApp().catch(() => {})
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 text-white hover:bg-emerald-700 text-[11px] font-medium cursor-pointer"
+                            title="已在系统设置勾选录屏？macOS 需要重启进程才能刷新权限状态"
+                          >
+                            <span>重启生效</span>
+                          </button>
+                        )}
+                      <button
+                        type="button"
+                        onClick={() => refreshCuDoctor(true)}
+                        disabled={cuLoadingDoctor}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[11px] cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${cuLoadingDoctor ? "animate-spin" : ""}`}
+                        />
+                        <span>重新检测</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {(
+                      [
+                        {
+                          pane: "screen_recording" as const,
+                          label: "屏幕录制",
+                          ok: cuDoctor ? cuDoctor.screen_recording : null,
+                          why: "截取目标窗口画面",
+                        },
+                        {
+                          pane: "accessibility" as const,
+                          label: "辅助功能",
+                          ok: cuDoctor ? cuDoctor.accessibility : axTrusted,
+                          why: "AX语义定位与后台点击",
+                        },
+                        {
+                          pane: "input_monitoring" as const,
+                          label: "输入监控",
+                          ok: cuDoctor ? cuDoctor.input_monitoring : null,
+                          why: "全局 Esc×2 与手动让权",
+                        },
+                        {
+                          pane: "microphone" as const,
+                          label: "麦克风",
+                          ok:
+                            cuDoctor && typeof cuDoctor.microphone === "boolean"
+                              ? cuDoctor.microphone
+                              : null,
+                          why: "语音指令（说即点）",
+                        },
+                      ] as const
+                    ).map((item) => (
+                      <div
+                        key={item.pane}
+                        className="p-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] flex flex-col justify-between gap-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[11px] font-medium text-[var(--text-primary)]">
+                            {item.label}
+                          </span>
+                          {item.ok === true ? (
+                            <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">
+                              <CheckCircle2 className="w-3 h-3" />
+                              已就绪
+                            </span>
+                          ) : item.ok === false ? (
+                            <span className="inline-flex items-center gap-0.5 text-[10px] text-amber-600 dark:text-amber-400 font-medium">
+                              <AlertCircle className="w-3 h-3" />
+                              未开启
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-[var(--text-muted)]">
+                              待检测
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[10px] text-[var(--text-muted)] truncate">
+                            {item.why}
+                          </span>
+                          {isTauriRuntime() && item.ok === false && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                api.openMacosPrivacyPane(item.pane).catch(() => {});
+                                startCuDoctorPolling();
+                              }}
+                              className="inline-flex items-center gap-0.5 text-[10px] text-[#D97757] hover:underline shrink-0 cursor-pointer"
+                            >
+                              <span>去开启</span>
+                              <ArrowUpRight className="w-2.5 h-2.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  {cuPermNotice && (
+                    <div className="text-[11px] text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg px-2.5 py-1.5">
+                      {cuPermNotice}
+                    </div>
+                  )}
+                  {cuDoctor && cuDoctor.hints.length > 0 && (
+                    <div className="text-[11px] text-amber-700 dark:text-amber-300 space-y-0.5 pt-0.5">
+                      {cuDoctor.hints.map((h, i) => (
+                        <div key={i}>• {h}</div>
+                      ))}
+                      <div className="text-[10.5px] text-[var(--text-muted)] pt-0.5">
+                        提示：
+                        {cuDoctor.adhoc_signed
+                          ? "当前为临时 ad-hoc 签名，仅关掉再打开开关无法更新旧哈希；请使用上方「一键申请权限」自动清理旧记录，或运行 ./scripts/setup-dev-cert.sh 配置固定本地签名证书以永久保留授权。"
+                          : "若更新版本后某项权限仍显示未开启，请点上方「一键申请权限」或在列表移除(-) Orrery 后重新勾选。"}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Safety Gate & Drive Opt-In Controls */}
+                <div className="space-y-2 text-xs">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.computer_use.allow_drive_mode)}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          computer_use: {
+                            ...draft.computer_use,
+                            allow_drive_mode: e.target.checked,
+                          },
+                        })
+                      }
+                      className="accent-[#D97757]"
+                    />
+                    <span>
+                      允许 <strong>接管（Drive）实操模式</strong>（未勾选时切到 Drive 也会自动降级为后台安全执行）
+                    </span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={draft.computer_use.esc_kill_switch ?? true}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          computer_use: {
+                            ...draft.computer_use,
+                            esc_kill_switch: e.target.checked,
+                          },
+                        })
+                      }
+                      className="accent-[#D97757]"
+                    />
+                    <span>
+                      开启全局 <code className="font-code text-[11px]">Esc × 2</code> 急停开关（1 秒内连按两次 Esc 立即终止所有模式下的屏控操作）
+                    </span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={draft.computer_use.user_input_takeover ?? true}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          computer_use: {
+                            ...draft.computer_use,
+                            user_input_takeover: e.target.checked,
+                          },
+                        })
+                      }
+                      className="accent-[#D97757]"
+                    />
+                    <span>
+                      用户优先让权（接管/预演模式下检测到真实鼠标移动或按键立即暂停并移交控制权）
+                    </span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={draft.computer_use.dual_cursor_overlay}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          computer_use: {
+                            ...draft.computer_use,
+                            dual_cursor_overlay: e.target.checked,
+                          },
+                        })
+                      }
+                      className="accent-[#D97757]"
+                    />
+                    <span>显示 7 态悬浮 AI 光标浮层（倾听光环 / 思考脉冲 / 点击波纹 / 延迟遥测）</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={draft.computer_use.prefer_non_conflicting_input}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          computer_use: {
+                            ...draft.computer_use,
+                            prefer_non_conflicting_input: e.target.checked,
+                          },
+                        })
+                      }
+                      className="accent-[#D97757]"
+                    />
+                    <span>
+                      优先使用后台定向窗口输入（AXPress + CGEventPostToPid，不抢占用户鼠标与桌面焦点）
+                    </span>
+                  </label>
+                </div>
                 <div className="pt-1 flex flex-wrap gap-2">
                   <button
                     type="button"
                     onClick={() => {
                       if (!isTauriRuntime()) {
-                        setCursorNotice("独立双光标浮层预览仅在 macOS 桌面端运行时可用。");
+                        setCursorNotice("独立 7 态光标浮层预览仅在 macOS 桌面端运行时可用。");
                         return;
                       }
-                      setCursorNotice("已触发虚拟 AI 双光标滑行预览（1.2 秒后自动隐藏）。");
-                      api.testDualCursor(620, 340, "双光标滑行预览", true).catch((e) =>
+                      setCursorNotice("已触发预演光标滑行预览（1.6 秒后自动隐藏）。");
+                      api.testDualCursor(620, 340, "预演 · 点击目标", true).catch((e) =>
                         setCursorNotice(`触发预览失败：${String(e)}`)
                       );
                     }}
-                    className="px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                    className="px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] cursor-pointer text-xs"
                   >
-                    预览动画双光标
+                    预览预演光标
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!isTauriRuntime()) {
+                        setCursorNotice("仅在 macOS 桌面端运行时可用。");
+                        return;
+                      }
+                      setCursorNotice("已展示语音倾听光环态（2 秒后自动隐藏）。");
+                      api
+                        .setCursorOverlayState({
+                          overlayState: "listening",
+                          label: "正在倾听指令…",
+                          x: 620,
+                          y: 300,
+                          mode: draft.computer_use.execution_mode ?? "background",
+                          visible: true,
+                        })
+                        .then(() => {
+                          window.setTimeout(() => {
+                            api
+                              .setCursorOverlayState({
+                                overlayState: "idle",
+                                label: "",
+                                visible: false,
+                              })
+                              .catch(() => {});
+                          }, 2000);
+                        })
+                        .catch((e) => setCursorNotice(`预览失败：${String(e)}`));
+                    }}
+                    className="px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] cursor-pointer text-xs"
+                  >
+                    预览倾听光环
                   </button>
                   <button
                     type="button"
                     onClick={refreshCuWindows}
                     disabled={cuLoadingWindows}
-                    className="px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
+                    className="px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50 text-xs"
                   >
                     {cuLoadingWindows ? "扫描窗口中..." : `刷新本机窗口 (${cuWindows.length})`}
                   </button>
@@ -2423,7 +2840,7 @@ export function SettingsModal({
                       className="accent-[#D97757]"
                     />
                     <span>
-                      Co-work 修改本地文件或执行高危命令前，弹出 Diff / 审批确认卡片
+                      Co-work 修改文件或执行常规 Bash 命令前弹窗确认（关闭即默认 --dangerously-skip-permissions 免审，但 rm -rf / sudo / mkfs / git push --force 等高危毁坏命令仍受 Sentinel 安全护栏保护）
                     </span>
                   </label>
                   <label className="flex items-center gap-2 cursor-pointer">

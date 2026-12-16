@@ -197,12 +197,47 @@ impl Default for WebDavSyncConfig {
     }
 }
 
+/// Freefall-inspired macOS computer-use execution mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerUseMode {
+    /// Plans and animates the AI companion cursor to the target, posts ZERO OS input events.
+    DryRun,
+    /// Acts silently inside the target app via Accessibility (AXPress/AXValue) and
+    /// PID-targeted events so the user's pointer stays untouched and other apps stay in front.
+    #[default]
+    Background,
+    /// Uses real HID mouse & keyboard input like a human (requires explicit `allow_drive_mode`
+    /// opt-in; user mouse/keyboard input immediately pauses and hands back control).
+    Drive,
+}
+
+impl std::fmt::Display for ComputerUseMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ComputerUseMode::DryRun => write!(f, "dry_run"),
+            ComputerUseMode::Background => write!(f, "background"),
+            ComputerUseMode::Drive => write!(f, "drive"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputerUseConfig {
     pub dual_cursor_overlay: bool,
     pub prefer_non_conflicting_input: bool,
     pub require_action_confirmation: bool,
     pub max_steps_per_turn: u32,
+    #[serde(default)]
+    pub execution_mode: ComputerUseMode,
+    #[serde(default)]
+    pub allow_drive_mode: bool,
+    #[serde(default = "default_true")]
+    pub esc_kill_switch: bool,
+    #[serde(default = "default_true")]
+    pub user_input_takeover: bool,
+    #[serde(default)]
+    pub target_app: Option<String>,
 }
 
 impl Default for ComputerUseConfig {
@@ -212,6 +247,11 @@ impl Default for ComputerUseConfig {
             prefer_non_conflicting_input: true,
             require_action_confirmation: false,
             max_steps_per_turn: 25,
+            execution_mode: ComputerUseMode::Background,
+            allow_drive_mode: false,
+            esc_kill_switch: true,
+            user_input_takeover: true,
+            target_app: None,
         }
     }
 }
@@ -327,7 +367,7 @@ pub struct AppSettings {
     pub webdav: WebDavSyncConfig,
     pub computer_use: ComputerUseConfig,
     pub system_prompt_extra: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub cowork_require_approval: bool,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
@@ -383,7 +423,7 @@ impl Default for AppSettings {
             webdav: WebDavSyncConfig::default(),
             computer_use: ComputerUseConfig::default(),
             system_prompt_extra: String::new(),
-            cowork_require_approval: true,
+            cowork_require_approval: false,
             mcp_servers: Vec::new(),
             acp_harnesses: Vec::new(),
             writing_style: "normal".into(),
@@ -2405,7 +2445,7 @@ mod tests {
         });
         let legacy: AppSettings = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(legacy.default_provider, ProviderKind::OpenAI);
-        assert!(legacy.cowork_require_approval);
+        assert!(!legacy.cowork_require_approval);
         assert!(legacy.mcp_servers.is_empty());
         assert_eq!(legacy.writing_style, "normal");
         assert!(legacy.web_search_enabled);

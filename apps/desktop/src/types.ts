@@ -110,11 +110,62 @@ export interface WebDavSyncConfig {
   auto_sync_interval_secs: number;
 }
 
+export type ComputerUseMode = "dry_run" | "background" | "drive";
+
+export type CursorOverlayVisualState =
+  | "idle"
+  | "listening"
+  | "thinking"
+  | "working"
+  | "paused"
+  | "error"
+  | "done";
+
 export interface ComputerUseConfig {
   dual_cursor_overlay: boolean;
   prefer_non_conflicting_input: boolean;
   require_action_confirmation: boolean;
   max_steps_per_turn: number;
+  execution_mode?: ComputerUseMode;
+  allow_drive_mode?: boolean;
+  esc_kill_switch?: boolean;
+  user_input_takeover?: boolean;
+  target_app?: string | null;
+}
+
+export interface ComputerUseDoctorStatus {
+  accessibility: boolean;
+  screen_recording: boolean;
+  input_monitoring: boolean;
+  microphone?: boolean;
+  speech_recognition?: boolean;
+  event_tap_active: boolean;
+  screen: ComputerUseScreenInfo;
+  window_count: number;
+  hints: string[];
+  adhoc_signed?: boolean;
+  is_app_bundle?: boolean;
+  bundle_id?: string;
+  app_path?: string;
+  reset_services?: string[];
+}
+
+export interface ComputerUseTelemetryEvent {
+  session_id: string;
+  action: string;
+  mode: ComputerUseMode | string;
+  via: string;
+  observe_ms: number;
+  dispatch_ms: number;
+  verify_ms: number;
+  total_ms: number;
+  summary: string;
+}
+
+export interface ComputerUseSafetyEvent {
+  decision: "ignore" | "interrupt" | "kill_all";
+  reason: string;
+  mode: string;
 }
 
 export interface ComputerUseScreenInfo {
@@ -936,6 +987,7 @@ export interface CustomAvatarDescriptor {
   author: string;
   license: string;
   file_size_bytes: number;
+  rig_profile?: "anime" | "chibi" | null;
 }
 
 export interface Preset3DAvatar {

@@ -18,6 +18,9 @@ ICON_SRC="$ROOT_DIR/apps/desktop/src-tauri/icons/icon.icns"
 
 echo "[build-standalone] Packaging $APP_BUNDLE..."
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+# Remove existing binary (and any stale tauri-bundle binary name) before copying so Apple Silicon
+# AMFI/vnode code-signing cache is never corrupted by in-place truncation of an already-mapped Mach-O binary.
+rm -f "$APP_BUNDLE/Contents/MacOS/Orrery" "$APP_BUNDLE/Contents/MacOS/claude-rust-desktop"
 cp -f "$BIN_SRC" "$APP_BUNDLE/Contents/MacOS/Orrery"
 chmod +x "$APP_BUNDLE/Contents/MacOS/Orrery"
 if [[ -f "$ICON_SRC" ]]; then
@@ -62,12 +65,41 @@ cat <<'PLIST' > "$APP_BUNDLE/Contents/Info.plist"
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Orrery 需要访问麦克风以支持语音对话与 Freefall 语音屏控指令。</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Orrery 需要使用 macOS 语音识别将您的语音指令实时转为文字。</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Orrery 仅在您发起桌面操控任务时使用系统事件辅助激活目标窗口。</string>
 </dict>
 </plist>
 PLIST
 
-# Ad-hoc sign so macOS treats Orrery.app cleanly & register with LaunchServices + Spotlight/Alfred
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+# Sign cleanly: prefer explicit ORRERY_SIGN_IDENTITY, then persistent local "Orrery Local Dev" cert
+# (keeps macOS Screen Recording / Accessibility TCC grants across rebuilds!), else ad-hoc "-".
+SIGN_ID="${ORRERY_SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_ID" ]]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Orrery Local Dev"'; then
+    SIGN_ID="Orrery Local Dev"
+  else
+    SIGN_ID="-"
+  fi
+fi
+echo "[build-standalone] Signing $APP_BUNDLE with identity: $SIGN_ID"
+if ! codesign --force --deep --sign "$SIGN_ID" "$APP_BUNDLE"; then
+  if [[ "$SIGN_ID" != "-" ]]; then
+    echo "[build-standalone] WARNING: Signing with '$SIGN_ID' failed; falling back to ad-hoc (-)." >&2
+    SIGN_ID="-"
+    codesign --force --deep --sign - "$APP_BUNDLE" || true
+  fi
+fi
+if [[ "$SIGN_ID" == "-" ]]; then
+  echo "[build-standalone] WARNING: Signed with ad-hoc (-). Its CDHash changes on every build, so existing macOS Accessibility/Screen Recording toggles may stop matching!" >&2
+  echo "[build-standalone]   Tip: Run ./scripts/setup-dev-cert.sh once to create a persistent 'Orrery Local Dev' cert." >&2
+fi
+if [[ -d "$ROOT_DIR/target/release/bundle/macos/Orrery.app" ]]; then
+  echo "[build-standalone] NOTE: Duplicate bundle found at $ROOT_DIR/target/release/bundle/macos/Orrery.app (same bundle ID com.orrery.desktop); remove it if macOS Privacy Settings picks the wrong copy." >&2
+fi
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_BUNDLE" >/dev/null 2>&1 || true
 mdimport "$APP_BUNDLE" >/dev/null 2>&1 || true
 
