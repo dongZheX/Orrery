@@ -1,0 +1,2460 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" type="image/png" href="assets/orrery-logo.png" />
+  <title>Orrery — Multi-Model Native AI Workstation &amp; Eternal 3D Desktop Companion</title>
+  <meta
+    name="description"
+    content="Interactive 3D showcase for Orrery: native Rust + Tauri v2 macOS workstation supporting Claude, OpenAI, Qwen, DeepSeek, Gemini &amp; local models, paired with an eternal 3D VRM/GLB desktop companion, Auto-Dreaming memory, and open RFC 4918 WebDAV sync."
+  />
+  <style>
+    :root {
+      --bg-0: #060609;
+      --bg-1: #0b0c12;
+      --bg-2: #12141d;
+      --bg-3: #191c27;
+      --ink-0: #f6f4f0;
+      --ink-1: #a7a9b6;
+      --ink-2: #6b6f80;
+      --rim: rgba(255, 255, 255, 0.085);
+      --rim-top: rgba(255, 255, 255, 0.17);
+      --rim-strong: rgba(255, 255, 255, 0.24);
+      --terra: #d97757;
+      --terra-bright: #f2a07b;
+      --terra-soft: rgba(217, 119, 87, 0.16);
+      --rose: #e879a0;
+      --rose-soft: rgba(232, 121, 160, 0.15);
+      --emerald: #34d399;
+      --emerald-soft: rgba(52, 211, 153, 0.14);
+      --cobalt: #60a5fa;
+      --cobalt-soft: rgba(96, 165, 250, 0.14);
+      --amber: #f59e0b;
+      --crimson: #fb7185;
+      --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+      --font-serif: 'New York', 'Iowan Old Style', 'Songti SC', 'Noto Serif SC', Georgia, serif;
+      --font-mono: 'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+      --r-xl: 26px;
+      --r-lg: 18px;
+      --r-md: 12px;
+      --r-pill: 999px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html {
+      scroll-behavior: smooth;
+      background: var(--bg-0);
+      color: var(--ink-0);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      overflow-x: clip;
+    }
+
+    body {
+      background:
+        radial-gradient(1250px 640px at 50% -160px, rgba(217, 119, 87, 0.11), transparent 62%),
+        radial-gradient(880px 540px at 84% 12%, rgba(232, 121, 160, 0.08), transparent 60%),
+        radial-gradient(760px 480px at 12% 28%, rgba(96, 165, 250, 0.06), transparent 60%),
+        var(--bg-0);
+      color: var(--ink-0);
+      line-height: 1.56;
+      overflow-x: clip;
+    }
+
+    a { color: inherit; text-decoration: none; }
+    button { font-family: inherit; cursor: pointer; }
+    code, pre { font-family: var(--font-mono); }
+
+    html[data-lang='zh'] .en-only { display: none !important; }
+    html[data-lang='en'] .zh-only { display: none !important; }
+
+    /* =========================================================================
+     * Top Floating Observatory Navigation
+     * ========================================================================= */
+    .nav {
+      position: sticky;
+      top: 0;
+      z-index: 60;
+      background: rgba(6, 6, 9, 0.74);
+      backdrop-filter: blur(22px) saturate(140%);
+      -webkit-backdrop-filter: blur(22px) saturate(140%);
+      border-bottom: 1px solid var(--rim);
+    }
+
+    .nav-inner {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 0 24px;
+      height: 60px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 16.5px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-gem {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid var(--rim-top);
+      box-shadow: 0 0 22px rgba(217, 119, 87, 0.28);
+      flex-shrink: 0;
+    }
+
+    .brand-gem img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .ver-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--terra-bright);
+      padding: 2px 9px;
+      border-radius: var(--r-pill);
+      background: var(--terra-soft);
+      border: 1px solid rgba(217, 119, 87, 0.34);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 26px;
+      font-size: 13.5px;
+      color: var(--ink-1);
+    }
+
+    .nav-links a:hover { color: var(--ink-0); }
+
+    .nav-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .lang-pill {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: var(--r-pill);
+      background: rgba(255, 255, 255, 0.045);
+      border: 1px solid var(--rim);
+    }
+
+    .lang-btn {
+      border: none;
+      background: transparent;
+      color: var(--ink-2);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: var(--r-pill);
+      white-space: nowrap;
+      transition: all 0.16s ease;
+    }
+
+    .lang-btn.active {
+      background: var(--ink-0);
+      color: #08080c;
+    }
+
+    .nav-cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 14px;
+      border-radius: var(--r-pill);
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid var(--rim-top);
+      color: var(--ink-0);
+      font-size: 13px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background 0.15s ease;
+    }
+
+    .nav-cta:hover { background: rgba(255, 255, 255, 0.15); }
+
+    .wrap {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    section[id] { scroll-margin-top: 76px; }
+
+    /* =========================================================================
+     * 1. HERO — Monumental 3D Interactive Celestial Orrery Stage
+     * ========================================================================= */
+    .hero {
+      padding: 36px 0 24px;
+    }
+
+    .hero-top {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 32px;
+      align-items: end;
+      margin-bottom: 24px;
+    }
+
+    .hero-top > * { min-width: 0; }
+
+    .hero-kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-1);
+      letter-spacing: 0.04em;
+      margin-bottom: 14px;
+    }
+
+    .kicker-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--terra);
+      box-shadow: 0 0 12px var(--terra);
+    }
+
+    .hero h1 {
+      font-size: clamp(32px, 4.1vw, 54px);
+      font-weight: 600;
+      line-height: 1.12;
+      letter-spacing: -0.032em;
+      text-wrap: balance;
+    }
+
+    html[data-lang='zh'] .hero h1 {
+      font-size: clamp(28px, 3.35vw, 46px);
+      line-height: 1.24;
+      letter-spacing: -0.02em;
+    }
+
+    .hero h1 .dim {
+      color: var(--ink-2);
+      font-weight: 400;
+    }
+
+    .hero h1 .accent {
+      background: linear-gradient(120deg, var(--terra-bright), var(--rose));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+
+    .hero-desc {
+      font-size: 15px;
+      color: var(--ink-1);
+      margin-bottom: 16px;
+      line-height: 1.66;
+    }
+
+    .hero-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .install-capsule {
+      flex: 1 1 320px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 6px 6px 15px;
+      border-radius: var(--r-pill);
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.025));
+      border: 1px solid var(--rim-top);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+      min-width: 0;
+    }
+
+    .install-capsule code {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-size: 12px;
+      color: var(--ink-0);
+      white-space: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .install-capsule code::-webkit-scrollbar { display: none; }
+    .install-capsule .sig { color: var(--terra); margin-right: 7px; user-select: none; }
+
+    .btn-light {
+      flex-shrink: 0;
+      border: none;
+      background: var(--ink-0);
+      color: #08080c;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 8px 15px;
+      border-radius: var(--r-pill);
+      white-space: nowrap;
+      transition: opacity 0.15s ease;
+    }
+
+    .btn-light:hover { opacity: 0.88; }
+
+    .btn-terra {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 11px 18px;
+      border-radius: var(--r-pill);
+      background: linear-gradient(135deg, var(--terra), #c55f40);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      box-shadow: 0 10px 28px rgba(217, 119, 87, 0.34);
+      white-space: nowrap;
+      transition: transform 0.15s ease, filter 0.15s ease;
+    }
+
+    .btn-terra:hover { filter: brightness(1.08); transform: translateY(-1px); }
+
+    /* 3D Interactive Stage Enclosure */
+    .stage-3d {
+      position: relative;
+      border-radius: var(--r-xl);
+      background:
+        radial-gradient(66% 62% at 50% 44%, rgba(56, 36, 36, 0.34) 0%, rgba(12, 12, 19, 0.96) 68%, #07070b 100%);
+      border: 1px solid var(--rim);
+      box-shadow:
+        0 34px 100px rgba(0, 0, 0, 0.74),
+        inset 0 1px 0 var(--rim-top);
+      overflow: hidden;
+    }
+
+    .stage-3d-canvas-wrap {
+      position: relative;
+      width: 100%;
+      height: 610px;
+      cursor: grab;
+      user-select: none;
+      touch-action: pan-y;
+      overflow: hidden;
+    }
+
+    .stage-3d-canvas-wrap:active { cursor: grabbing; }
+
+    #arch-canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    /* Projected 3D Screen-Space Glass Callout Pins */
+    .pins-layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      overflow: hidden;
+    }
+
+    .pin-3d {
+      position: absolute;
+      left: 0;
+      top: 0;
+      transform: translate(-50%, -100%);
+      padding: 6px 10px;
+      border-radius: 10px;
+      background: rgba(9, 10, 15, 0.78);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.54);
+      white-space: nowrap;
+      text-align: left;
+      pointer-events: auto;
+      cursor: pointer;
+      transition: opacity 0.25s ease, border-color 0.22s ease, background 0.22s ease;
+      will-change: transform, opacity;
+    }
+
+    .pin-3d:hover {
+      background: rgba(18, 20, 30, 0.92);
+      border-color: rgba(242, 160, 123, 0.55);
+    }
+
+    .pin-3d.is-dim { opacity: 0.26 !important; }
+    .pin-3d.is-focus {
+      border-color: rgba(242, 160, 123, 0.48);
+      box-shadow: 0 10px 32px rgba(0, 0, 0, 0.68);
+    }
+
+    .pin-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-0);
+      line-height: 1.25;
+    }
+
+    .pin-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .pin-sub {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: #a1a6b8;
+      margin-top: 2px;
+      padding-left: 12px;
+      line-height: 1.2;
+    }
+
+    /* HUD Overlays */
+    .hud-top-left {
+      position: absolute;
+      top: 18px;
+      left: 20px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      pointer-events: none;
+    }
+
+    .hud-chip {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-1);
+      padding: 5px 11px;
+      border-radius: var(--r-pill);
+      background: rgba(9, 10, 15, 0.74);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--rim);
+    }
+
+    .hud-chip strong { color: var(--ink-0); font-weight: 500; }
+
+    .hud-top-right {
+      position: absolute;
+      top: 18px;
+      right: 20px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .hud-btn {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-1);
+      padding: 5px 12px;
+      border-radius: var(--r-pill);
+      background: rgba(9, 10, 15, 0.74);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--rim);
+      transition: all 0.15s ease;
+    }
+
+    .hud-btn:hover { color: var(--ink-0); border-color: var(--rim-strong); }
+
+    .hud-narration {
+      position: absolute;
+      left: 20px;
+      bottom: 86px;
+      max-width: 455px;
+      padding: 14px 16px;
+      border-radius: 14px;
+      background: rgba(10, 10, 16, 0.8);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 1px solid var(--rim-top);
+      pointer-events: none;
+    }
+
+    .hud-nar-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink-0);
+      margin-bottom: 5px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .hud-nar-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      padding: 2px 8px;
+      border-radius: var(--r-pill);
+      background: var(--terra-soft);
+      color: var(--terra-bright);
+      border: 1px solid rgba(217, 119, 87, 0.38);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .hud-nar-text {
+      font-size: 12.5px;
+      color: var(--ink-1);
+      line-height: 1.56;
+    }
+
+    /* Bottom Frosted Director Dock */
+    .director-dock {
+      position: absolute;
+      left: 50%;
+      bottom: 18px;
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 5px;
+      max-width: calc(100% - 28px);
+      overflow-x: auto;
+      scrollbar-width: none;
+      border-radius: var(--r-pill);
+      background: rgba(12, 13, 19, 0.86);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid var(--rim-top);
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.58);
+    }
+
+    .director-dock::-webkit-scrollbar { display: none; }
+
+    .dir-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink-1);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 7px 14px;
+      border-radius: var(--r-pill);
+      white-space: nowrap;
+      transition: all 0.16s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .dir-btn:hover { color: var(--ink-0); background: rgba(255, 255, 255, 0.05); }
+    .dir-btn.active { background: var(--ink-0); color: #08080c; font-weight: 600; }
+    .dir-num { font-family: var(--font-mono); font-size: 10.5px; opacity: 0.6; }
+
+    /* =========================================================================
+     * SHARED SECTION HEADINGS
+     * ========================================================================= */
+    .sec { padding: 80px 0 0; }
+
+    .sec-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 24px;
+      margin-bottom: 28px;
+      flex-wrap: wrap;
+    }
+
+    .sec-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      color: var(--terra-bright);
+      margin-bottom: 8px;
+    }
+
+    .sec-title {
+      font-size: clamp(26px, 3vw, 38px);
+      font-weight: 600;
+      letter-spacing: -0.028em;
+      line-height: 1.18;
+    }
+
+    .sec-sub {
+      max-width: 500px;
+      font-size: 14.5px;
+      color: var(--ink-1);
+    }
+
+    /* =========================================================================
+     * 2. LIVE PIPELINE LAB — KV-Cache, Dreaming & Zero-Loss Sync Simulator
+     * ========================================================================= */
+    .pipe-lab {
+      border-radius: var(--r-xl);
+      background: linear-gradient(180deg, #0d0e15 0%, #07080c 100%);
+      border: 1px solid var(--rim);
+      box-shadow: inset 0 1px 0 var(--rim-top), 0 24px 64px rgba(0, 0, 0, 0.55);
+      overflow: hidden;
+    }
+
+    .pipe-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--rim);
+      flex-wrap: wrap;
+    }
+
+    .pipe-legend {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-size: 13px;
+      color: var(--ink-1);
+      flex-wrap: wrap;
+    }
+
+    .leg-item { display: inline-flex; align-items: center; gap: 7px; }
+    .leg-dot { width: 8px; height: 8px; border-radius: 50%; }
+
+    .pipe-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .burst-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 8px 15px;
+      border-radius: var(--r-pill);
+      border: 1px solid rgba(217, 119, 87, 0.5);
+      background: var(--terra-soft);
+      color: var(--terra-bright);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 500;
+      transition: all 0.16s ease;
+    }
+
+    .burst-btn:hover { background: var(--terra); color: #09080c; }
+
+    .dream-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 8px 15px;
+      border-radius: var(--r-pill);
+      border: 1px solid rgba(232, 121, 160, 0.48);
+      background: var(--rose-soft);
+      color: #f9a8d4;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 500;
+      transition: all 0.16s ease;
+    }
+
+    .dream-btn:hover { background: var(--rose); color: #09080c; }
+
+    .pipe-canvas-wrap {
+      width: 100%;
+      height: 315px;
+      position: relative;
+    }
+
+    #pipe-canvas { width: 100%; height: 100%; display: block; }
+
+    .pipe-metrics {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      border-top: 1px solid var(--rim);
+    }
+
+    .pm-cell {
+      padding: 20px 24px;
+      border-right: 1px solid var(--rim);
+    }
+
+    .pm-cell:last-child { border-right: none; }
+
+    .pm-val {
+      font-size: 28px;
+      font-weight: 600;
+      letter-spacing: -0.03em;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.15;
+    }
+
+    .pm-lbl { font-size: 12.5px; color: var(--ink-1); margin-top: 4px; }
+    .pm-sub { font-family: var(--font-mono); font-size: 11px; color: var(--ink-2); margin-top: 2px; }
+
+    /* =========================================================================
+     * 3. INTERACTIVE 3D COMPANION ROSTER & PERSONALITY STUDIO
+     * ========================================================================= */
+    .companion-studio {
+      border-radius: var(--r-xl);
+      background:
+        radial-gradient(62% 55% at 85% 15%, rgba(232, 121, 160, 0.11), transparent 60%),
+        linear-gradient(180deg, #0e0f17 0%, #08080d 100%);
+      border: 1px solid var(--rim);
+      box-shadow: inset 0 1px 0 var(--rim-top), 0 24px 64px rgba(0, 0, 0, 0.52);
+      padding: 28px 30px 32px;
+    }
+
+    .comp-layout {
+      display: grid;
+      grid-template-columns: 1.18fr 0.82fr;
+      gap: 28px;
+      align-items: start;
+    }
+
+    .comp-layout > * { min-width: 0; }
+
+    .filter-pills {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 4px;
+      border-radius: var(--r-pill);
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--rim);
+      margin-bottom: 18px;
+    }
+
+    .filter-btn {
+      border: none;
+      background: transparent;
+      color: var(--ink-1);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 6px 14px;
+      border-radius: var(--r-pill);
+      transition: all 0.15s ease;
+    }
+
+    .filter-btn:hover { color: var(--ink-0); }
+    .filter-btn.active { background: var(--ink-0); color: #08080c; font-weight: 600; }
+
+    .avatar-grid {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 10px;
+    }
+
+    .avatar-grid.cols-4 { grid-template-columns: repeat(4, 1fr); gap: 12px; }
+    .avatar-grid.cols-5 { grid-template-columns: repeat(5, 1fr); gap: 11px; }
+
+    .av-card {
+      position: relative;
+      border-radius: 14px;
+      overflow: hidden;
+      background: #141620;
+      border: 1px solid var(--rim);
+      padding: 0;
+      text-align: left;
+      transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+    }
+
+    .av-card:hover {
+      transform: translateY(-2px);
+      border-color: rgba(242, 160, 123, 0.5);
+    }
+
+    .av-card.active {
+      border-color: var(--rose);
+      box-shadow: 0 0 0 1px var(--rose), 0 12px 28px rgba(232, 121, 160, 0.28);
+    }
+
+    .av-thumb {
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      object-fit: cover;
+      object-position: top center;
+      display: block;
+    }
+
+    .av-meta {
+      padding: 7px 8px 8px;
+      background: linear-gradient(180deg, rgba(14, 15, 22, 0.92), #0c0d13);
+    }
+
+    .av-name {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-0);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .av-tag {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: var(--ink-2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Live Companion Preview Card */
+    .pet-stage-card {
+      border-radius: 20px;
+      background:
+        radial-gradient(85% 65% at 50% 10%, rgba(232, 121, 160, 0.14), transparent 65%),
+        #0b0c12;
+      border: 1px solid var(--rim-top);
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .pet-header {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .pet-portrait-wrap {
+      position: relative;
+      width: 96px;
+      height: 96px;
+      border-radius: 22px;
+      overflow: hidden;
+      border: 1.5px solid rgba(232, 121, 160, 0.55);
+      box-shadow: 0 12px 32px rgba(232, 121, 160, 0.25);
+      flex-shrink: 0;
+      transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .pet-portrait-wrap.action-pop {
+      transform: scale(1.07) rotate(-2deg);
+    }
+
+    .pet-portrait-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: top center;
+      display: block;
+    }
+
+    .pet-mood-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 3px 9px;
+      border-radius: var(--r-pill);
+      background: var(--rose-soft);
+      color: #fbcfe8;
+      border: 1px solid rgba(232, 121, 160, 0.36);
+      margin-bottom: 6px;
+    }
+
+    .pet-title {
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+
+    .pet-sub {
+      font-size: 12.5px;
+      color: var(--ink-1);
+      margin-top: 2px;
+    }
+
+    .pet-bubble {
+      position: relative;
+      padding: 14px 16px;
+      border-radius: 14px;
+      background: rgba(255, 255, 255, 0.045);
+      border: 1px solid var(--rim-top);
+      font-size: 13.5px;
+      color: var(--ink-0);
+      line-height: 1.6;
+    }
+
+    .pet-group-label {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--ink-2);
+      margin-bottom: 7px;
+    }
+
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .mini-pill {
+      border: 1px solid var(--rim);
+      background: rgba(255, 255, 255, 0.035);
+      color: var(--ink-1);
+      font-size: 12px;
+      padding: 5px 11px;
+      border-radius: var(--r-pill);
+      transition: all 0.15s ease;
+    }
+
+    .mini-pill:hover { color: var(--ink-0); border-color: var(--rim-strong); }
+    .mini-pill.active {
+      background: var(--terra-soft);
+      color: var(--terra-bright);
+      border-color: rgba(217, 119, 87, 0.55);
+    }
+
+    .mini-pill.action-btn.active {
+      background: var(--rose-soft);
+      color: #fbcfe8;
+      border-color: rgba(232, 121, 160, 0.55);
+    }
+
+    .vitals-strip {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      padding-top: 12px;
+      border-top: 1px solid var(--rim);
+    }
+
+    .vital-box {
+      padding: 9px 10px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--rim);
+    }
+
+    .vital-k { font-size: 11px; color: var(--ink-2); }
+    .vital-v { font-family: var(--font-mono); font-size: 13.5px; font-weight: 600; color: var(--ink-0); margin-top: 2px; }
+
+    .clickthrough-note {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: var(--emerald-soft);
+      border: 1px solid rgba(52, 211, 153, 0.3);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: #a7f3d0;
+    }
+
+    /* =========================================================================
+     * 4. SPATIAL 3D PERSPECTIVE PRODUCT GALLERY (Mouse-Tracked Glass Tilt)
+     * ========================================================================= */
+    .spatial-shell {
+      border-radius: var(--r-xl);
+      background:
+        radial-gradient(70% 60% at 50% 10%, rgba(217, 119, 87, 0.11), transparent 60%),
+        linear-gradient(180deg, #0e1017 0%, #07080c 100%);
+      border: 1px solid var(--rim);
+      box-shadow: inset 0 1px 0 var(--rim-top);
+      padding: 28px 32px 34px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 24px;
+    }
+
+    .shot-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 6px;
+      padding: 4px;
+      border-radius: var(--r-pill);
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--rim);
+    }
+
+    .shot-btn {
+      border: none;
+      background: transparent;
+      color: var(--ink-1);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 7px 14px;
+      border-radius: var(--r-pill);
+      white-space: nowrap;
+      transition: all 0.15s ease;
+    }
+
+    .shot-btn:hover { color: var(--ink-0); }
+    .shot-btn.active { background: var(--ink-0); color: #08080c; font-weight: 600; }
+
+    .tilt-arena {
+      width: 100%;
+      max-width: 1080px;
+      perspective: 1800px;
+      padding: 8px 0 12px;
+      position: relative;
+    }
+
+    .tilt-card {
+      position: relative;
+      border-radius: 18px;
+      overflow: hidden;
+      border: 1px solid var(--rim-top);
+      background: #0a0b10;
+      aspect-ratio: 16 / 10;
+      transform-style: preserve-3d;
+      transform: rotateX(4deg) rotateY(-4deg);
+      transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s ease;
+      box-shadow:
+        0 40px 100px rgba(0, 0, 0, 0.78),
+        0 10px 28px rgba(0, 0, 0, 0.5),
+        inset 0 1px 0 rgba(255, 255, 255, 0.2);
+    }
+
+    .tilt-card img.main-shot {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: top left;
+      display: block;
+      transition: opacity 0.2s ease;
+    }
+
+    .floating-pet-inset {
+      position: absolute;
+      right: 18px;
+      bottom: 18px;
+      width: 170px;
+      border-radius: 16px;
+      overflow: hidden;
+      background: rgba(14, 15, 22, 0.78);
+      backdrop-filter: blur(14px);
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+      transition: opacity 0.25s ease, transform 0.25s ease;
+      pointer-events: none;
+    }
+
+    .floating-pet-inset img {
+      width: 100%;
+      display: block;
+    }
+
+    .floating-pet-inset.hidden {
+      opacity: 0;
+      transform: translateY(10px) scale(0.95);
+    }
+
+    .tilt-sheen {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background: radial-gradient(600px circle at 50% 0%, rgba(255, 255, 255, 0.12), transparent 55%);
+      mix-blend-mode: screen;
+      transition: background 0.12s linear;
+    }
+
+    .spatial-caption {
+      width: 100%;
+      max-width: 1080px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      font-size: 13.5px;
+      color: var(--ink-1);
+    }
+
+    .spatial-tag {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--terra-bright);
+      white-space: nowrap;
+    }
+
+    /* =========================================================================
+     * 5. INTERACTIVE 4-MODE QUICK START & CUSTOMIZATION WORKBENCH
+     * ========================================================================= */
+    .deploy-box {
+      border-radius: var(--r-xl);
+      background: linear-gradient(180deg, #0e1016 0%, #08090d 100%);
+      border: 1px solid var(--rim);
+      box-shadow: inset 0 1px 0 var(--rim-top);
+      padding: 36px;
+    }
+
+    .mode-pills {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 4px;
+      border-radius: var(--r-pill);
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--rim);
+      margin-bottom: 24px;
+    }
+
+    .mode-btn {
+      border: none;
+      background: transparent;
+      color: var(--ink-1);
+      font-size: 13px;
+      font-weight: 500;
+      padding: 8px 15px;
+      border-radius: var(--r-pill);
+      white-space: nowrap;
+      transition: all 0.15s ease;
+    }
+
+    .mode-btn:hover { color: var(--ink-0); }
+    .mode-btn.active { background: var(--ink-0); color: #08080c; font-weight: 600; }
+
+    .deploy-grid {
+      display: grid;
+      grid-template-columns: 1.2fr 0.8fr;
+      gap: 24px;
+      align-items: start;
+    }
+
+    .deploy-grid > * { min-width: 0; }
+
+    .fields {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .field label {
+      display: block;
+      font-size: 12px;
+      color: var(--ink-1);
+      margin-bottom: 6px;
+    }
+
+    .field input[type='text'],
+    .field select {
+      width: 100%;
+      padding: 10px 13px;
+      border-radius: 10px;
+      border: 1px solid var(--rim-top);
+      background: #06070b;
+      color: var(--ink-0);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      outline: none;
+    }
+
+    .field input[type='text']:focus,
+    .field select:focus { border-color: var(--terra); }
+
+    .opt-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--ink-1);
+      margin-bottom: 14px;
+      cursor: pointer;
+    }
+
+    .term-panel {
+      border-radius: 14px;
+      background: #050609;
+      border: 1px solid var(--rim-top);
+      padding: 16px 18px;
+    }
+
+    .term-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 11px;
+      margin-bottom: 12px;
+      border-bottom: 1px solid var(--rim);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-2);
+    }
+
+    .term-copy {
+      border: 1px solid var(--rim-top);
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--ink-0);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 12px;
+      border-radius: var(--r-pill);
+      transition: background 0.15s ease;
+    }
+
+    .term-copy:hover { background: rgba(255, 255, 255, 0.16); }
+
+    .term-panel pre {
+      font-size: 12.5px;
+      line-height: 1.65;
+      color: #ebe8e3;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .note-panel {
+      border-radius: 14px;
+      background: rgba(255, 255, 255, 0.025);
+      border: 1px solid var(--rim);
+      padding: 22px;
+    }
+
+    .note-panel h4 {
+      font-size: 14.5px;
+      font-weight: 600;
+      margin-bottom: 12px;
+      color: var(--ink-0);
+    }
+
+    .note-ul {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      font-size: 13.5px;
+      color: var(--ink-1);
+    }
+
+    .note-ul li {
+      padding-left: 16px;
+      position: relative;
+    }
+
+    .note-ul li::before {
+      content: '';
+      position: absolute;
+      left: 0;
+      top: 9px;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--terra);
+    }
+
+    .note-ul strong { color: var(--ink-0); font-weight: 500; }
+
+    .sync-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 6px;
+    }
+
+    .s-chip {
+      padding: 9px 11px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--rim);
+    }
+
+    .s-chip strong { display: block; font-size: 12px; color: var(--ink-0); }
+    .s-chip span { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2); }
+
+    /* Footer */
+    .footer {
+      max-width: 1360px;
+      margin: 76px auto 0;
+      padding: 28px 24px 52px;
+      border-top: 1px solid var(--rim);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 24px;
+      flex-wrap: wrap;
+      font-size: 13px;
+      color: var(--ink-2);
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 20px;
+      color: var(--ink-1);
+    }
+
+    .footer-links a:hover { color: var(--ink-0); }
+
+    @media (max-width: 1100px) {
+      .hero-top,
+      .comp-layout,
+      .deploy-grid { grid-template-columns: 1fr; }
+      .avatar-grid { grid-template-columns: repeat(6, 1fr); }
+      .pipe-metrics { grid-template-columns: repeat(2, 1fr); }
+      .pm-cell { border-bottom: 1px solid var(--rim); }
+      .nav-links { display: none; }
+    }
+
+    @media (max-width: 680px) {
+      .wrap { padding: 0 14px; }
+      html[data-lang='zh'] .hero h1 { font-size: clamp(23px, 6.4vw, 29px); line-height: 1.28; }
+      .stage-3d-canvas-wrap { height: 390px; }
+      .hud-narration {
+        position: static;
+        max-width: none;
+        border-radius: 0;
+        border: none;
+        border-top: 1px solid var(--rim);
+        background: rgba(10, 10, 16, 0.96);
+        padding: 14px 16px;
+      }
+      .director-dock {
+        position: static;
+        transform: none;
+        max-width: none;
+        border-radius: 0;
+        border: none;
+        border-top: 1px solid var(--rim);
+        box-shadow: none;
+        padding: 10px 12px;
+        justify-content: flex-start;
+      }
+      .pin-3d { padding: 4px 7px; }
+      .pin-row { font-size: 9.5px; }
+      .pin-sub { display: none; }
+      .hud-top-right { display: none; }
+      .avatar-grid,
+      .avatar-grid.cols-4,
+      .avatar-grid.cols-5 { grid-template-columns: repeat(3, 1fr); }
+      .companion-studio, .spatial-shell, .deploy-box { padding: 20px 16px; }
+      .fields, .sync-grid { grid-template-columns: 1fr; }
+      .spatial-caption { flex-direction: column; align-items: flex-start; gap: 6px; }
+      .floating-pet-inset { width: 104px; right: 10px; bottom: 10px; }
+      .ver-tag { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="#">
+        <span class="brand-gem" aria-hidden="true">
+          <img src="assets/orrery-logo.png" alt="Orrery" />
+        </span>
+        <span>Orrery</span>
+        <span class="ver-tag">v0.3.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#orrery-3d"><span class="zh-only">3D 空间工作台</span><span class="en-only">3D Desktop</span></a>
+        <a href="#engine-lab"><span class="zh-only">记忆与 WebDAV</span><span class="en-only">Memory &amp; WebDAV</span></a>
+        <a href="#companion"><span class="zh-only">3D 伴侣工坊</span><span class="en-only">3D Companion</span></a>
+        <a href="#spatial"><span class="zh-only">工作台实拍</span><span class="en-only">Workspace</span></a>
+        <a href="#install"><span class="zh-only">一键获取</span><span class="en-only">Get Orrery</span></a>
+      </nav>
+
+      <div class="nav-right">
+        <div class="lang-pill" role="group" aria-label="Language">
+          <button type="button" class="lang-btn active" data-set-lang="zh">中文</button>
+          <button type="button" class="lang-btn" data-set-lang="en">EN</button>
+        </div>
+        <a class="nav-cta" href="https://github.com/dongZheX/Orrery" target="_blank" rel="noopener noreferrer">
+          GitHub ↗
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- 1. HERO + REAL-TIME 3D INTERACTIVE CELESTIAL ORRERY -->
+    <section id="orrery-3d" class="hero">
+      <div class="wrap">
+        <div class="hero-top">
+          <div>
+            <div class="hero-kicker">
+              <span class="kicker-dot"></span>
+              <span>NATIVE RUST + TAURI v2 · MULTI-MODEL AI WORKSTATION &amp; 3D COMPANION</span>
+            </div>
+            <h1>
+              <span class="zh-only">自由驾驭<span class="accent">全模型</span>的原生工作站。<br /><span class="dim">与常驻桌面的永恒 3D 个人伴侣。</span></span>
+              <span class="en-only">One native Rust <span class="accent">workstation</span>.<br /><span class="dim">Any AI model, paired with an eternal 3D companion.</span></span>
+            </h1>
+          </div>
+
+          <div>
+            <p class="hero-desc">
+              <span class="zh-only">拖动或<strong>点击下方 3D 空间工作台里的任意模块</strong>拆解透视：真实展示 Orrery 的<strong>多模型与思考链主界面</strong>、<strong>右侧三层悬浮创作工坊</strong>、<strong>前景 3D 伴侣像素级点击穿透</strong>、<strong>底层 SQLite 全量落盘</strong>与<strong>开放标准 WebDAV 零密钥云同步</strong>。</span>
+              <span class="en-only">Drag to orbit or <strong>click any layer inside the 3D macOS Desktop Diorama</strong> to explode the real software: <strong>multi-model workstation</strong>, <strong>floating Slides/Browser/Design workbench</strong>, <strong>3D companion click-through</strong>, <strong>local SQLite vault</strong>, and <strong>open RFC 4918 WebDAV sync</strong>.</span>
+            </p>
+            <div class="hero-actions">
+              <div class="install-capsule">
+                <code><span class="sig">$</span>git clone https://github.com/dongZheX/Orrery.git &amp;&amp; cd Orrery &amp;&amp; ./scripts/build-standalone.sh</code>
+                <button
+                  type="button"
+                  class="btn-light"
+                  data-copy="git clone https://github.com/dongZheX/Orrery.git && cd Orrery && ./scripts/build-standalone.sh"
+                >
+                  <span class="zh-only">复制构建命令</span><span class="en-only">Copy Build</span>
+                </button>
+              </div>
+              <a
+                class="btn-terra"
+                href="https://github.com/dongZheX/Orrery/releases/latest"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span class="zh-only">下载 macOS DMG ↗</span><span class="en-only">Download DMG ↗</span>
+              </a>
+            </div>
+          </div>
+        </div>
+
+        <div class="stage-3d">
+          <div class="stage-3d-canvas-wrap" id="arch-wrap">
+            <canvas id="arch-canvas"></canvas>
+            <div class="pins-layer" id="pins-layer"></div>
+
+            <div class="hud-top-left">
+              <span class="hud-chip"><strong>DRAG / CLICK</strong> <span class="zh-only">拖拽旋转 · 点击任意界面层拆解透视</span><span class="en-only">Orbit 360° · Click any layer to inspect</span></span>
+              <span class="hud-chip" id="hud-fps">WEBGL PBR · 60 FPS</span>
+            </div>
+
+            <div class="hud-top-right">
+              <button type="button" class="hud-btn" id="btn-reset-cam">
+                <span class="zh-only">重置视角</span><span class="en-only">Reset View</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="hud-narration">
+            <div class="hud-nar-title">
+              <span id="nar-title"></span>
+              <span class="hud-nar-badge" id="nar-badge"></span>
+            </div>
+            <div class="hud-nar-text" id="nar-text"></div>
+          </div>
+
+          <div class="director-dock" role="tablist">
+            <button type="button" class="dir-btn active" data-scene="overview">
+              <span class="dir-num">01</span>
+              <span class="zh-only">空间工作台全景</span><span class="en-only">Spatial Desktop</span>
+            </button>
+            <button type="button" class="dir-btn" data-scene="workbench">
+              <span class="dir-num">02</span>
+              <span class="zh-only">展开右侧工坊</span><span class="en-only">Exploded Workbench</span>
+            </button>
+            <button type="button" class="dir-btn" data-scene="companion">
+              <span class="dir-num">03</span>
+              <span class="zh-only">3D 伴侣与穿透</span><span class="en-only">3D Companion</span>
+            </button>
+            <button type="button" class="dir-btn" data-scene="vault">
+              <span class="dir-num">04</span>
+              <span class="zh-only">本地记忆与落盘</span><span class="en-only">SQLite Vault</span>
+            </button>
+            <button type="button" class="dir-btn" data-scene="webdav">
+              <span class="dir-num">05</span>
+              <span class="zh-only">开放 WebDAV 同步</span><span class="en-only">Open WebDAV</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. LIVE ENGINE LAB: KV-CACHE, AUTO-DREAMING & ZERO-LOSS RESTORE -->
+    <section id="engine-lab" class="sec">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <div class="sec-eyebrow">02 / LIVE ARCHITECTURE SIMULATION · LOCAL-FIRST RUST ENGINE</div>
+            <h2 class="sec-title">
+              <span class="zh-only">为什么会话永不丢失、换机一键无损还原？</span>
+              <span class="en-only">Zero-loss session recovery &amp; eternal dreaming memory.</span>
+            </h2>
+          </div>
+          <p class="sec-sub">
+            <span class="zh-only">对比传统多模型套壳与 Orrery 原生 Rust 内核：思考链、产物全版本历史、文件回滚点、执行轨迹与任务清单全部原子落盘，经 <strong>Auto-Dreaming</strong> 蒸馏为长期记忆，并自动脱敏同步至任意标准 <strong>WebDAV</strong>（NAS / Nextcloud / OwnCloud / 坚果云等）。</span>
+            <span class="en-only">Compare typical wrappers against Orrery's Rust kernel: full thinking chains, artifact version histories, file checkpoints, execution trajectories, and checklists persist atomically, distill via <strong>Auto-Dreaming</strong>, and mirror to any standard <strong>RFC 4918 WebDAV</strong> server with zero secret leaks.</span>
+          </p>
+        </div>
+
+        <div class="pipe-lab">
+          <div class="pipe-toolbar">
+            <div class="pipe-legend">
+              <span class="leg-item"><span class="leg-dot" style="background: var(--crimson);"></span><span class="zh-only">普通多模型套壳（重发上下文 · 中断丢思考 · 换机断档）</span><span class="en-only">Typical Wrapper (uncached · loses thinking &amp; history)</span></span>
+              <span class="leg-item"><span class="leg-dot" style="background: var(--emerald);"></span><span class="zh-only">Orrery Rust 内核（KV-Cache + 全量落盘 + 做梦记忆 + 脱敏云同步）</span><span class="en-only">Orrery Rust Kernel (KV-Cache + Full SQLite + Dreaming + Sync)</span></span>
+            </div>
+            <div class="pipe-actions">
+              <button type="button" class="burst-btn" id="btn-burst">
+                ⚡ <span class="zh-only">模拟重度多轮工作流</span><span class="en-only">Trigger Agent Turn</span>
+              </button>
+              <button type="button" class="dream-btn" id="btn-dream">
+                🌙 <span class="zh-only">触发三阶段做梦整理</span><span class="en-only">Run Dream Sweep</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="pipe-canvas-wrap">
+            <canvas id="pipe-canvas"></canvas>
+          </div>
+
+          <div class="pipe-metrics">
+            <div class="pm-cell">
+              <div class="pm-val" style="color: var(--rose);">26 Models</div>
+              <div class="pm-lbl"><span class="zh-only">内置 3D 伴侣 &amp; 萌宠 &amp; AI 娘</span><span class="en-only">Bundled 3D Avatars</span></div>
+              <div class="pm-sub">10 VRoid + 8 AI Girls + 8 Pets</div>
+            </div>
+            <div class="pm-cell">
+              <div class="pm-val" style="color: var(--terra-bright);">18 Actions</div>
+              <div class="pm-lbl"><span class="zh-only">全模型通用 3D 动作引擎</span><span class="en-only">Universal 3D Motion Engine</span></div>
+              <div class="pm-sub">VRM + Auto-Rigged GLB · Auto Idle</div>
+            </div>
+            <div class="pm-cell">
+              <div class="pm-val" style="color: var(--emerald);">100% Full</div>
+              <div class="pm-lbl"><span class="zh-only">会话与过程全量无损恢复</span><span class="en-only">Complete Session Recovery</span></div>
+              <div class="pm-sub">Thinking · Versions · Checkpoints · Blobs</div>
+            </div>
+            <div class="pm-cell">
+              <div class="pm-val" style="color: var(--cobalt);">0 Leak</div>
+              <div class="pm-lbl"><span class="zh-only">本地优先 &amp; Keychain 隐私隔离</span><span class="en-only">Local-First &amp; Keychain Shield</span></div>
+              <div class="pm-sub">Zero API keys uploaded to cloud</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. INTERACTIVE 3D COMPANION ROSTER & PERSONALITY STUDIO -->
+    <section id="companion" class="sec">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <div class="sec-eyebrow">03 / ETERNAL 3D DESKTOP COMPANION · UNIVERSAL MOTION STUDIO</div>
+            <h2 class="sec-title">
+              <span class="zh-only">26 款开箱即用 3D 形象，7 种性格与像素级点击穿透</span>
+              <span class="en-only">26 bundled 3D avatars, 7 personalities &amp; pixel-tight click-through.</span>
+            </h2>
+          </div>
+          <p class="sec-sub">
+            <span class="zh-only">点击任意角色、切换性格或触发 3D 动作：透明悬浮在 macOS 桌面上时，只有人物本体与互动条响应点击，周围透明区域原生穿透，绝不遮挡底层按钮。</span>
+            <span class="en-only">Select any character, personality, or 3D action below. While floating transparently on macOS, only the avatar and controls capture clicks — surrounding transparent areas pass clicks straight through.</span>
+          </p>
+        </div>
+
+        <div class="companion-studio">
+          <div class="comp-layout">
+            <div>
+              <div class="filter-pills" role="tablist">
+                <button type="button" class="filter-btn active" data-av-filter="all">
+                  <span class="zh-only">全部精选 (18)</span><span class="en-only">All Curated (18)</span>
+                </button>
+                <button type="button" class="filter-btn" data-av-filter="ai">
+                  <span class="zh-only">AI 模型拟人 (8)</span><span class="en-only">AI Model Girls (8)</span>
+                </button>
+                <button type="button" class="filter-btn" data-av-filter="vroid">
+                  <span class="zh-only">VRoid 精选 (10)</span><span class="en-only">VRoid Roster (10)</span>
+                </button>
+              </div>
+              <div class="avatar-grid" id="avatar-grid"></div>
+            </div>
+
+            <div class="pet-stage-card">
+              <div class="pet-header">
+                <div class="pet-portrait-wrap" id="pet-portrait-wrap">
+                  <img id="pet-portrait" src="assets/avatars/vroid-shino.jpg" alt="Companion Avatar" />
+                </div>
+                <div style="min-width: 0;">
+                  <div class="pet-mood-badge" id="pet-mood-badge">✨ 开心 · HAPPY</div>
+                  <div class="pet-title" id="pet-name">千駄谷筱 · Shino</div>
+                  <div class="pet-sub" id="pet-archetype">知性学姐 · 长直发学院优雅系</div>
+                </div>
+              </div>
+
+              <div class="pet-bubble" id="pet-bubble"></div>
+
+              <div>
+                <div class="pet-group-label"><span class="zh-only">说话性格（7 选 1 + 4000 字自定义）</span><span class="en-only">PERSONALITY (7 PRESETS + 4,000-CHAR CUSTOM)</span></div>
+                <div class="pill-row" id="persona-pills"></div>
+              </div>
+
+              <div>
+                <div class="pet-group-label"><span class="zh-only">3D 协同动作模组（18 动作通用迁移至 VRM &amp; GLB）</span><span class="en-only">PORTABLE 3D MOTIONS (18 ACTIONS · VRM &amp; GLB)</span></div>
+                <div class="pill-row" id="action-pills"></div>
+              </div>
+
+              <div class="vitals-strip">
+                <div class="vital-box">
+                  <div class="vital-k"><span class="zh-only">心情 · Mood</span><span class="en-only">Mood</span></div>
+                  <div class="vital-v" id="vital-mood" style="color: var(--rose);">96 / 100</div>
+                </div>
+                <div class="vital-box">
+                  <div class="vital-k"><span class="zh-only">羁绊 · Bond</span><span class="en-only">Bond Tier</span></div>
+                  <div class="vital-v" id="vital-bond" style="color: var(--terra-bright);">灵魂搭档</div>
+                </div>
+                <div class="vital-box">
+                  <div class="vital-k"><span class="zh-only">自主互动频率</span><span class="en-only">Auto Cadence</span></div>
+                  <div class="vital-v" style="color: var(--cobalt);">6–18s</div>
+                </div>
+              </div>
+
+              <div class="clickthrough-note">
+                <span>● <span class="zh-only">像素级透明点击穿透已激活</span><span class="en-only">Pixel-Tight Click-Through Active</span></span>
+                <span>26ms Hit-Test</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. SPATIAL 3D PERSPECTIVE PRODUCT GALLERY -->
+    <section id="spatial" class="sec">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <div class="sec-eyebrow">04 / SPATIAL WORKSPACE · RETINA LIVE CAPTURES</div>
+            <h2 class="sec-title">
+              <span class="zh-only">原生 macOS 工作台与全能创作套件实拍</span>
+              <span class="en-only">Native macOS cockpit &amp; all-in-one creative workbench.</span>
+            </h2>
+          </div>
+          <p class="sec-sub">
+            <span class="zh-only">移动光标感受立体景深与镜面高光，自由切换查看<strong>多模型主工作台</strong>、<strong>私人伴侣专属空间</strong>、<strong>每日主动日程</strong>、<strong>逐页 PPT 幻灯片</strong>与<strong>自检内置浏览器</strong>实拍。</span>
+            <span class="en-only">Move your cursor across the glass frame and explore Retina captures of the <strong>Multi-Model Home</strong>, <strong>Companion Studio</strong>, <strong>Daily Schedule</strong>, <strong>Live Slides Studio</strong>, and <strong>Self-Verifying Browser</strong>.</span>
+          </p>
+        </div>
+
+        <div class="spatial-shell">
+          <div class="shot-bar" role="tablist">
+            <button type="button" class="shot-btn active" data-shot="home"><span class="zh-only">多模型主工作台</span><span class="en-only">Workstation Home</span></button>
+            <button type="button" class="shot-btn" data-shot="companion"><span class="zh-only">私人伴侣工作台</span><span class="en-only">Companion Studio</span></button>
+            <button type="button" class="shot-btn" data-shot="persona"><span class="zh-only">3D 形象与性格工坊</span><span class="en-only">Persona &amp; 3D Roster</span></button>
+            <button type="button" class="shot-btn" data-shot="schedule"><span class="zh-only">今日日程主动规划</span><span class="en-only">Daily Schedule</span></button>
+            <button type="button" class="shot-btn" data-shot="slides"><span class="zh-only">逐页 PPT &amp; Office</span><span class="en-only">Slides &amp; Office</span></button>
+            <button type="button" class="shot-btn" data-shot="browser"><span class="zh-only">自检内置浏览器</span><span class="en-only">Self-Verifying Browser</span></button>
+          </div>
+
+          <div class="tilt-arena" id="tilt-arena">
+            <div class="tilt-card" id="tilt-card">
+              <img class="main-shot" id="shot-img" src="assets/workstation-home.png" alt="Orrery Workstation" />
+              <div class="floating-pet-inset hidden" id="pet-inset">
+                <img src="assets/companion-3d-floating.png" alt="3D Floating Desktop Companion" />
+              </div>
+              <div class="tilt-sheen" id="tilt-sheen"></div>
+            </div>
+          </div>
+
+          <div class="spatial-caption">
+            <span id="shot-zh" class="zh-only">极简原生 macOS 多模型工作台：自由接入 Claude、OpenAI、Qwen、DeepSeek、Gemini 或 Ollama，零厂商绑定，所有模型同等享受完整工具链。</span>
+            <span id="shot-en" class="en-only">Calm native macOS multi-model workspace: plug in Claude, OpenAI, Qwen, DeepSeek, Gemini, or Ollama with full flagship parity and zero vendor lock-in.</span>
+            <span class="spatial-tag" id="shot-tag">Native Tauri v2 · Multi-Model</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. INTERACTIVE 4-MODE QUICK START & CUSTOMIZATION WORKBENCH -->
+    <section id="install" class="sec">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <div class="sec-eyebrow">05 / ZERO-FRICTION SETUP · OPEN STANDARDS &amp; BRING YOUR OWN CLOUD</div>
+            <h2 class="sec-title">
+              <span class="zh-only">开箱即用，源码一键编译，自由接入 3D 形象与任意 WebDAV</span>
+              <span class="en-only">Zero-setup DMG, one-script Rust build, drop-in 3D avatars &amp; open WebDAV.</span>
+            </h2>
+          </div>
+          <p class="sec-sub">
+            <span class="zh-only">支持预编译 macOS Apple Silicon DMG、本地证书签名免丢 CUA 权限、零代码 <code>avatar.json</code> 3D 模型接入，以及兼容任意标准 <strong>RFC 4918 WebDAV</strong>（NAS / Nextcloud / Alist / 坚果云）的 10 域全量云同步。</span>
+            <span class="en-only">Grab the pre-built macOS DMG, compile from source with persistent local TCC signing, drop in any custom `.vrm`/`.glb`, and sync all 10 domains over any standard <strong>RFC 4918 WebDAV</strong> host.</span>
+          </p>
+        </div>
+
+        <div class="deploy-box">
+          <div class="mode-pills" role="tablist">
+            <button type="button" class="mode-btn active" data-inst="dmg"><span class="zh-only">01 · macOS 安装包 (DMG)</span><span class="en-only">01 · macOS DMG</span></button>
+            <button type="button" class="mode-btn" data-inst="source"><span class="zh-only">02 · 源码一键构建</span><span class="en-only">02 · Build from Source</span></button>
+            <button type="button" class="mode-btn" data-inst="avatar"><span class="zh-only">03 · 导入自有 3D 模型</span><span class="en-only">03 · Drop-In 3D Avatar</span></button>
+            <button type="button" class="mode-btn" data-inst="sync"><span class="zh-only">04 · 开放 WebDAV 全量同步</span><span class="en-only">04 · Open WebDAV Sync</span></button>
+          </div>
+
+          <div class="deploy-grid">
+            <div>
+              <div id="inst-controls"></div>
+              <div class="term-panel">
+                <div class="term-top">
+                  <span id="inst-label">macOS 13+ · Apple Silicon &amp; Intel</span>
+                  <button type="button" class="term-copy" id="inst-copy">
+                    <span class="zh-only">复制内容</span><span class="en-only">Copy</span>
+                  </button>
+                </div>
+                <pre id="inst-out"></pre>
+              </div>
+            </div>
+            <div class="note-panel" id="inst-note"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div>
+      <strong style="color: var(--ink-0); font-weight: 600;">Orrery</strong> · v0.3.0
+      <p style="margin-top: 6px; max-width: 580px;">
+        <span class="zh-only">基于 Rust + Tauri v2 构建的 100% 本地优先多模型 AI 工作站与 3D 个人伴侣，采用 MIT / Apache-2.0 双协议开源。</span>
+        <span class="en-only">100% local-first multi-model AI workstation &amp; 3D desktop companion built with Rust + Tauri v2. Dual-licensed under MIT / Apache-2.0.</span>
+      </p>
+    </div>
+    <div class="footer-links">
+      <a href="https://github.com/dongZheX/Orrery" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="https://github.com/dongZheX/Orrery/releases/latest" target="_blank" rel="noopener noreferrer">Releases</a>
+      <a href="https://github.com/dongZheX/Orrery/blob/main/README.zh-CN.md" target="_blank" rel="noopener noreferrer">中文文档</a>
+      <a href="https://github.com/dongZheX/Orrery/blob/main/README.md" target="_blank" rel="noopener noreferrer">English Docs</a>
+    </div>
+  </footer>
+
+  <script type="module">
+    import { initOrrery3D } from './assets/orrery-3d.js';
+
+    const htmlEl = document.documentElement;
+    const savedLang = localStorage.getItem('orrery_site_lang');
+    let currentLang = savedLang === 'en' || savedLang === 'zh' ? savedLang : 'zh';
+
+    // =======================================================================
+    // 1. REAL-TIME THREE.JS WEBGL PBR 3D ORRERY ARCHITECTURE
+    // =======================================================================
+    const SCENES = {
+      overview: {
+        badge: 'SPATIAL DESKTOP',
+        zhTitle: '一屏看懂 Orrery：原生 macOS 多模型工作台 + 悬浮 3D 伴侣 + 本地主权仓',
+        zhText: '中央主窗口支持 Claude / OpenAI / Qwen / DeepSeek / Ollama 并实时留存思考链与工具时间线；右侧层叠悬浮 Slides / 自检浏览器 / OpenDesign 创作工坊；前景浮着 3D 伴侣，底座是本地 Rust SQLite 与开放 WebDAV 同步桥。',
+        enTitle: 'Orrery at a Glance — Native macOS Multi-Model Workstation & 3D Companion',
+        enText: 'Center: native multi-model chat with persisted thinking & live tool timelines. Right: stacked Slides, Self-Verifying Browser & OpenDesign sheets. Front: floating 3D companion. Below: local Rust + SQLite vault & open WebDAV sync.'
+      },
+      workbench: {
+        badge: '⌘\\ RIGHT WORKBENCH',
+        zhTitle: '右侧三层悬浮工坊展开：逐页 PPT、自检浏览器与 OpenDesign 画布',
+        zhText: '按 ⌘\\ 随时在对话旁展开真实创作套件——16:9 逐页幻灯片（自动排版质检 + .pptx/.pdf/.html/.md 原生导出）、支持 AI 视觉自检的内置浏览器，以及多画板 OpenDesign 设计工坊。',
+        enTitle: 'Exploded Right Workbench — Live Slides, Self-Verifying Browser & OpenDesign',
+        enText: 'Toggle with ⌘\\ beside any conversation: watch 16:9 Slides build with layout QA & 4-format export, inspect live web previews inside the built-in browser, and iterate across OpenDesign artboards.'
+      },
+      companion: {
+        badge: '26ms PIXEL CLICK-THROUGH',
+        zhTitle: '前景透明悬浮 3D 伴侣：紧贴人物响应，周围透明区直接穿透点击',
+        zhText: '观察人物外围的绿色精准热区与外侧蓝色透明穿透区：原生 26ms 命中检测让蓝色透明区直接放行鼠标点击到底层窗口，绝不遮挡按钮；同时运行 18 套通用 3D 全身动作与自主随机互动。',
+        enTitle: 'Foreground 3D Companion — Pixel-Tight Hitbox & Transparent Click-Through',
+        enText: 'Notice the tight emerald hitbox hugging the avatar versus the translucent cobalt margin: native 26ms hit-testing lets clicks pass straight through empty space to windows behind while running 18 portable 3D motions.'
+      },
+      vault: {
+        badge: '100% SESSION RECOVERY',
+        zhTitle: '抬升桌面透视底层：Rust + SQLite 四大本地主权数据仓',
+        zhText: '对话与完整思考链（THINKING）、产物全历史版本与文件回滚点（VERSIONS）、Harness 执行轨迹与任务清单（TRAJECTORY）、以及 Auto-Dreaming 自动沉淀的 DREAMS.md 全部原子落盘，重启零丢失。',
+        enTitle: 'Under the Hood — 4 Local-First Rust + SQLite Sovereign Data Cartridges',
+        enText: 'Lift the desktop to inspect all 4 atomic stores: Messages + Thinking chains, Artifact Version histories + File Checkpoints, Harness Trajectory + Checklists, and Auto-Dreaming DREAMS.md — zero loss across restarts.'
+      },
+      webdav: {
+        badge: 'RFC 4918 WEBDAV · 0 LEAK',
+        zhTitle: '开放标准 WebDAV 跨端镜像 + macOS Keychain 零密钥护盾',
+        zhText: '不绑定任何封闭云盘：原生支持群晖/威联通 NAS、Nextcloud、OwnCloud、Alist、坚果云等任意标准 WebDAV。翡翠色全量数据包（含墓碑防复活与 SHA-256 Blobs）自由同步，红色 API Key 粒子被 Keychain 护盾当场拦截留存本地。',
+        enTitle: 'Open RFC 4918 WebDAV Sync Behind a Zero-Leak macOS Keychain Shield',
+        enText: 'Zero cloud vendor lock-in: sync across Synology/QNAP NAS, Nextcloud, OwnCloud, Alist, Nutstore, or any RFC 4918 WebDAV host. Clean 10-domain snapshots flow freely while crimson API keys bounce back at the Keychain Shield.'
+      }
+    };
+
+    let activeScene = 'overview';
+    const narTitle = document.getElementById('nar-title');
+    const narBadge = document.getElementById('nar-badge');
+    const narText = document.getElementById('nar-text');
+
+    function updateNarration() {
+      const s = SCENES[activeScene];
+      narBadge.textContent = s.badge;
+      narTitle.textContent = currentLang === 'zh' ? s.zhTitle : s.enTitle;
+      narText.textContent = currentLang === 'zh' ? s.zhText : s.enText;
+    }
+
+    function syncActiveDock(mode) {
+      activeScene = mode;
+      document.querySelectorAll('.dir-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.scene === mode);
+      });
+      updateNarration();
+    }
+
+    const orrery3d = initOrrery3D({
+      canvas: document.getElementById('arch-canvas'),
+      wrap: document.getElementById('arch-wrap'),
+      pinsLayer: document.getElementById('pins-layer'),
+      onSelectScene(mode) {
+        syncActiveDock(mode);
+      },
+      onInitError(err) {
+        const badge = document.getElementById('hud-fps');
+        if (badge) badge.textContent = 'WEBGL UNAVAILABLE';
+        console.error(err);
+      }
+    });
+
+    document.querySelectorAll('.dir-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.scene;
+        syncActiveDock(mode);
+        if (orrery3d) orrery3d.setSceneMode(mode);
+      });
+    });
+
+    document.getElementById('btn-reset-cam').addEventListener('click', () => {
+      if (orrery3d) orrery3d.resetCamera();
+    });
+
+    function resizeCanvas(canvas, ctx) {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.round(rect.width * dpr));
+      const h = Math.max(1, Math.round(rect.height * dpr));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return { w: rect.width, h: rect.height };
+    }
+
+    // =======================================================================
+    // 2. LIVE DUAL-PIPELINE SIMULATOR (Wrapper vs Orrery Rust Kernel)
+    // =======================================================================
+    const pipeCanvas = document.getElementById('pipe-canvas');
+    const pctx = pipeCanvas.getContext('2d');
+    let burstBoost = 0;
+    let dreamWave = 0;
+
+    const wrapperDrops = Array.from({ length: 56 }, () => ({
+      x: Math.random(),
+      y: (Math.random() - 0.5) * 26,
+      vx: 0.14 + Math.random() * 0.22,
+      w: 5 + Math.random() * 8,
+      jitter: Math.random() * 10
+    }));
+
+    const orreryCapsules = [
+      { x: 0.06, label: 'THINK', color: '#a78bfa' },
+      { x: 0.22, label: 'TOOL', color: '#60a5fa' },
+      { x: 0.38, label: 'VER+CP', color: '#f2a07b' },
+      { x: 0.54, label: 'TRAJ', color: '#fbbf24' },
+      { x: 0.70, label: 'DREAM', color: '#e879a0' },
+      { x: 0.86, label: 'SYNC', color: '#34d399' }
+    ];
+
+    document.getElementById('btn-burst').addEventListener('click', () => {
+      burstBoost = 1.0;
+    });
+    document.getElementById('btn-dream').addEventListener('click', () => {
+      dreamWave = 1.0;
+    });
+
+    function renderPipes(nowMs) {
+      const t = nowMs * 0.001;
+      const { w, h } = resizeCanvas(pipeCanvas, pctx);
+      pctx.clearRect(0, 0, w, h);
+
+      burstBoost = Math.max(0, burstBoost - 0.009);
+      dreamWave = Math.max(0, dreamWave - 0.008);
+      const speedMult = 1 + burstBoost * 2.1 + dreamWave * 1.1;
+
+      const padX = Math.max(20, w * 0.045);
+      const pipeStart = padX + 128;
+      const pipeEnd = w - padX - 144;
+      const pipeW = Math.max(120, pipeEnd - pipeStart);
+      const yOld = h * 0.3;
+      const yNew = h * 0.72;
+
+      function drawConduit(y, label, sub, isOrrery) {
+        const grad = pctx.createLinearGradient(0, y - 24, 0, y + 24);
+        grad.addColorStop(0, 'rgba(255,255,255,0.09)');
+        grad.addColorStop(0.3, 'rgba(255,255,255,0.02)');
+        grad.addColorStop(1, 'rgba(0,0,0,0.45)');
+        pctx.fillStyle = grad;
+        pctx.beginPath();
+        pctx.roundRect(pipeStart, y - 23, pipeW, 46, 23);
+        pctx.fill();
+        pctx.strokeStyle = isOrrery
+          ? (dreamWave > 0.1 ? 'rgba(232, 121, 160, 0.65)' : 'rgba(52, 211, 153, 0.38)')
+          : 'rgba(251, 113, 133, 0.34)';
+        pctx.lineWidth = 1.2;
+        pctx.stroke();
+
+        // Left source box
+        pctx.fillStyle = '#13141d';
+        pctx.strokeStyle = 'rgba(255,255,255,0.14)';
+        pctx.beginPath();
+        pctx.roundRect(padX, y - 29, 116, 58, 12);
+        pctx.fill();
+        pctx.stroke();
+        pctx.font = '600 11.5px "JetBrains Mono", monospace';
+        pctx.fillStyle = '#f6f4f0';
+        pctx.textAlign = 'left';
+        pctx.fillText(label, padX + 12, y - 4);
+        pctx.font = '400 10px "JetBrains Mono", monospace';
+        pctx.fillStyle = '#8b90a3';
+        pctx.fillText(sub, padX + 12, y + 14);
+
+        // Right restore viewport
+        const rx = pipeEnd + 14;
+        pctx.fillStyle = '#090a0f';
+        pctx.strokeStyle = isOrrery ? 'rgba(52, 211, 153, 0.45)' : 'rgba(251, 113, 133, 0.4)';
+        pctx.beginPath();
+        pctx.roundRect(rx, y - 33, 128, 66, 12);
+        pctx.fill();
+        pctx.stroke();
+
+        for (let row = 0; row < 4; row++) {
+          const tear = !isOrrery ? Math.sin(t * 20 + row * 2.9) * (3 + burstBoost * 8) : 0;
+          const lw = isOrrery
+            ? (80 + Math.sin(t * 2 + row) * 12)
+            : (30 + Math.abs(Math.sin(t * 15 + row * 2)) * 48);
+          pctx.fillStyle = isOrrery
+            ? (dreamWave > 0.15 ? 'rgba(232, 121, 160, 0.65)' : 'rgba(52, 211, 153, 0.56)')
+            : 'rgba(251, 113, 133, 0.52)';
+          pctx.fillRect(rx + 12 + tear, y - 20 + row * 10, Math.max(12, Math.min(102, lw)), 3);
+        }
+        pctx.font = '600 9.5px "JetBrains Mono", monospace';
+        pctx.fillStyle = isOrrery ? (dreamWave > 0.15 ? '#f9a8d4' : '#34d399') : '#fb7185';
+        const statusTxt = isOrrery
+          ? (dreamWave > 0.15 ? 'DREAMING → VAULT' : '100% RESTORABLE')
+          : (burstBoost > 0.15 ? 'DROPPED THINKING' : 'PARTIAL / LOCKED');
+        pctx.fillText(statusTxt, rx + 11, y + 25);
+      }
+
+      drawConduit(yOld, 'Wrapper UI', 'Uncached · Lossy', false);
+      drawConduit(yNew, 'Orrery Rust', 'SQLite + WebDAV', true);
+
+      // Chaotic lossy shards on top conduit
+      pctx.save();
+      for (const s of wrapperDrops) {
+        s.x = (s.x + s.vx * 0.0046 * speedMult) % 1;
+        const px = pipeStart + 14 + s.x * (pipeW - 28);
+        const py = yOld + s.y * 0.52 + Math.sin(t * 16 + s.jitter) * (2.5 + burstBoost * 5);
+        pctx.fillStyle = burstBoost > 0.2 ? 'rgba(251, 146, 60, 0.85)' : 'rgba(251, 113, 133, 0.72)';
+        pctx.fillRect(px, py - 2, s.w, 4);
+      }
+
+      // Golden dream wave sweep across bottom conduit
+      if (dreamWave > 0.02) {
+        const wx = pipeStart + (1 - dreamWave) * pipeW;
+        const wg = pctx.createRadialGradient(wx, yNew, 4, wx, yNew, 95);
+        wg.addColorStop(0, 'rgba(232, 121, 160, 0.55)');
+        wg.addColorStop(0.5, 'rgba(217, 119, 87, 0.25)');
+        wg.addColorStop(1, 'rgba(217, 119, 87, 0)');
+        pctx.fillStyle = wg;
+        pctx.fillRect(pipeStart, yNew - 23, pipeW, 46);
+      }
+
+      // Atomic labeled structured capsules on Orrery conduit
+      for (const cap of orreryCapsules) {
+        cap.x = (cap.x + 0.0021 * speedMult) % 1;
+        const px = pipeStart + 32 + cap.x * (pipeW - 64);
+        pctx.shadowColor = cap.color;
+        pctx.shadowBlur = 12 + burstBoost * 8 + dreamWave * 8;
+        pctx.fillStyle = '#12141e';
+        pctx.strokeStyle = cap.color;
+        pctx.lineWidth = 1.4;
+        pctx.beginPath();
+        pctx.roundRect(px - 28, yNew - 11, 56, 22, 11);
+        pctx.fill();
+        pctx.stroke();
+
+        pctx.shadowBlur = 0;
+        pctx.font = '600 9px "JetBrains Mono", monospace';
+        pctx.fillStyle = cap.color;
+        pctx.textAlign = 'center';
+        pctx.fillText(cap.label, px, yNew + 3.2);
+      }
+      pctx.restore();
+
+      requestAnimationFrame(renderPipes);
+    }
+
+    // =======================================================================
+    // 3. INTERACTIVE 3D COMPANION ROSTER & PERSONALITY STUDIO
+    // =======================================================================
+    const AVATARS = [
+      { id: 'vroid-shino', cat: 'vroid', img: 'assets/avatars/vroid-shino.jpg', zhName: '千駄谷筱', enName: 'Shino', zhTag: '知性学姐', enTag: 'Calm Senior', zhDesc: '绀蓝长直发蓝领结学院系美少女，沉静知性。', enDesc: 'Long navy-black hair & blue ribbon, composed academy elegance.' },
+      { id: 'vroid-chinatsu', cat: 'vroid', img: 'assets/avatars/vroid-chinatsu.jpg', zhName: '千夏', enName: 'Chinatsu', zhTag: '街头甜酷', enTag: 'Streetwear', zhDesc: '紫黑挑染发夹街头甜酷少女，表情灵动可爱。', enDesc: 'Purple-teal streaked hair, clips & choker, lively and expressive.' },
+      { id: 'vroid-hoshiri', cat: 'vroid', img: 'assets/avatars/vroid-hoshiri.jpg', zhName: '星璃', enName: 'Hoshiri', zhTag: '温柔治愈', enTag: 'Warm Knit', zhDesc: '暖棕短发蝴蝶结针织衫系治愈少女，温柔贴心。', enDesc: 'Cozy knit cardigan with ribbons, warm and comforting.' },
+      { id: 'vroid-victoria', cat: 'vroid', img: 'assets/avatars/vroid-victoria.jpg', zhName: '维多利亚', enName: 'Victoria', zhTag: '优雅公主', enTag: 'Blonde Grace', zhDesc: '金发薄荷缎带优雅少女，精致灵动气质出众。', enDesc: 'Golden hair with mint ribbon accents, poised and refined.' },
+      { id: 'vroid-vita', cat: 'vroid', img: 'assets/avatars/vroid-vita.jpg', zhName: '维塔', enName: 'Vita', zhTag: '赛博异瞳', enTag: 'Cyber Nova', zhDesc: '银白短发异色瞳未来机能少女，飒爽灵动。', enDesc: 'Silver short hair, amber & cyan eyes, futuristic energy.' },
+      { id: 'vroid-vivi', cat: 'vroid', img: 'assets/avatars/vroid-vivi.jpg', zhName: '薇薇', enName: 'Vivi', zhTag: '森系甜妹', enTag: 'Woodland', zhDesc: '暖棕齐肩短发清澈青眸少女，软萌治愈。', enDesc: 'Warm brown bob & cyan eyes, sweet and soothing.' },
+      { id: 'vroid-shibu', cat: 'vroid', img: 'assets/avatars/vroid-shibu.jpg', zhName: '千駄谷涩', enName: 'Shibu', zhTag: '元气学院', enTag: 'Upbeat', zhDesc: '利落绀蓝短发橙领结活力女生，明朗直率。', enDesc: 'Crisp short navy hair & orange bow, bright and energetic.' },
+      { id: 'vroid-darkness-shibu', cat: 'vroid', img: 'assets/avatars/vroid-darkness-shibu.jpg', zhName: '暗夜涩', enName: 'Dark Shibu', zhTag: '哥特御姐', enTag: 'Gothic', zhDesc: '绯红短发暗黑蕾丝哥特系御姐，冷艳护短。', enDesc: 'Crimson short hair & dark lace, cool and fiercely protective.' },
+      { id: 'vroid-ren', cat: 'vroid', img: 'assets/avatars/vroid-ren.jpg', zhName: '凛', enName: 'Ren', zhTag: '高冷酷哥', enTag: 'Cool Male', zhDesc: '黑发绯眸街头机能风冷峻男生，松弛可靠。', enDesc: 'Dark hair, crimson eyes & techwear collar, relaxed & dependable.' },
+      { id: 'vroid-fumiriya', cat: 'vroid', img: 'assets/avatars/vroid-fumiriya.jpg', zhName: '樱田芙米', enName: 'Fumiriya', zhTag: '阳光学长', enTag: 'Sunny Male', zhDesc: '暖棕短发橙领带阳光系学长，温暖靠谱。', enDesc: 'Warm brown hair & orange tie, approachable campus senior.' },
+      { id: 'ai-claude', cat: 'ai', img: 'assets/avatars/ai-claude.jpg', zhName: '克洛德娘', enName: 'Claude Girl', zhTag: '陶土温雅', enTag: 'Terracotta', zhDesc: '温暖人文气质的 Claude 3D 拟人形象。', enDesc: 'Warm editorial 3D persona inspired by Claude.' },
+      { id: 'ai-qwen', cat: 'ai', img: 'assets/avatars/ai-qwen.jpg', zhName: '通义千问娘', enName: 'Qwen Girl', zhTag: '星紫灵动', enTag: 'Starlit', zhDesc: '高能多模态 Qwen 3D 拟人伴侣。', enDesc: 'Vibrant starlit 3D persona inspired by Qwen.' },
+      { id: 'ai-deepseek', cat: 'ai', img: 'assets/avatars/ai-deepseek.jpg', zhName: '深求蓝鲸娘', enName: 'DeepSeek', zhTag: '深海推理', enTag: 'Deep Blue', zhDesc: '冷静深海蓝推理系 DeepSeek 3D 拟人形象。', enDesc: 'Deep-ocean reasoning 3D persona inspired by DeepSeek.' },
+      { id: 'ai-ernie', cat: 'ai', img: 'assets/avatars/ai-ernie.jpg', zhName: '文心一言娘', enName: 'ERNIE Girl', zhTag: '国风科技', enTag: 'Azure Tech', zhDesc: '无骨骼 GLB 自动绑定完美运行的 3D 拟人形象。', enDesc: 'Auto-rigged GLB 3D persona with full 18-action motion.' },
+      { id: 'ai-kimi', cat: 'ai', img: 'assets/avatars/ai-kimi.jpg', zhName: '月之暗面娘', enName: 'Kimi Girl', zhTag: '月影长文', enTag: 'Moonlit', zhDesc: '银月轻盈长上下文 Kimi 3D 拟人形象。', enDesc: 'Silver moonlit 3D persona inspired by Kimi.' },
+      { id: 'ai-glm', cat: 'ai', img: 'assets/avatars/ai-glm.jpg', zhName: '智谱清言娘', enName: 'GLM Girl', zhTag: '清透学院', enTag: 'Crystal', zhDesc: '清透学院系 GLM 3D 拟人伴侣。', enDesc: 'Crystal-clear academy 3D persona inspired by GLM.' },
+      { id: 'ai-codex', cat: 'ai', img: 'assets/avatars/ai-codex.jpg', zhName: '代码引擎娘', enName: 'Codex Girl', zhTag: '极客架构', enTag: 'Code Craft', zhDesc: '专注工程编译的极客 3D 拟人搭档。', enDesc: 'Engineering-focused 3D companion inspired by Codex.' },
+      { id: 'ai-doubao', cat: 'ai', img: 'assets/avatars/ai-doubao.jpg', zhName: '豆包元气娘', enName: 'Doubao Girl', zhTag: '元气甜心', enTag: 'Bright Pop', zhDesc: '元气亲和的日常陪伴系 3D 拟人形象。', enDesc: 'Bright everyday companion 3D persona inspired by Doubao.' }
+    ];
+
+    const PERSONAS = [
+      { id: 'warm', zh: '温柔治愈', en: 'Warm', zhLine: '辛苦啦～我已经把今天的思考链和产物版本都稳稳存好了，要不要先喝口水再继续？', enLine: 'You worked so hard! I saved all your thinking chains and artifact versions safely — take a sip of water?' },
+      { id: 'tsundere', zh: '傲娇毒舌', en: 'Tsundere', zhLine: '哼，才不是特意替你备份到 WebDAV 呢！只是怕你换 Mac 的时候把历史记录全弄丢罢了！', enLine: 'Hmph, I did not sync your sessions over WebDAV just for you! I just hate seeing you lose checkpoints!' },
+      { id: 'energetic', zh: '元气活泼', en: 'Energetic', zhLine: '耶！144 项测试全绿通过！接下来要写代码、做 PPT 还是让我陪你复盘今日日程？', enLine: 'Yay! All tests passed! Shall we code, build a live slide deck, or review your daily schedule?' },
+      { id: 'scholar', zh: '理性学者', en: 'Scholar', zhLine: '当前 KV-Cache 命中率 94.6%，Auto-Dreaming 已将昨晚 3 条关键偏好晋升至长期记忆库。', enLine: 'KV-Cache hit rate sits at 94.6%. Auto-Dreaming promoted 3 key preferences into your durable vault.' },
+      { id: 'playful', zh: '俏皮机灵', en: 'Playful', zhLine: '偷偷告诉你，我周围透明的地方都能直接穿透点后面按钮哦，不过戳我本体的手感依然满格～', enLine: 'Psst — clicks pass right through my transparent edges to apps behind me, though poking me directly still works!' },
+      { id: 'chill', zh: '佛系松弛', en: 'Chill', zhLine: '不着急，慢慢来。日程空着也没关系，想做什么随时告诉我，我会一直在这里陪着你。', enLine: 'No rush at all. An open schedule is peaceful — tell me whenever something comes up, I am right here.' },
+      { id: 'custom', zh: '自定义人设', en: 'Custom', zhLine: '已加载你的 4,000 字专属系统人设：称呼习惯、专业领域、主动关怀节奏与口头禅全量生效。', enLine: '4,000-character Custom Persona active: bespoke relationship tone, habits, domain expertise & care cadence.' }
+    ];
+
+    const ACTIONS = [
+      { id: 'blow_kiss', zh: '飞吻', en: 'Blow Kiss', moodZh: '💗 粘人 · AFFECTIONATE', moodEn: '💗 AFFECTIONATE', zhAct: '（抬手轻点唇畔，微微侧头送出一个温柔的飞吻，眉眼弯弯笑了起来）', enAct: '(Lifts hand to lips, tilts head gently, and sends a warm flying kiss with sparkling eyes)' },
+      { id: 'wave', zh: '挥手', en: 'Wave', moodZh: '✨ 开心 · HAPPY', moodEn: '✨ HAPPY', zhAct: '（身体轻盈前倾，高举右手热情挥动，眼睛亮晶晶地看着你）', enAct: '(Leans forward brightly and waves with coordinated head tilt and cheerful smile)' },
+      { id: 'celebrate', zh: '欢呼', en: 'Celebrate', moodZh: '🎉 雀跃 · ECSTATIC', moodEn: '🎉 ECSTATIC', zhAct: '（双臂舒展高举轻轻跃起，裙摆与发丝同步轻扬，元气满满为你喝彩）', enAct: '(Raises both arms in a joyful celebratory bounce with synchronized expression and sway)' },
+      { id: 'heart', zh: '比心', en: 'Heart', moodZh: '💖 害羞 · SHY', moodEn: '💖 SHY', zhAct: '（双手在胸前比出一个小小的爱心，脸颊泛起一点点害羞的红晕）', enAct: '(Forms a gentle heart gesture at chest height with a soft blush and shy smile)' },
+      { id: 'think', zh: '托腮思考', en: 'Think', moodZh: '🧠 专注 · FOCUSED', moodEn: '🧠 FOCUSED', zhAct: '（指尖轻托下巴，微微抬头凝神思索，帮你梳理下一步执行方案）', enAct: '(Rests fingers thoughtfully near chin, tilting gaze upward to plan the next step)' },
+      { id: 'sleepy', zh: '犯困小憩', en: 'Sleepy', moodZh: '🌙 犯困 · SLEEPY', moodEn: '🌙 SLEEPY', zhAct: '（轻轻打了个小哈欠，眼皮微微垂下，提醒你也别熬太晚记得早点休息）', enAct: '(Lets out a soft yawn with drooping eyelids, reminding you not to stay up too late)' }
+    ];
+
+    let avFilter = 'all';
+    let selectedAvatarId = 'vroid-shino';
+    let selectedPersonaId = 'warm';
+    let selectedActionId = null;
+
+    const avGridEl = document.getElementById('avatar-grid');
+    const petPortrait = document.getElementById('pet-portrait');
+    const petPortraitWrap = document.getElementById('pet-portrait-wrap');
+    const petMoodBadge = document.getElementById('pet-mood-badge');
+    const petNameEl = document.getElementById('pet-name');
+    const petArchetypeEl = document.getElementById('pet-archetype');
+    const petBubbleEl = document.getElementById('pet-bubble');
+    const personaPillsEl = document.getElementById('persona-pills');
+    const actionPillsEl = document.getElementById('action-pills');
+    const vitalBondEl = document.getElementById('vital-bond');
+
+    function renderCompanionStudio() {
+      const zh = currentLang === 'zh';
+      const list = AVATARS.filter(a => avFilter === 'all' || a.cat === avFilter);
+      avGridEl.classList.toggle('cols-4', avFilter === 'ai');
+      avGridEl.classList.toggle('cols-5', avFilter === 'vroid');
+      avGridEl.innerHTML = '';
+      for (const av of list) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'av-card' + (av.id === selectedAvatarId ? ' active' : '');
+        btn.innerHTML = `
+          <img class="av-thumb" src="${av.img}" alt="${zh ? av.zhName : av.enName}" />
+          <div class="av-meta">
+            <div class="av-name">${zh ? av.zhName : av.enName}</div>
+            <div class="av-tag">${zh ? av.zhTag : av.enTag}</div>
+          </div>`;
+        btn.addEventListener('click', () => {
+          selectedAvatarId = av.id;
+          triggerPortraitPop();
+          renderCompanionStudio();
+        });
+        avGridEl.appendChild(btn);
+      }
+
+      const curAv = AVATARS.find(a => a.id === selectedAvatarId) || AVATARS[0];
+      const curPer = PERSONAS.find(p => p.id === selectedPersonaId) || PERSONAS[0];
+      const curAct = ACTIONS.find(a => a.id === selectedActionId) || null;
+
+      petPortrait.src = curAv.img;
+      petNameEl.textContent = `${curAv.zhName} · ${curAv.enName}`;
+      petArchetypeEl.textContent = zh ? curAv.zhDesc : curAv.enDesc;
+      vitalBondEl.textContent = zh ? '灵魂搭档' : 'Soul Partner';
+
+      if (curAct) {
+        petMoodBadge.textContent = zh ? curAct.moodZh : curAct.moodEn;
+        petBubbleEl.textContent = `${zh ? curAct.zhAct : curAct.enAct}  ${zh ? curPer.zhLine : curPer.enLine}`;
+      } else {
+        petMoodBadge.textContent = zh ? '✨ 开心 · HAPPY' : '✨ HAPPY';
+        petBubbleEl.textContent = zh ? curPer.zhLine : curPer.enLine;
+      }
+
+      personaPillsEl.innerHTML = '';
+      for (const p of PERSONAS) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'mini-pill' + (p.id === selectedPersonaId ? ' active' : '');
+        b.textContent = zh ? p.zh : p.en;
+        b.addEventListener('click', () => {
+          selectedPersonaId = p.id;
+          renderCompanionStudio();
+        });
+        personaPillsEl.appendChild(b);
+      }
+
+      actionPillsEl.innerHTML = '';
+      for (const act of ACTIONS) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'mini-pill action-btn' + (act.id === selectedActionId ? ' active' : '');
+        b.textContent = zh ? act.zh : act.en;
+        b.addEventListener('click', () => {
+          selectedActionId = act.id;
+          triggerPortraitPop();
+          renderCompanionStudio();
+        });
+        actionPillsEl.appendChild(b);
+      }
+    }
+
+    function triggerPortraitPop() {
+      petPortraitWrap.classList.remove('action-pop');
+      void petPortraitWrap.offsetWidth;
+      petPortraitWrap.classList.add('action-pop');
+      setTimeout(() => petPortraitWrap.classList.remove('action-pop'), 320);
+    }
+
+    document.querySelectorAll('.filter-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.filter-btn').forEach(x => x.classList.remove('active'));
+        btn.classList.add('active');
+        avFilter = btn.dataset.avFilter;
+        renderCompanionStudio();
+      });
+    });
+
+    // =======================================================================
+    // 4. SPATIAL 3D TILT PRODUCT SHOWCASE
+    // =======================================================================
+    const SHOTS = {
+      home: {
+        src: 'assets/workstation-home.png',
+        showInset: false,
+        tag: 'Native Tauri v2 · Multi-Model',
+        zh: '极简原生 macOS 多模型工作台：自由接入 Claude、OpenAI、Qwen、DeepSeek、Gemini 或 Ollama，零厂商绑定，所有模型同等享受完整工具链。',
+        en: 'Calm native macOS multi-model workspace: plug in Claude, OpenAI, Qwen, DeepSeek, Gemini, or Ollama with full flagship parity and zero vendor lock-in.'
+      },
+      companion: {
+        src: 'assets/companion-studio.png',
+        showInset: true,
+        tag: 'Eternal Single-Session · 3D Pet',
+        zh: '私人伴侣专属工作台与 3D 透明悬浮窗：实时情绪、羁绊成长、三项状态值、8 种快捷互动，外加实时工具调用过程时间线。',
+        en: 'Dedicated Personal Companion Studio + live 3D transparent macOS floating avatar with real-time emotions, vitals, bond tiers, and live tool-call timelines.'
+      },
+      persona: {
+        src: 'assets/companion-persona.png',
+        showInset: true,
+        tag: '26 Bundled 3D Models · 7 Personas',
+        zh: '3D 形象与性格工坊：10 款 VRoid 男女模型 + 8 款 AI 拟人娘 + 8 款 3D 萌宠内置秒切，支持一键导入任意 .vrm / .glb 与 4,000 字自定义人设。',
+        en: 'Avatar & Persona Studio: switch across 26 bundled 3D characters & pets instantly, drop in custom .vrm/.glb models, and craft 4,000-character custom personas.'
+      },
+      schedule: {
+        src: 'assets/companion-schedule.png',
+        showInset: false,
+        tag: 'Proactive Care · Apple Calendar',
+        zh: '今日日程主动规划：空日程每日温柔询问「今天打算干嘛」，口述自动排程、提前 + 准点提醒，并同步 macOS 日历与提醒事项。',
+        en: 'Proactive Daily Schedule: automatic empty-day check-in, natural-language scheduling, advance + on-time alerts, and Apple Calendar/Reminders integration.'
+      },
+      slides: {
+        src: 'assets/workbench-slides.png',
+        showInset: false,
+        tag: '16:9 Live PPT · 4-Format Export',
+        zh: '逐页幻灯片与 Office 套件：按 ⌘\\ 展开右侧工作台，16:9 逐页生成并自动排版质检，一键导出可编辑 .pptx / .pdf / .html / .md。',
+        en: 'Live Slides & Office Studio: toggle right workbench with ⌘\\, watch 16:9 decks build with layout checks, and export natively to .pptx, .pdf, .html, or .md.'
+      },
+      browser: {
+        src: 'assets/workbench-browser.png',
+        showInset: false,
+        tag: 'Self-Verifying Browser · Visual QA',
+        zh: '内置自检浏览器：在对话旁直接预览本地/在线网页，支持原生网页 / AI 精读切换，一键让 AI「检查效果」与「总结此页」。',
+        en: 'Built-in Self-Verifying Browser: preview local web apps beside chat with AI Reader mode and one-click visual inspection & summarization.'
+      }
+    };
+
+    const tiltArena = document.getElementById('tilt-arena');
+    const tiltCard = document.getElementById('tilt-card');
+    const tiltSheen = document.getElementById('tilt-sheen');
+    const shotImg = document.getElementById('shot-img');
+    const petInset = document.getElementById('pet-inset');
+    const shotZh = document.getElementById('shot-zh');
+    const shotEn = document.getElementById('shot-en');
+    const shotTag = document.getElementById('shot-tag');
+
+    tiltArena.addEventListener('pointermove', e => {
+      const rect = tiltCard.getBoundingClientRect();
+      const nx = (e.clientX - rect.left) / rect.width;
+      const ny = (e.clientY - rect.top) / rect.height;
+      const rx = (0.5 - ny) * 11;
+      const ry = (nx - 0.5) * 13;
+      tiltCard.style.transform = `rotateX(${rx.toFixed(2)}deg) rotateY(${ry.toFixed(2)}deg)`;
+      tiltSheen.style.background = `radial-gradient(620px circle at ${(nx * 100).toFixed(1)}% ${(ny * 100).toFixed(1)}%, rgba(255,255,255,0.16), transparent 55%)`;
+    });
+    tiltArena.addEventListener('pointerleave', () => {
+      tiltCard.style.transform = 'rotateX(4deg) rotateY(-4deg)';
+      tiltSheen.style.background = 'radial-gradient(600px circle at 50% 0%, rgba(255,255,255,0.12), transparent 55%)';
+    });
+
+    document.querySelectorAll('.shot-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const s = SHOTS[btn.dataset.shot];
+        if (!s) return;
+        document.querySelectorAll('.shot-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        shotImg.style.opacity = '0.3';
+        setTimeout(() => {
+          shotImg.src = s.src;
+          shotTag.textContent = s.tag;
+          shotZh.textContent = s.zh;
+          shotEn.textContent = s.en;
+          petInset.classList.toggle('hidden', !s.showInset);
+          shotImg.style.opacity = '1';
+        }, 90);
+      });
+    });
+
+    // =======================================================================
+    // 5. INTERACTIVE 4-MODE QUICK START & CUSTOMIZATION WORKBENCH
+    // =======================================================================
+    const st = {
+      mode: 'dmg',
+      withDevCert: true,
+      avatarName: 'Sakura (3D)',
+      avatarKind: 'vrm',
+      avatarFile: 'sakura.vrm',
+      avatarZoom: '1.0',
+      webdavPreset: 'nextcloud'
+    };
+
+    const WEBDAV_PRESETS = {
+      nextcloud: {
+        endpoint: 'https://cloud.example.com/remote.php/dav/files/<user>/',
+        dir: '/Orrery-Sync',
+        note: '# Nextcloud / OwnCloud standard RFC 4918 WebDAV'
+      },
+      nas: {
+        endpoint: 'https://nas.local:5006/',
+        dir: '/home/Orrery-Sync',
+        note: '# Synology DSM / QNAP / TrueNAS WebDAV Server (LAN or Tailscale)'
+      },
+      selfhost: {
+        endpoint: 'https://dav.yourdomain.com/',
+        dir: '/Orrery-Sync',
+        note: '# Alist / Caddy / Nginx / S3-WebDAV Gateway'
+      },
+      nutstore: {
+        endpoint: 'https://dav.jianguoyun.com/dav/',
+        dir: '/Orrery-Sync',
+        note: '# Nutstore (坚果云) App Password WebDAV'
+      }
+    };
+
+    const controlsEl = document.getElementById('inst-controls');
+    const outEl = document.getElementById('inst-out');
+    const labelEl = document.getElementById('inst-label');
+    const noteEl = document.getElementById('inst-note');
+    const copyBtn = document.getElementById('inst-copy');
+
+    function buildCmd() {
+      if (st.mode === 'dmg') {
+        return `# 1. Download latest macOS DMG from GitHub Releases\nopen https://github.com/dongZheX/Orrery/releases/latest\n\n# 2. Drag Orrery.app to /Applications, then clear quarantine on first launch\nxattr -cr /Applications/Orrery.app\nopen /Applications/Orrery.app`;
+      }
+      if (st.mode === 'source') {
+        const certLine = st.withDevCert
+          ? `\n# Create persistent local signing cert (keeps macOS Accessibility/Screen Recording TCC grants across rebuilds)\n./scripts/setup-dev-cert.sh`
+          : '';
+        return `git clone https://github.com/dongZheX/Orrery.git\ncd Orrery${certLine}\n./scripts/build-standalone.sh\nopen /Applications/Orrery.app`;
+      }
+      if (st.mode === 'avatar') {
+        const zoomNum = Number.parseFloat(st.avatarZoom) || 1.0;
+        const json = JSON.stringify(
+          {
+            name: st.avatarName || 'My Avatar',
+            kind: st.avatarKind,
+            entry_file: st.avatarFile || `model.${st.avatarKind}`,
+            camera_offset_y: 0.0,
+            camera_zoom: zoomNum
+          },
+          null,
+          2
+        );
+        return `# Drop into ~/Library/Application Support/claude-rust/avatars/<pack>/avatar.json\n${json}`;
+      }
+      const preset = WEBDAV_PRESETS[st.webdavPreset] || WEBDAV_PRESETS.nextcloud;
+      return `${preset.note}\n# Configure inside Orrery → Settings → WebDAV Cloud Sync\nEndpoint:   ${preset.endpoint}\nRemote Dir: ${preset.dir}\nUsername:   <your-webdav-user>\nPassword:   <app-password>  # Sealed locally in macOS Keychain, never uploaded`;
+    }
+
+    function renderInstaller() {
+      const zh = currentLang === 'zh';
+      controlsEl.innerHTML = '';
+
+      if (st.mode === 'dmg') {
+        labelEl.textContent = zh ? 'macOS 13+ · 开箱内置全部 26 款 3D 形象' : 'macOS 13+ · All 26 3D Avatars Bundled';
+        noteEl.innerHTML = zh
+          ? `<h4>为什么推荐直接装 DMG？</h4><ul class="note-ul">
+              <li>内置打包全部 <strong>10 款 VRoid + 8 款 AI 娘 + 8 款 3D 萌宠</strong>，零下载秒切</li>
+              <li>原生 Rust + Tauri v2 引擎，告别 Electron 内存臃肿</li>
+              <li>首次填入任意 Claude / OpenAI / Qwen / DeepSeek / Ollama Key 即可开启完整体验</li>
+              <li>可在设置中一键把全部 API Key 与 WebDAV 密码封存进 <strong>macOS Keychain</strong></li>
+            </ul>`
+          : `<h4>Why start with the pre-built DMG?</h4><ul class="note-ul">
+              <li>All <strong>26 bundled 3D characters &amp; pets</strong> included out of the box — zero downloads</li>
+              <li>Lightweight native Rust + Tauri v2 desktop binary</li>
+              <li>Plug in Claude, OpenAI, Qwen, DeepSeek, Gemini, or local Ollama in seconds</li>
+              <li>One-click <strong>macOS Keychain</strong> sealing for all API keys &amp; sync passwords</li>
+            </ul>`;
+      } else if (st.mode === 'source') {
+        labelEl.textContent = zh ? '需要 Rust stable · Node.js 20+ · pnpm' : 'Requires Rust stable · Node.js 20+ · pnpm';
+        controlsEl.innerHTML = `
+          <label class="opt-row">
+            <input type="checkbox" id="f-cert" ${st.withDevCert ? 'checked' : ''} />
+            <span>${zh ? '创建本地持久化签名证书（Orrery Local Dev · 重编译不丢屏控权限）' : 'Create persistent local signing cert (keeps macOS TCC permissions across rebuilds)'}</span>
+          </label>`;
+        document.getElementById('f-cert').addEventListener('change', e => {
+          st.withDevCert = e.target.checked;
+          outEl.textContent = buildCmd();
+        });
+        noteEl.innerHTML = zh
+          ? `<h4>源码构建脚本会自动完成</h4><ul class="note-ul">
+              <li>编译 React/TypeScript 前端与 Rust <code>claude-rust-desktop</code> 二进制</li>
+              <li>自动打包 <code>/Applications/Orrery.app</code>，支持 Spotlight / Alfred 直搜启动</li>
+              <li>若启用 <code>setup-dev-cert.sh</code>，使用固定证书签名，macOS 辅助功能与录屏权限长期生效</li>
+              <li>自动清理过期 Cargo 缓存，节省磁盘空间</li>
+            </ul>`
+          : `<h4>What build-standalone.sh handles</h4><ul class="note-ul">
+              <li>Builds the React/TS frontend and native Rust desktop binary</li>
+              <li>Installs <code>/Applications/Orrery.app</code> ready for Spotlight &amp; Alfred</li>
+              <li>Signs with persistent <code>Orrery Local Dev</code> identity so macOS CUA permissions survive rebuilds</li>
+              <li>Auto-prunes stale Cargo artifacts to save disk space</li>
+            </ul>`;
+      } else if (st.mode === 'avatar') {
+        labelEl.textContent = zh ? '零代码 3D 模型配置生成器（支持 VRM & 无骨骼 GLB 自动绑定）' : 'Zero-Code Avatar Pack Generator (VRM & Auto-Rigged GLB)';
+        controlsEl.innerHTML = `
+          <div class="fields">
+            <div class="field"><label>${zh ? '形象名称' : 'Avatar Name'}</label><input type="text" id="f-av-name" value="${st.avatarName}" /></div>
+            <div class="field"><label>${zh ? '模型格式' : 'Model Format'}</label>
+              <select id="f-av-kind">
+                <option value="vrm" ${st.avatarKind === 'vrm' ? 'selected' : ''}>VRM (.vrm)</option>
+                <option value="glb" ${st.avatarKind === 'glb' ? 'selected' : ''}>Blender GLB (.glb · Auto-Rig)</option>
+              </select>
+            </div>
+            <div class="field"><label>${zh ? '入口文件名' : 'Entry Filename'}</label><input type="text" id="f-av-file" value="${st.avatarFile}" /></div>
+            <div class="field"><label>${zh ? '相机缩放 (camera_zoom)' : 'Camera Zoom'}</label><input type="text" id="f-av-zoom" value="${st.avatarZoom}" /></div>
+          </div>`;
+        document.getElementById('f-av-name').addEventListener('input', e => { st.avatarName = e.target.value; outEl.textContent = buildCmd(); });
+        document.getElementById('f-av-kind').addEventListener('change', e => {
+          st.avatarKind = e.target.value;
+          st.avatarFile = st.avatarFile.replace(/\.(vrm|glb)$/i, `.${st.avatarKind}`);
+          document.getElementById('f-av-file').value = st.avatarFile;
+          outEl.textContent = buildCmd();
+        });
+        document.getElementById('f-av-file').addEventListener('input', e => { st.avatarFile = e.target.value; outEl.textContent = buildCmd(); });
+        document.getElementById('f-av-zoom').addEventListener('input', e => { st.avatarZoom = e.target.value; outEl.textContent = buildCmd(); });
+        noteEl.innerHTML = zh
+          ? `<h4>全模型通用 3D 动作迁移</h4><ul class="note-ul">
+              <li>标准 <code>.vrm</code> 自动接入骨骼 + 表情 BlendShape + 弹簧头发物理</li>
+              <li>无骨骼 <code>.glb</code> 自动执行人形蒙皮绑定，立即可用全部 <strong>18 套协同动作</strong></li>
+              <li>也可在伴侣面板直接点「导入 3D / 形象」一步导入，并支持最高 <strong>50 MiB</strong> 自定义模型自动云同步</li>
+            </ul>`
+          : `<h4>Universal 3D Motion Portability</h4><ul class="note-ul">
+              <li>Standard <code>.vrm</code> models get native humanoid bones, expressions &amp; spring hair physics</li>
+              <li>Unrigged <code>.glb</code> meshes are auto-rigged at load time to run all <strong>18 coordinated actions</strong></li>
+              <li>Or click Import inside Companion Studio — custom models up to <strong>50 MiB</strong> sync via WebDAV</li>
+            </ul>`;
+      } else {
+        labelEl.textContent = zh ? '标准 RFC 4918 WebDAV · 10 大域双向同步 · 零密钥外泄' : 'Standard RFC 4918 WebDAV · 10-Domain Bidirectional Sync · Zero Secret Leak';
+        controlsEl.innerHTML = `
+          <div class="fields" style="grid-template-columns: 1fr;">
+            <div class="field"><label>${zh ? '选择任意标准 WebDAV 服务端点示例' : 'Pick any RFC 4918 WebDAV host example'}</label>
+              <select id="f-dav-preset">
+                <option value="nextcloud" ${st.webdavPreset === 'nextcloud' ? 'selected' : ''}>Nextcloud / OwnCloud</option>
+                <option value="nas" ${st.webdavPreset === 'nas' ? 'selected' : ''}>${zh ? '群晖 Synology / 威联通 QNAP NAS' : 'Synology / QNAP NAS'}</option>
+                <option value="selfhost" ${st.webdavPreset === 'selfhost' ? 'selected' : ''}>${zh ? 'Alist / Caddy / 自建 WebDAV' : 'Alist / Self-Hosted WebDAV'}</option>
+                <option value="nutstore" ${st.webdavPreset === 'nutstore' ? 'selected' : ''}>${zh ? '坚果云 (Nutstore)' : 'Nutstore (坚果云)'}</option>
+              </select>
+            </div>
+          </div>`;
+        document.getElementById('f-dav-preset').addEventListener('change', e => {
+          st.webdavPreset = e.target.value;
+          outEl.textContent = buildCmd();
+        });
+        noteEl.innerHTML = zh
+          ? `<h4>WebDAV 同步覆盖的全部 10 大域</h4><div class="sync-grid">
+              <div class="s-chip"><strong>完整会话 + 思考链</strong><span>messages + thinking + tombstones</span></div>
+              <div class="s-chip"><strong>产物全版本 &amp; 回滚点</strong><span>artifact_versions + checkpoints</span></div>
+              <div class="s-chip"><strong>轨迹与任务清单</strong><span>trajectory + checklist</span></div>
+              <div class="s-chip"><strong>长期记忆 &amp; DREAMS.md</strong><span>memory_vault + auto markdown</span></div>
+              <div class="s-chip"><strong>3D 伴侣 &amp; 日程</strong><span>pet_state + custom avatars</span></div>
+              <div class="s-chip"><strong>附件 Blobs &amp; 脱敏配置</strong><span>SHA-256 blobs + 0 API keys</span></div>
+            </div>`
+          : `<h4>All 10 Synced WebDAV Domains</h4><div class="sync-grid">
+              <div class="s-chip"><strong>Sessions + Thinking</strong><span>messages + thinking + tombstones</span></div>
+              <div class="s-chip"><strong>Versions &amp; Checkpoints</strong><span>artifact_versions + file rollbacks</span></div>
+              <div class="s-chip"><strong>Trajectory &amp; Checklist</strong><span>Harness logs + task plans</span></div>
+              <div class="s-chip"><strong>Memory &amp; DREAMS.md</strong><span>memory_vault + disk diary</span></div>
+              <div class="s-chip"><strong>Companion &amp; Avatars</strong><span>pet_state + schedules + 3D packs</span></div>
+              <div class="s-chip"><strong>Blobs &amp; Safe Settings</strong><span>SHA-256 blobs + 0 API key leak</span></div>
+            </div>`;
+      }
+      outEl.textContent = buildCmd();
+    }
+
+    document.querySelectorAll('.mode-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.mode-btn').forEach(x => x.classList.remove('active'));
+        btn.classList.add('active');
+        st.mode = btn.dataset.inst;
+        renderInstaller();
+      });
+    });
+
+    async function copyText(text, btn) {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      const prev = btn.innerHTML;
+      btn.textContent = currentLang === 'zh' ? '已复制 ✓' : 'Copied ✓';
+      setTimeout(() => { btn.innerHTML = prev; }, 1500);
+    }
+
+    document.querySelectorAll('[data-copy]').forEach(btn => {
+      btn.addEventListener('click', () => copyText(btn.dataset.copy, btn));
+    });
+    copyBtn.addEventListener('click', () => copyText(buildCmd(), copyBtn));
+
+    function setLang(lang) {
+      currentLang = lang;
+      htmlEl.setAttribute('data-lang', lang);
+      htmlEl.setAttribute('lang', lang === 'zh' ? 'zh-CN' : 'en');
+      localStorage.setItem('orrery_site_lang', lang);
+      document.querySelectorAll('.lang-btn').forEach(b => b.classList.toggle('active', b.dataset.setLang === lang));
+      updateNarration();
+      renderCompanionStudio();
+      renderInstaller();
+    }
+
+    document.querySelectorAll('.lang-btn').forEach(b => {
+      b.addEventListener('click', () => setLang(b.dataset.setLang));
+    });
+
+    setLang(currentLang);
+    requestAnimationFrame(renderPipes);
+  </script>
+</body>
+</html>
