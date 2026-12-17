@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
 import {
   Bell,
   BellRing,
@@ -50,6 +51,7 @@ import {
 } from "lucide-react";
 import { api, isTauriRuntime } from "../api";
 import type {
+  AgentEvent,
   CompanionCareConfig,
   CompanionMaintenanceReport,
   CompanionReminder,
@@ -100,8 +102,11 @@ import {
 import { AI_CHARACTER_3D_AVATARS } from "../utils/aiCharacterAvatars";
 import {
   mapPetInteractionToAction,
+  mapToolToAvatarAction,
+  MOTION_PACKS,
   nextClickReactionAction,
   THREE_AVATAR_ACTIONS,
+  type MotionPackId,
   type ThreeAvatarAction,
 } from "../utils/avatarMotionEngine";
 
@@ -498,10 +503,52 @@ export function PersonalAgentView({
     null
   );
   const [avatarActionNonce, setAvatarActionNonce] = useState(0);
+  const [motionPack, setMotionPack] = useState<MotionPackId>("daily");
   const trigger3DAction = useCallback((act: ThreeAvatarAction) => {
     setAvatarAction(act);
     setAvatarActionNonce((n) => n + 1);
   }, []);
+
+  // Drive expressive 3D motions on the studio portrait during live agent tool calls & completions
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let hadToolsInRound = false;
+    let triggeredThinkInRound = false;
+    const unlisten = listen<AgentEvent>("agent-event", (ev) => {
+      const e = ev.payload;
+      if (
+        pet.personal_session_id &&
+        "session_id" in e &&
+        e.session_id &&
+        e.session_id !== pet.personal_session_id
+      ) {
+        return;
+      }
+      if (e.type === "message_start") {
+        hadToolsInRound = false;
+        triggeredThinkInRound = false;
+      } else if (e.type === "thinking_delta") {
+        if (!triggeredThinkInRound) {
+          triggeredThinkInRound = true;
+          trigger3DAction("think");
+        }
+      } else if (e.type === "tool_call_start") {
+        hadToolsInRound = true;
+        trigger3DAction(mapToolToAvatarAction(e.name, e.input));
+      } else if (e.type === "message_done") {
+        if (!hadToolsInRound) {
+          trigger3DAction(Math.random() < 0.5 ? "cheer" : "wink");
+        }
+        hadToolsInRound = false;
+      } else if (e.type === "error") {
+        hadToolsInRound = false;
+        trigger3DAction("surprised");
+      }
+    });
+    return () => {
+      unlisten.then((u) => u());
+    };
+  }, [pet.personal_session_id, trigger3DAction]);
   const [speechLine, setSpeechLine] = useState<string>(
     pet.last_interaction_line?.trim() ||
       getPersonalityBubble(pet.personality, "idle")
@@ -2109,23 +2156,48 @@ export function PersonalAgentView({
                   </div>
                 </button>
 
-                {/* Quick 3D Motion Chips */}
-                <div className="relative z-10 w-full flex items-center justify-center flex-wrap gap-1 mt-1 mb-0.5">
-                  {THREE_AVATAR_ACTIONS.slice(0, 6).map((act) => (
-                    <button
-                      key={act.id}
-                      type="button"
-                      onClick={() => {
-                        trigger3DAction(act.id);
-                        spawnPop(`${act.emoji} ${act.label}`);
-                      }}
-                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[var(--bg-elevated)]/85 hover:bg-[#D97757]/12 border border-[var(--border-subtle)] hover:border-[#D97757]/40 text-[10px] text-[var(--text-secondary)] hover:text-[#D97757] transition-colors cursor-pointer"
-                      title={act.description}
-                    >
-                      <span>{act.emoji}</span>
-                      <span>{act.label.slice(0, 2)}</span>
-                    </button>
-                  ))}
+                {/* Portable 3D Motion Pack Switcher + Quick Action Chips */}
+                <div className="relative z-10 w-full mt-1 mb-0.5 space-y-1.5">
+                  <div className="flex items-center justify-center gap-1">
+                    {MOTION_PACKS.map((pack) => (
+                      <button
+                        key={pack.id}
+                        type="button"
+                        onClick={() => setMotionPack(pack.id)}
+                        className={`px-1.5 py-0.5 rounded-md text-[9.5px] font-medium transition-colors cursor-pointer ${
+                          motionPack === pack.id
+                            ? "bg-[#D97757]/16 text-[#D97757] border border-[#D97757]/35"
+                            : "text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-transparent"
+                        }`}
+                        title={`${pack.label} · ${pack.description}`}
+                      >
+                        {pack.emoji} {pack.label.slice(0, 2)}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="w-full flex items-center justify-center flex-wrap gap-1">
+                    {THREE_AVATAR_ACTIONS.filter(
+                      (act) => act.pack === motionPack
+                    ).map((act) => (
+                      <button
+                        key={act.id}
+                        type="button"
+                        onClick={() => {
+                          trigger3DAction(act.id);
+                          spawnPop(`${act.emoji} ${act.label}`);
+                        }}
+                        className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full border text-[10px] transition-colors cursor-pointer ${
+                          avatarAction === act.id
+                            ? "bg-[#D97757]/15 border-[#D97757]/50 text-[#D97757] font-medium"
+                            : "bg-[var(--bg-elevated)]/85 hover:bg-[#D97757]/12 border-[var(--border-subtle)] hover:border-[#D97757]/40 text-[var(--text-secondary)] hover:text-[#D97757]"
+                        }`}
+                        title={act.description}
+                      >
+                        <span>{act.emoji}</span>
+                        <span>{act.label}</span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 {/* Bond Tier Progress Strip inside Portrait Card */}

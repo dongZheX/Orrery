@@ -6,6 +6,7 @@ import {
   findAiCharacter3DAvatar,
 } from "../utils/aiCharacterAvatars";
 import type { ThreeAvatarAction } from "../utils/avatarMotionEngine";
+import type { RigAdapterSummary } from "../utils/avatarRigAdapter";
 import type {
   CompanionCareConfig,
   CompanionReminder,
@@ -1405,6 +1406,8 @@ export interface PetAvatarProps {
   /** Optional stage framing overrides (used in Avatar Library studio preview) */
   cameraZoomOverride?: number;
   cameraOffsetYOverride?: number;
+  /** Optional callback reporting which universal 3D rig adapter bound to the loaded model */
+  onRigReady?: (summary: RigAdapterSummary) => void;
 }
 
 function starPath(cx: number, cy: number, r: number): string {
@@ -1429,6 +1432,7 @@ export function PetAvatar({
   interactiveOrbit = false,
   cameraZoomOverride,
   cameraOffsetYOverride,
+  onRigReady,
 }: PetAvatarProps) {
   const uid = useId().replace(/:/g, "");
   const customAvatars = useCustomAvatars();
@@ -5046,6 +5050,7 @@ export function PetAvatar({
             action={action}
             actionNonce={actionNonce}
             interactiveOrbit={interactiveOrbit}
+            onRigReady={onRigReady}
             onError={() => {
               if (currentAvatarKey) {
                 setFailedAvatarKey(currentAvatarKey);
@@ -5088,6 +5093,7 @@ export function PetAvatar({
             action={action}
             actionNonce={actionNonce}
             interactiveOrbit={interactiveOrbit}
+            onRigReady={onRigReady}
             onError={() => {
               if (currentAvatarKey) {
                 setFailedAvatarKey(currentAvatarKey);
@@ -5169,12 +5175,13 @@ export function PetAvatar({
               animate={animate}
               autoRigHumanoid={
                 matchedCustomAvatar.kind === "glb"
-                  ? matchedCustomAvatar.rig_profile ?? null
+                  ? matchedCustomAvatar.rig_profile ?? "auto"
                   : null
               }
               action={action}
               actionNonce={actionNonce}
               interactiveOrbit={interactiveOrbit}
+              onRigReady={onRigReady}
               onError={() => {
                 if (currentAvatarKey) {
                   setFailedAvatarKey(currentAvatarKey);

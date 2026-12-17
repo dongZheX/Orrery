@@ -13,15 +13,64 @@ import {
 } from "../utils/characterStyling3d";
 import {
   autoRigHumanoidGlb,
+  detectStaticHumanoidProfile,
   type HumanoidRigProfile,
   type RiggedHumanoidHandle,
 } from "../utils/autoRigHumanoidGlb";
+import {
+  AutoRiggedHumanoidAdapter,
+  ElasticPetRigAdapter,
+  SkinnedGlbRigAdapter,
+  VrmRigAdapter,
+  type ActionFxKind,
+  type RigAdapterSummary,
+  type UniversalRigAdapter,
+} from "../utils/avatarRigAdapter";
 import {
   VrmMotionController,
   type ThreeAvatarAction,
 } from "../utils/avatarMotionEngine";
 
-export type { ThreeAvatarAction };
+export type { RigAdapterSummary, ThreeAvatarAction };
+
+const _fxTextureCache = new Map<string, THREE.CanvasTexture>();
+
+function getFxSpriteTexture(glyph: string, glowColor: string): THREE.CanvasTexture | null {
+  if (typeof document === "undefined") return null;
+  const key = `${glyph}|${glowColor}`;
+  const cached = _fxTextureCache.get(key);
+  if (cached) return cached;
+  const canvas = document.createElement("canvas");
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.clearRect(0, 0, 128, 128);
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.shadowColor = glowColor;
+  ctx.shadowBlur = 18;
+  ctx.font = "bold 76px 'Apple Color Emoji', 'Segoe UI Emoji', system-ui, sans-serif";
+  ctx.fillText(glyph, 64, 68);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  _fxTextureCache.set(key, tex);
+  return tex;
+}
+
+interface ActionFxParticle {
+  sprite: THREE.Sprite;
+  vx: number;
+  vy: number;
+  vz: number;
+  age: number;
+  maxAge: number;
+  baseScale: number;
+  swayFreq: number;
+  swayAmp: number;
+  swayPhase: number;
+}
 
 export type ThreeAvatarAccessory =
   | "none"
@@ -52,8 +101,10 @@ export interface ThreeAvatarRendererProps {
   actionNonce?: number;
   /** Allow drag-to-orbit 360° preview rotation (ideal for the Avatar Library stage) */
   interactiveOrbit?: boolean;
-  /** Automatically bind an articulated 9-bone humanoid skeleton to static A-pose figurine GLBs */
-  autoRigHumanoid?: HumanoidRigProfile | null;
+  /** Automatically bind an articulated humanoid skeleton to static A-pose figurine GLBs ("anime" | "chibi" | "auto") */
+  autoRigHumanoid?: HumanoidRigProfile | "auto" | null;
+  /** Optional callback reporting which universal rig adapter was bound for portable motion packs */
+  onRigReady?: (summary: RigAdapterSummary) => void;
   onError?: () => void;
 }
 
@@ -556,6 +607,7 @@ export default function ThreeAvatarRenderer({
   actionNonce = 0,
   interactiveOrbit = false,
   autoRigHumanoid = null,
+  onRigReady,
   onError,
 }: ThreeAvatarRendererProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -570,7 +622,10 @@ export default function ThreeAvatarRenderer({
   const cameraZoomRef = useRef(cameraZoom);
   const animateRef = useRef(animate);
   const characterStyleRef = useRef<CharacterStyleSpec | null>(characterStyle);
-  const autoRigHumanoidRef = useRef<HumanoidRigProfile | null>(autoRigHumanoid);
+  const autoRigHumanoidRef = useRef<HumanoidRigProfile | "auto" | null>(
+    autoRigHumanoid
+  );
+  const onRigReadyRef = useRef(onRigReady);
   const onErrorRef = useRef(onError);
   const sizeRef = useRef(size);
 
@@ -599,6 +654,7 @@ export default function ThreeAvatarRenderer({
   animateRef.current = animate;
   characterStyleRef.current = characterStyle;
   autoRigHumanoidRef.current = autoRigHumanoid;
+  onRigReadyRef.current = onRigReady;
   onErrorRef.current = onError;
   sizeRef.current = size;
 
@@ -757,6 +813,10 @@ export default function ThreeAvatarRenderer({
     const rootGroup = new THREE.Group();
     scene.add(rootGroup);
 
+    const fxGroup = new THREE.Group();
+    scene.add(fxGroup);
+    const fxParticles: ActionFxParticle[] = [];
+
     const lookAtTarget = new THREE.Object3D();
     lookAtTarget.position.set(0, 1.4, 2.0);
     scene.add(lookAtTarget);
@@ -764,13 +824,206 @@ export default function ThreeAvatarRenderer({
     let vrm: VRM | null = null;
     let glbRoot: THREE.Object3D | null = null;
     let riggedGlb: RiggedHumanoidHandle | null = null;
+    let rigAdapter: UniversalRigAdapter | null = null;
     let mixer: THREE.AnimationMixer | null = null;
     let styledProps: AnimatedCharacterProps | null = null;
     let isVrm0 = false;
     let baseRootY = 0;
     let headWorldY = 1.45;
+    let fxScale = 1.5;
     let rafId: number | null = null;
     motionControllerRef.current = new VrmMotionController();
+
+    const spawnActionFx = (fxKind: ActionFxKind) => {
+      const s = Math.max(0.4, fxScale);
+      const addParticle = (opts: {
+        glyph: string;
+        glow: string;
+        x: number;
+        y: number;
+        z: number;
+        vx: number;
+        vy: number;
+        vz: number;
+        scale: number;
+        maxAge: number;
+        swayFreq?: number;
+        swayAmp?: number;
+      }) => {
+        const tex = getFxSpriteTexture(opts.glyph, opts.glow);
+        if (!tex) return;
+        const mat = new THREE.SpriteMaterial({
+          map: tex,
+          transparent: true,
+          opacity: 0,
+          depthTest: false,
+          depthWrite: false,
+        });
+        const sprite = new THREE.Sprite(mat);
+        sprite.renderOrder = 20;
+        sprite.position.set(opts.x, opts.y, opts.z);
+        sprite.scale.setScalar(opts.scale * 0.2);
+        fxGroup.add(sprite);
+        fxParticles.push({
+          sprite,
+          vx: opts.vx,
+          vy: opts.vy,
+          vz: opts.vz,
+          age: 0,
+          maxAge: opts.maxAge,
+          baseScale: opts.scale,
+          swayFreq: opts.swayFreq ?? 4.5,
+          swayAmp: opts.swayAmp ?? 0.04 * s,
+          swayPhase: Math.random() * Math.PI * 2,
+        });
+      };
+
+      const mouthY = headWorldY - 0.025 * s;
+      if (fxKind === "kiss_hearts") {
+        // Blow kiss: glowing pink hearts fly straight out from lips/hand toward the viewer!
+        const glyphs = ["💗", "💕", "💖"];
+        for (let i = 0; i < 3; i++) {
+          const spread = (i - 1) * 0.09 * s;
+          addParticle({
+            glyph: glyphs[i % glyphs.length],
+            glow: "rgba(255, 92, 168, 0.9)",
+            x: -0.02 * s + spread * 0.45,
+            y: mouthY + i * 0.02 * s,
+            z: 0.18 * s,
+            vx: spread * 0.85 + (Math.random() - 0.5) * 0.05 * s,
+            vy: (0.24 + i * 0.07) * s,
+            vz: (0.48 + i * 0.1) * s,
+            scale: (0.145 - i * 0.018) * s,
+            maxAge: 1.25 + i * 0.16,
+            swayFreq: 5.5,
+            swayAmp: 0.055 * s,
+          });
+        }
+      } else if (fxKind === "tsundere_puff") {
+        addParticle({
+          glyph: "💢",
+          glow: "rgba(255, 72, 72, 0.85)",
+          x: 0.15 * s,
+          y: headWorldY + 0.1 * s,
+          z: 0.16 * s,
+          vx: 0.04 * s,
+          vy: 0.09 * s,
+          vz: 0.08 * s,
+          scale: 0.13 * s,
+          maxAge: 1.35,
+          swayFreq: 9,
+          swayAmp: 0.015 * s,
+        });
+      } else if (fxKind === "sparkles") {
+        const glyphs = ["✨", "⭐", "✨"];
+        for (let i = 0; i < 3; i++) {
+          const ang = (i - 1) * 0.95;
+          addParticle({
+            glyph: glyphs[i],
+            glow: "rgba(255, 206, 86, 0.95)",
+            x: Math.sin(ang) * 0.24 * s,
+            y: headWorldY - 0.04 * s + i * 0.04 * s,
+            z: 0.16 * s,
+            vx: Math.sin(ang) * 0.1 * s,
+            vy: (0.2 + i * 0.05) * s,
+            vz: 0.1 * s,
+            scale: (0.12 - i * 0.01) * s,
+            maxAge: 1.05 + i * 0.12,
+          });
+        }
+      } else if (fxKind === "love_hearts") {
+        const glyphs = ["💖", "🌸"];
+        for (let i = 0; i < 2; i++) {
+          addParticle({
+            glyph: glyphs[i],
+            glow: "rgba(255, 118, 178, 0.85)",
+            x: (i === 0 ? -0.14 : 0.15) * s,
+            y: headWorldY + 0.04 * s,
+            z: 0.15 * s,
+            vx: (i === 0 ? -0.05 : 0.05) * s,
+            vy: 0.22 * s,
+            vz: 0.08 * s,
+            scale: 0.125 * s,
+            maxAge: 1.25,
+          });
+        }
+      } else if (fxKind === "sleep_zzz") {
+        addParticle({
+          glyph: "💤",
+          glow: "rgba(130, 180, 255, 0.85)",
+          x: 0.12 * s,
+          y: headWorldY + 0.08 * s,
+          z: 0.14 * s,
+          vx: 0.07 * s,
+          vy: 0.18 * s,
+          vz: 0.05 * s,
+          scale: 0.13 * s,
+          maxAge: 1.55,
+          swayFreq: 3.2,
+          swayAmp: 0.04 * s,
+        });
+      } else if (fxKind === "magic_sparks") {
+        const glyphs = ["✦", "⚡", "✨"];
+        for (let i = 0; i < 3; i++) {
+          addParticle({
+            glyph: glyphs[i],
+            glow: "rgba(96, 196, 255, 0.95)",
+            x: (-0.18 + i * 0.12) * s,
+            y: headWorldY - 0.1 * s + i * 0.05 * s,
+            z: 0.24 * s,
+            vx: (i - 1) * 0.1 * s,
+            vy: 0.18 * s,
+            vz: 0.14 * s,
+            scale: 0.115 * s,
+            maxAge: 0.95 + i * 0.1,
+          });
+        }
+      } else if (fxKind === "surprise_pop") {
+        addParticle({
+          glyph: "❗",
+          glow: "rgba(255, 110, 64, 0.9)",
+          x: 0.1 * s,
+          y: headWorldY + 0.13 * s,
+          z: 0.16 * s,
+          vx: 0.02 * s,
+          vy: 0.12 * s,
+          vz: 0.06 * s,
+          scale: 0.135 * s,
+          maxAge: 1.05,
+          swayFreq: 0,
+          swayAmp: 0,
+        });
+      }
+    };
+
+    const updateFxParticles = (dt: number) => {
+      for (let i = fxParticles.length - 1; i >= 0; i--) {
+        const p = fxParticles[i];
+        p.age += dt;
+        const u = p.age / p.maxAge;
+        if (u >= 1) {
+          fxGroup.remove(p.sprite);
+          p.sprite.material.dispose();
+          fxParticles.splice(i, 1);
+          continue;
+        }
+        p.sprite.position.x +=
+          (p.vx + Math.cos(p.age * p.swayFreq + p.swayPhase) * p.swayAmp) * dt;
+        p.sprite.position.y += p.vy * dt;
+        p.sprite.position.z += p.vz * dt;
+        // Punchy pop-in then gentle float scale
+        const popScale =
+          u < 0.18
+            ? 0.25 + (u / 0.18) * 0.9
+            : u < 0.35
+              ? 1.15 - ((u - 0.18) / 0.17) * 0.15
+              : 1.0 + (u - 0.35) * 0.18;
+        p.sprite.scale.setScalar(p.baseScale * popScale);
+        const alpha =
+          u < 0.12 ? u / 0.12 : u > 0.65 ? Math.max(0, (1 - u) / 0.35) : 1;
+        p.sprite.material.opacity = alpha;
+      }
+    };
 
     // Live animation state
     const exprWeights: Record<ExpressionPreset, number> = {
@@ -825,18 +1078,17 @@ export default function ThreeAvatarRenderer({
       smoothYaw += (nx - smoothYaw) * gazeLerp;
       smoothPitch += (ny - smoothPitch) * gazeLerp;
 
-      if (vrm) {
+      if (vrm && rigAdapter) {
         // Compute speaking RMS once for both mouth lip-sync & expressive gestures
         const voiceLevel = isAnim ? getVoiceLevel() : 0;
         const mouthLerp = isAnim ? 1 - Math.exp(-delta * 24) : 1;
         smoothMouth += (voiceLevel - smoothMouth) * mouthLerp;
 
-        // Drive full-body humanoid bones, interactive actions, organic idle micro-motions & 3D character props
-        const actionExprOverride = motionControllerRef.current.stepVrm({
-          vrm,
+        // Drive full-body humanoid bones, portable motion packs, idle micro-motions & 3D character props
+        const actionExprOverride = motionControllerRef.current.step({
+          adapter: rigAdapter,
           rootGroup,
           baseRootY,
-          isVrm0,
           delta,
           elapsed,
           isAnim,
@@ -846,7 +1098,6 @@ export default function ThreeAvatarRenderer({
           smoothPitch,
           voiceLevel: smoothMouth,
           userOrbitYaw: orbitYawRef.current,
-          props: styledProps,
         });
 
         const expr = vrm.expressionManager;
@@ -937,7 +1188,7 @@ export default function ThreeAvatarRenderer({
             expr.setValue("blink", exprWeights.blink);
           }
 
-          // Live TTS lip-sync mouth blendshapes driven by WebAudio RMS amplitude
+          // Live TTS lip-sync mouth blendshapes (or playful kiss-pucker 'ou' during blow_kiss!)
           if (smoothMouth > 0.01) {
             const aa = clamp(smoothMouth * 0.92, 0, 0.92);
             const ih = clamp(
@@ -954,9 +1205,9 @@ export default function ThreeAvatarRenderer({
             expr.setValue("ih", ih);
             expr.setValue("ou", ou);
           } else {
-            expr.setValue("aa", 0);
+            expr.setValue("aa", clamp(actionExprOverride?.aa ?? 0, 0, 1));
             expr.setValue("ih", 0);
-            expr.setValue("ou", 0);
+            expr.setValue("ou", clamp(actionExprOverride?.ou ?? 0, 0, 1));
           }
         }
 
@@ -970,43 +1221,39 @@ export default function ThreeAvatarRenderer({
         }
 
         vrm.update(isAnim ? delta : 0);
-      } else if (glbRoot) {
+        const fxCue = motionControllerRef.current.consumeFxCue();
+        if (fxCue && isAnim) {
+          spawnActionFx(fxCue.kind);
+        }
+      } else if (glbRoot && rigAdapter) {
         if (mixer && isAnim) {
           mixer.update(delta);
         }
         const glbVoice = isAnim ? getVoiceLevel() : 0;
         smoothMouth +=
           (glbVoice - smoothMouth) * (isAnim ? 1 - Math.exp(-delta * 18) : 1);
-        if (riggedGlb) {
-          motionControllerRef.current.stepRiggedGlb({
-            rig: riggedGlb,
-            rootGroup,
-            baseRootY,
-            delta,
-            elapsed,
-            isAnim,
-            pose: poseRef.current,
-            emotion: emotionRef.current,
-            smoothYaw,
-            smoothPitch,
-            voiceLevel: smoothMouth,
-            userOrbitYaw: orbitYawRef.current,
-          });
-        } else {
-          motionControllerRef.current.stepGlb({
-            rootGroup,
-            baseRootY,
-            delta,
-            elapsed,
-            isAnim,
-            pose: poseRef.current,
-            emotion: emotionRef.current,
-            smoothYaw,
-            smoothPitch,
-            voiceLevel: smoothMouth,
-            userOrbitYaw: orbitYawRef.current,
-          });
+        motionControllerRef.current.step({
+          adapter: rigAdapter,
+          rootGroup,
+          baseRootY,
+          delta,
+          elapsed,
+          isAnim,
+          pose: poseRef.current,
+          emotion: emotionRef.current,
+          smoothYaw,
+          smoothPitch,
+          voiceLevel: smoothMouth,
+          userOrbitYaw: orbitYawRef.current,
+        });
+        const fxCue = motionControllerRef.current.consumeFxCue();
+        if (fxCue && isAnim) {
+          spawnActionFx(fxCue.kind);
         }
+      }
+
+      if (isAnim && fxParticles.length > 0) {
+        updateFxParticles(delta);
       }
 
       renderer.render(scene, camera);
@@ -1186,6 +1433,7 @@ export default function ThreeAvatarRenderer({
         vrm.scene.position.z -= centerZ;
         baseRootY = rootGroup.position.y;
         headWorldY = headPos.y;
+        fxScale = boxSize.y > 0.2 ? boxSize.y : 1.5;
 
         const headToChest = Math.max(
           0.12,
@@ -1227,6 +1475,8 @@ export default function ThreeAvatarRenderer({
         }
         accessoryAnchorRef.current = accessoryAnchor;
         syncAccessoryMesh(accessoryRef.current);
+        rigAdapter = new VrmRigAdapter(vrm, isVrm0, styledProps);
+        onRigReadyRef.current?.(rigAdapter.summary);
       } else {
         // Generic Blender / AI-sculpted GLB / GLTF model
         glbRoot = gltf.scene;
@@ -1262,12 +1512,31 @@ export default function ThreeAvatarRenderer({
         baseRootY = rootGroup.position.y;
         rootGroup.updateMatrixWorld(true);
 
-        // Bind articulated 9-bone humanoid skeleton for A-pose anime/chibi 3D figurines
-        if (autoRigHumanoidRef.current) {
-          riggedGlb = autoRigHumanoidGlb(glbRoot, autoRigHumanoidRef.current);
+        // Universal Rig Resolution for GLBs:
+        // 1. Pre-rigged SkinnedMesh GLB (Mixamo / RPM / Blender / Unity) -> SkinnedGlbRigAdapter
+        // 2. Explicit or auto-detected upright static humanoid figurine -> 13-bone AutoRiggedHumanoidAdapter
+        // 3. 3D Animal pets & non-humanoid GLBs -> ElasticPetRigAdapter (squash/stretch + bounce)
+        const skinnedAdapter = SkinnedGlbRigAdapter.tryCreate(glbRoot);
+        if (skinnedAdapter) {
+          rigAdapter = skinnedAdapter;
+        } else {
+          const requestedProfile = autoRigHumanoidRef.current;
+          const resolvedProfile: HumanoidRigProfile | null =
+            requestedProfile === "auto"
+              ? detectStaticHumanoidProfile(glbRoot)
+              : requestedProfile;
+          if (resolvedProfile) {
+            riggedGlb = autoRigHumanoidGlb(glbRoot, resolvedProfile);
+          }
+          rigAdapter = riggedGlb
+            ? new AutoRiggedHumanoidAdapter(riggedGlb)
+            : new ElasticPetRigAdapter();
         }
+        onRigReadyRef.current?.(rigAdapter.summary);
 
         const maxDim = Math.max(boxSize.x, boxSize.y, boxSize.z, 0.2);
+        fxScale = boxSize.y > 0.2 ? boxSize.y : maxDim;
+        headWorldY = riggedGlb ? boxSize.y * 0.29 : boxSize.y * 0.22;
         const halfFovRad = THREE.MathUtils.degToRad(fov / 2);
         const baseDist = riggedGlb
           ? (boxSize.y * 0.6) / Math.tan(halfFovRad)
@@ -1301,7 +1570,7 @@ export default function ThreeAvatarRenderer({
         accessoryAnchorRef.current = accessoryAnchor;
         syncAccessoryMesh(accessoryRef.current);
 
-        if (gltf.animations && gltf.animations.length > 0) {
+        if (!skinnedAdapter && gltf.animations && gltf.animations.length > 0) {
           mixer = new THREE.AnimationMixer(glbRoot);
           const action = mixer.clipAction(gltf.animations[0]);
           action.play();
@@ -1356,10 +1625,18 @@ export default function ThreeAvatarRenderer({
         vrm = null;
       }
       riggedGlb = null;
+      rigAdapter = null;
+      rootGroup.scale.set(1, 1, 1);
+      rootGroup.rotation.set(0, 0, 0);
       if (glbRoot) {
         disposeObject3D(glbRoot);
         glbRoot = null;
       }
+      for (const p of fxParticles) {
+        fxGroup.remove(p.sprite);
+        p.sprite.material.dispose();
+      }
+      fxParticles.length = 0;
       disposeObject3D(rootGroup);
       scene.clear();
       renderer.dispose();

@@ -1313,6 +1313,7 @@ const InlineSlidePreviewStrip = memo(function InlineSlidePreviewStrip({
 /** Minimal 1:1 Claude Desktop grouped tool summary ("已使用 7 个工具，桌面截图 ›") */
 const GroupedToolsRow = memo(function GroupedToolsRow({
   tools,
+  live = false,
   onLightboxChange,
 }: {
   tools: {
@@ -1323,6 +1324,7 @@ const GroupedToolsRow = memo(function GroupedToolsRow({
     isError?: boolean;
     imageBase64?: string | null;
   }[];
+  live?: boolean;
   toolProgress?: {
     id: string;
     name: string;
@@ -1401,6 +1403,71 @@ const GroupedToolsRow = memo(function GroupedToolsRow({
           <ChevronRight className="w-3.5 h-3.5" />
         )}
       </button>
+
+      {live && !expanded && (
+        <div className="mt-1.5 pl-3 border-l-2 border-[var(--accent)]/35 space-y-1">
+          {tools.map((t, idx) => {
+            const label = friendlyToolName(t.name, t.input);
+            const inp = t.input ?? {};
+            const hintRaw =
+              (typeof inp.path === "string" && inp.path) ||
+              (typeof inp.file_path === "string" && inp.file_path) ||
+              (typeof inp.query === "string" && inp.query) ||
+              (typeof inp.command === "string" && inp.command) ||
+              (typeof inp.url === "string" && inp.url) ||
+              (typeof inp.app_name === "string" && inp.app_name) ||
+              (typeof inp.text === "string" && inp.text) ||
+              "";
+            const hint =
+              hintRaw.length > 44 ? `${hintRaw.slice(0, 43)}…` : hintRaw;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setExpanded(true)}
+                className="w-full flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-[var(--bg-card)]/80 hover:bg-[var(--bg-hover)]/75 border border-[var(--border-subtle)]/70 text-[11.5px] text-left transition-colors cursor-pointer"
+                title="点击展开查看完整工具参数与返回内容"
+              >
+                <span className="flex items-center gap-1.5 min-w-0">
+                  {t.output === undefined ? (
+                    <Loader2 className="w-3 h-3 text-[var(--accent)] animate-spin shrink-0" />
+                  ) : t.isError ? (
+                    <AlertCircle className="w-3 h-3 text-red-500 shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  )}
+                  <span className="font-code text-[10px] text-[var(--text-muted)] shrink-0">
+                    {idx + 1}.
+                  </span>
+                  <span className="font-medium text-[var(--text-primary)] shrink-0">
+                    {label}
+                  </span>
+                  {hint && (
+                    <span className="font-code text-[10.5px] text-[var(--text-muted)] truncate">
+                      {hint}
+                    </span>
+                  )}
+                </span>
+                <span
+                  className={`text-[10px] shrink-0 ${
+                    t.output === undefined
+                      ? "text-[var(--accent)]"
+                      : t.isError
+                      ? "text-red-500"
+                      : "text-emerald-600 dark:text-emerald-400"
+                  }`}
+                >
+                  {t.output === undefined
+                    ? "执行中"
+                    : t.isError
+                    ? "失败"
+                    : "完成"}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {expanded && (
         <div className="mt-2 space-y-1.5 pl-3 border-l-2 border-[var(--border-subtle)]">
@@ -2291,9 +2358,17 @@ export function App() {
       let changed = false;
       const nextMap = { ...prevMap };
       for (const sid of sids) {
-        const cur = nextMap[sid];
         const p = pending[sid];
-        if (!cur || !p) continue;
+        if (!p) continue;
+        const cur: StreamingState = nextMap[sid] ?? {
+          messageId: `live-${Date.now()}`,
+          provider: "anthropic",
+          model: "",
+          startedAt: Date.now(),
+          text: "",
+          thinking: "",
+          tools: [],
+        };
         const isFirstForTool = cur.toolProgress?.id !== p.id;
         nextMap[sid] = {
           ...cur,
@@ -3048,19 +3123,26 @@ export function App() {
         }
         case "harness_status":
           if (!evSid) break;
-          updateSessionStreaming(evSid, (prev) =>
-            prev
-              ? {
-                  ...prev,
-                  harnessStatus: {
-                    kind: e.kind,
-                    summary: e.summary,
-                    step: e.step,
-                    turn: e.turn,
-                  },
-                }
-              : prev
-          );
+          updateSessionStreaming(evSid, (prev) => {
+            const base: StreamingState = prev ?? {
+              messageId: `live-${Date.now()}`,
+              provider: "anthropic",
+              model: "",
+              startedAt: Date.now(),
+              text: "",
+              thinking: "",
+              tools: [],
+            };
+            return {
+              ...base,
+              harnessStatus: {
+                kind: e.kind,
+                summary: e.summary,
+                step: e.step,
+                turn: e.turn,
+              },
+            };
+          });
           if (isCurrent) {
             setTrajectory((prev) => {
               const nextSeq = (prev[prev.length - 1]?.seq ?? 0) + 1;
@@ -3176,27 +3258,51 @@ export function App() {
           if (!evSid) break;
           flushDeltaBuffer();
           delete toolProgressBufferRef.current.bySession[evSid];
-          updateSessionStreaming(evSid, (prev) =>
-            prev
-              ? {
-                  ...prev,
-                  toolProgress: null,
-                  tools: [
-                    ...prev.tools,
+          updateSessionStreaming(evSid, (prev) => {
+            const base: StreamingState = prev ?? {
+              messageId: e.message_id || `live-${Date.now()}`,
+              provider: "anthropic",
+              model: "",
+              startedAt: Date.now(),
+              text: "",
+              thinking: "",
+              tools: [],
+            };
+            const exists = base.tools.some((t) => t.id === e.tool_use_id);
+            return {
+              ...base,
+              toolProgress: null,
+              tools: exists
+                ? base.tools.map((t) =>
+                    t.id === e.tool_use_id
+                      ? { ...t, name: e.name, input: e.input }
+                      : t
+                  )
+                : [
+                    ...base.tools,
                     { id: e.tool_use_id, name: e.name, input: e.input },
                   ],
-                }
-              : prev
-          );
+            };
+          });
           break;
         case "tool_call_result":
           if (!evSid) break;
           flushDeltaBuffer();
-          updateSessionStreaming(evSid, (prev) =>
-            prev
-              ? {
-                  ...prev,
-                  tools: prev.tools.map((t) =>
+          updateSessionStreaming(evSid, (prev) => {
+            const base: StreamingState = prev ?? {
+              messageId: `live-${Date.now()}`,
+              provider: "anthropic",
+              model: "",
+              startedAt: Date.now(),
+              text: "",
+              thinking: "",
+              tools: [],
+            };
+            const exists = base.tools.some((t) => t.id === e.tool_use_id);
+            return {
+              ...base,
+              tools: exists
+                ? base.tools.map((t) =>
                     t.id === e.tool_use_id
                       ? {
                           ...t,
@@ -3205,10 +3311,20 @@ export function App() {
                           imageBase64: e.image_base64,
                         }
                       : t
-                  ),
-                }
-              : prev
-          );
+                  )
+                : [
+                    ...base.tools,
+                    {
+                      id: e.tool_use_id,
+                      name: e.name,
+                      input: {},
+                      output: e.output,
+                      isError: e.is_error,
+                      imageBase64: e.image_base64,
+                    },
+                  ],
+            };
+          });
           if (isCurrent) {
             setPendingApproval((prev) =>
               prev && prev.session_id === evSid && prev.tool_name === e.name
@@ -3284,6 +3400,9 @@ export function App() {
             stopFallbackTimerRef.current = null;
           }
           const doneMsgId = e.message_id;
+          const wasToolRound = Boolean(
+            streamingBySessionRef.current[evSid]?.tools.length
+          );
           const clearDoneStream = () =>
             updateSessionStreaming(evSid, (prev) =>
               prev && (prev.messageId === doneMsgId || prev.messageId === "__pending__")
@@ -3307,7 +3426,11 @@ export function App() {
                 const isCompanionSession =
                   evSid === petPersonalSessionIdRef.current ||
                   navViewRef.current === "personal_agent";
-                if (isCompanionSession && voiceCfg.auto_speak_replies) {
+                if (
+                  !wasToolRound &&
+                  isCompanionSession &&
+                  voiceCfg.auto_speak_replies
+                ) {
                   const streamTurnKey = doneMsgId || evSid;
                   if (
                     voiceCfg.realtime_stream_speech !== false &&
@@ -3361,7 +3484,9 @@ export function App() {
                 .then((mems) => setMemories(mems))
                 .catch(() => {});
             }
-            playCompletionChime();
+            if (!wasToolRound) {
+              playCompletionChime();
+            }
           } else {
             clearDoneStream();
           }
@@ -7645,6 +7770,7 @@ export function App() {
                                 {streaming.tools.length > 0 && (
                                   <GroupedToolsRow
                                     tools={streaming.tools}
+                                    live
                                     onLightboxChange={setAnyLightboxOpen}
                                   />
                                 )}

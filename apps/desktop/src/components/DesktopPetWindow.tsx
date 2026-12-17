@@ -12,6 +12,10 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { MarkdownView } from "./MarkdownView";
 import {
+  AlertCircle,
+  Check,
+  ChevronDown,
+  ChevronRight,
   Cookie,
   ExternalLink,
   EyeOff,
@@ -25,10 +29,12 @@ import {
   Send,
   ShieldAlert,
   ShieldCheck,
+  Shuffle,
   SlidersHorizontal,
   Sparkles,
   Square,
   Volume2,
+  Wrench,
   X,
   Zap,
 } from "lucide-react";
@@ -44,8 +50,11 @@ import { sanitizeInputText } from "../utils/inputSanitizer";
 import { AI_CHARACTER_3D_AVATARS } from "../utils/aiCharacterAvatars";
 import {
   mapPetInteractionToAction,
+  mapToolToAvatarAction,
+  MOTION_PACKS,
   nextClickReactionAction,
   THREE_AVATAR_ACTIONS,
+  type MotionPackId,
   type ThreeAvatarAction,
 } from "../utils/avatarMotionEngine";
 import { api, isTauriRuntime } from "../api";
@@ -93,28 +102,305 @@ interface FloatingPop {
   text: string;
 }
 
+interface MiniToolStep {
+  id: string;
+  name: string;
+  label: string;
+  detail?: string;
+  status: "preparing" | "running" | "done" | "error";
+  outputPreview?: string;
+  startedAt: number;
+  durationMs?: number;
+  bytes?: number;
+  lines?: number;
+}
+
 interface MiniChatTurn {
   id: string;
   role: "user" | "assistant";
   text: string;
   streaming?: boolean;
   statusText?: string | null;
+  thinkingSnippet?: string | null;
+  harnessSummary?: string | null;
+  tools?: MiniToolStep[];
   error?: string | null;
 }
 
 const MINI_TOOL_LABELS: Record<string, string> = {
-  daily_schedule_add: "正在写入今日日程…",
-  daily_schedule_list: "正在查看今日日程…",
-  daily_schedule_update: "正在更新日程…",
-  companion_reminder_add: "正在设置定时提醒…",
-  companion_reminder_list: "正在查看提醒列表…",
-  memory_save: "正在记入长期记忆…",
-  memory_search: "正在检索记忆…",
-  macos_calendar_today: "正在查看系统日历…",
-  macos_reminders_list: "正在查看提醒事项…",
-  macos_reminders_add: "正在同步到 Apple 提醒事项…",
-  web_search: "正在联网搜索…",
+  daily_schedule_add: "写入今日日程",
+  daily_schedule_list: "查看今日日程",
+  daily_schedule_update: "更新今日日程",
+  companion_reminder_add: "设置定时提醒",
+  companion_reminder_list: "查看提醒列表",
+  memory_save: "写入长期记忆",
+  memory_search: "检索长期记忆",
+  macos_calendar_today: "查看系统日历",
+  macos_reminders_list: "查看 Apple 提醒",
+  macos_reminders_add: "同步 Apple 提醒",
+  web_search: "联网搜索",
+  workspace_read_file: "读取文件",
+  read_file: "读取文件",
+  workspace_write_file: "写入文件",
+  write_file: "写入文件",
+  workspace_edit_file: "编辑文件",
+  edit_file: "编辑文件",
+  workspace_list_dir: "浏览目录",
+  list_dir: "浏览目录",
+  workspace_search: "搜索代码",
+  shell_exec: "执行终端命令",
+  artifact_create: "创建成果卡片",
+  artifact_update: "更新成果卡片",
+  browser_open: "打开网页",
+  browser_navigate: "跳转网页",
+  browser_click: "点击网页元素",
+  browser_screenshot: "截取网页画面",
+  browser_extract: "提取网页内容",
 };
+
+function truncateInline(raw: unknown, max = 38): string {
+  if (typeof raw !== "string") return "";
+  const compact = raw.replace(/\s+/g, " ").trim();
+  if (!compact) return "";
+  return compact.length > max ? `${compact.slice(0, max - 1)}…` : compact;
+}
+
+function formatMiniToolCall(
+  name: string,
+  input?: Record<string, unknown> | null,
+  targetLabel?: string | null
+): { label: string; detail?: string } {
+  const inp = input ?? {};
+  const lower = name.toLowerCase();
+
+  if (lower === "computer_use") {
+    const action = typeof inp.action === "string" ? inp.action : "";
+    const appName = truncateInline(inp.app_name ?? inp.target_app, 18);
+    const x = typeof inp.x === "number" ? Math.round(inp.x) : null;
+    const y = typeof inp.y === "number" ? Math.round(inp.y) : null;
+    const coord = x !== null && y !== null ? `(${x}, ${y})` : "";
+    switch (action) {
+      case "list_windows":
+        return { label: "扫描桌面窗口", detail: appName || undefined };
+      case "screenshot":
+        return { label: "截取屏幕画面", detail: appName || undefined };
+      case "inspect_region":
+        return { label: "放大审视局部区域", detail: coord || appName || undefined };
+      case "left_click":
+        return { label: "点击屏幕", detail: [appName, coord].filter(Boolean).join(" ") || undefined };
+      case "double_click":
+        return { label: "双击屏幕", detail: [appName, coord].filter(Boolean).join(" ") || undefined };
+      case "right_click":
+        return { label: "右键点击", detail: [appName, coord].filter(Boolean).join(" ") || undefined };
+      case "type_text":
+        return {
+          label: "输入文本",
+          detail: truncateInline(inp.text, 26) || appName || undefined,
+        };
+      case "key_press":
+        return {
+          label: "按下按键",
+          detail: truncateInline(inp.key ?? inp.keys, 22) || undefined,
+        };
+      case "drag":
+        return { label: "拖拽操作", detail: coord || appName || undefined };
+      case "scroll":
+        return { label: "滚动画面", detail: appName || coord || undefined };
+      case "find_element":
+        return {
+          label: "定位界面元素",
+          detail: truncateInline(inp.query ?? inp.title ?? inp.role, 24) || undefined,
+        };
+      case "focus_app":
+      case "open_app":
+        return { label: "切换应用窗口", detail: appName || undefined };
+      case "send_to_back":
+        return { label: "将窗口退回后台", detail: appName || undefined };
+      case "hide_cursor":
+        return { label: "收起虚拟光标" };
+      default:
+        return {
+          label: action ? `屏控 · ${action}` : "操控桌面界面",
+          detail: [appName, coord].filter(Boolean).join(" ") || undefined,
+        };
+    }
+  }
+
+  const mapped = MINI_TOOL_LABELS[name];
+  const label =
+    mapped ??
+    (lower.startsWith("browser_")
+      ? `浏览器 · ${name.slice(8)}`
+      : lower.startsWith("office_")
+        ? `文档处理 · ${name.slice(7)}`
+        : lower.startsWith("design_")
+          ? `设计画板 · ${name.slice(7)}`
+          : lower.startsWith("artifact_")
+            ? `工作台 · ${name.slice(9)}`
+            : lower.startsWith("workspace_")
+              ? `工作区 · ${name.slice(10)}`
+              : name);
+
+  const detail =
+    truncateInline(targetLabel, 30) ||
+    basenameShort(inp.path ?? inp.file_path ?? inp.target_path, 26) ||
+    truncateInline(
+      inp.query ?? inp.command ?? inp.url ?? inp.title ?? inp.content ?? inp.text,
+      32
+    ) ||
+    undefined;
+
+  return { label, detail };
+}
+
+function formatMiniToolBytes(bytes?: number, lines?: number): string {
+  if (!bytes && !lines) return "构建参数…";
+  const parts: string[] = [];
+  if (bytes && bytes > 0) {
+    parts.push(
+      bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`
+    );
+  }
+  if (lines && lines > 0) {
+    parts.push(`${lines} 行`);
+  }
+  return parts.join(" · ");
+}
+
+function formatMiniToolDuration(ms?: number): string {
+  if (ms === undefined || ms < 0) return "";
+  if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function MiniToolTimeline({
+  tools,
+  streaming,
+}: {
+  tools: MiniToolStep[];
+  streaming?: boolean;
+}) {
+  const [userToggle, setUserToggle] = useState<boolean | null>(null);
+  const [expandedStepId, setExpandedStepId] = useState<string | null>(null);
+
+  if (tools.length === 0) return null;
+
+  const hasActive = tools.some(
+    (t) => t.status === "preparing" || t.status === "running"
+  );
+  const errorCount = tools.filter((t) => t.status === "error").length;
+  const doneCount = tools.filter((t) => t.status === "done").length;
+  const isOpen = userToggle !== null ? userToggle : Boolean(streaming || hasActive);
+  const latest = tools[tools.length - 1];
+
+  return (
+    <div className="mb-1.5 rounded-xl bg-[var(--bg-subtle)]/75 dark:bg-white/[0.04] border border-[var(--border-subtle)]/80 overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setUserToggle((prev) => (prev === null ? !isOpen : !prev))}
+        className="w-full px-2 py-1 flex items-center justify-between gap-1.5 text-[10px] hover:bg-[var(--bg-hover)]/60 transition-colors cursor-pointer"
+        title={isOpen ? "收起工具执行过程" : "展开工具执行过程"}
+      >
+        <div className="flex items-center gap-1.5 min-w-0">
+          {hasActive ? (
+            <Loader2 className="w-3 h-3 animate-spin text-[#D97757] shrink-0" />
+          ) : errorCount > 0 ? (
+            <AlertCircle className="w-3 h-3 text-amber-500 shrink-0" />
+          ) : (
+            <Check className="w-3 h-3 text-emerald-500 shrink-0" />
+          )}
+          <span className="font-medium text-[var(--text-primary)] truncate">
+            {hasActive
+              ? `${latest.label}${latest.detail ? ` · ${latest.detail}` : ""}…`
+              : errorCount > 0
+                ? `已执行 ${tools.length} 步工具（${errorCount} 步异常）`
+                : `已执行 ${tools.length} 步工具`}
+          </span>
+        </div>
+        <div className="flex items-center gap-1 shrink-0 text-[9.5px] text-[var(--text-muted)]">
+          {hasActive && tools.length > 1 && (
+            <span className="font-code tabular-nums">
+              {doneCount}/{tools.length}
+            </span>
+          )}
+          {isOpen ? (
+            <ChevronDown className="w-3 h-3" />
+          ) : (
+            <ChevronRight className="w-3 h-3" />
+          )}
+        </div>
+      </button>
+
+      {isOpen && (
+        <div className="px-2 pb-1.5 pt-0.5 space-y-1 border-t border-[var(--border-subtle)]/60">
+          {tools.map((step, idx) => {
+            const isStepOpen = expandedStepId === step.id;
+            const canPreview = Boolean(step.outputPreview);
+            return (
+              <div
+                key={step.id}
+                className="pl-2 border-l-2 border-[#D97757]/35 space-y-0.5"
+              >
+                <div
+                  onClick={
+                    canPreview
+                      ? () =>
+                          setExpandedStepId((cur) =>
+                            cur === step.id ? null : step.id
+                          )
+                      : undefined
+                  }
+                  className={`flex items-center justify-between gap-1.5 text-[10px] leading-snug ${
+                    canPreview ? "cursor-pointer hover:text-[var(--text-primary)]" : ""
+                  }`}
+                >
+                  <div className="flex items-center gap-1 min-w-0">
+                    {step.status === "preparing" || step.status === "running" ? (
+                      <Loader2 className="w-2.5 h-2.5 animate-spin text-[#D97757] shrink-0" />
+                    ) : step.status === "error" ? (
+                      <AlertCircle className="w-2.5 h-2.5 text-red-500 shrink-0" />
+                    ) : (
+                      <Check className="w-2.5 h-2.5 text-emerald-500 shrink-0" />
+                    )}
+                    <span className="font-code text-[9px] text-[var(--text-muted)] shrink-0">
+                      {idx + 1}.
+                    </span>
+                    <span className="font-medium text-[var(--text-primary)] shrink-0">
+                      {step.label}
+                    </span>
+                    {step.detail && (
+                      <span className="text-[var(--text-muted)] truncate">
+                        {step.detail}
+                      </span>
+                    )}
+                  </div>
+                  <span className="font-code text-[9px] text-[var(--text-muted)] shrink-0 tabular-nums">
+                    {step.status === "preparing"
+                      ? formatMiniToolBytes(step.bytes, step.lines)
+                      : step.status === "running"
+                        ? "执行中"
+                        : formatMiniToolDuration(step.durationMs)}
+                  </span>
+                </div>
+                {(step.status === "error" || isStepOpen) && step.outputPreview && (
+                  <div
+                    className={`mt-0.5 px-1.5 py-1 rounded-md text-[9.5px] font-code leading-snug break-all ${
+                      step.status === "error"
+                        ? "bg-red-500/10 text-red-600 dark:text-red-300"
+                        : "bg-[var(--bg-card)]/90 text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    {step.outputPreview}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function extractMessageText(msg: Message): string {
   return msg.blocks
@@ -126,6 +412,18 @@ function extractMessageText(msg: Message): string {
 }
 
 function messagesToMiniTurns(msgs: Message[]): MiniChatTurn[] {
+  const resultMap = new Map<string, { output: string; isError: boolean }>();
+  for (const m of msgs) {
+    for (const b of m.blocks) {
+      if (b.type === "tool_result") {
+        resultMap.set(b.tool_use_id, {
+          output: truncateInline(b.content, 110),
+          isError: Boolean(b.is_error),
+        });
+      }
+    }
+  }
+
   const turns: MiniChatTurn[] = [];
   for (const m of msgs) {
     if (m.role === "system") continue;
@@ -133,22 +431,58 @@ function messagesToMiniTurns(msgs: Message[]): MiniChatTurn[] {
       m.role === "user" && m.blocks.every((b) => b.type === "tool_result");
     if (onlyToolResults) continue;
     const text = extractMessageText(m);
-    if (!text) continue;
     // Hide internal memory-compaction system summaries from the pet chat UI
     if (text.trimStart().startsWith("<eternal_memory_summary>")) continue;
+
+    const stepTools: MiniToolStep[] =
+      m.role === "assistant"
+        ? m.blocks
+            .filter(
+              (
+                b
+              ): b is {
+                type: "tool_use";
+                id: string;
+                name: string;
+                input: Record<string, unknown>;
+              } => b.type === "tool_use"
+            )
+            .map((b) => {
+              const fmt = formatMiniToolCall(b.name, b.input);
+              const res = resultMap.get(b.id);
+              return {
+                id: b.id,
+                name: b.name,
+                label: fmt.label,
+                detail: fmt.detail,
+                status: res ? (res.isError ? "error" : "done") : "done",
+                outputPreview: res?.output || undefined,
+                startedAt: 0,
+              };
+            })
+        : [];
+
+    if (!text && stepTools.length === 0) continue;
+
     const prev = turns[turns.length - 1];
     if (m.role === "assistant" && prev && prev.role === "assistant") {
-      prev.text = `${prev.text}\n\n${text}`;
+      if (text) {
+        prev.text = prev.text ? `${prev.text}\n\n${text}` : text;
+      }
+      if (stepTools.length > 0) {
+        prev.tools = [...(prev.tools ?? []), ...stepTools];
+      }
       prev.id = m.id;
     } else {
       turns.push({
         id: m.id,
         role: m.role === "user" ? "user" : "assistant",
         text,
+        tools: stepTools.length > 0 ? stepTools : undefined,
       });
     }
   }
-  return turns.slice(-12);
+  return turns.slice(-14);
 }
 
 function basenameShort(raw: unknown, max = 14): string {
@@ -224,6 +558,11 @@ export function DesktopPetWindow() {
   const [miniStreaming, setMiniStreaming] = useState(false);
 
   const [panelOpen, setPanelOpen] = useState(false);
+  const [motionPickerOpen, setMotionPickerOpen] = useState(false);
+  const [activeMotionPack, setActiveMotionPack] = useState<MotionPackId>("daily");
+  const [activeLiveToolLabel, setActiveLiveToolLabel] = useState<string | null>(
+    null
+  );
   const [isSleepingIdle, setIsSleepingIdle] = useState(false);
   const [eyeOffset, setEyeOffset] = useState<{ x: number; y: number }>({
     x: 0,
@@ -255,6 +594,11 @@ export function DesktopPetWindow() {
     messageId: string | null;
     rafId: number | null;
   }>({ delta: "", messageId: null, rafId: null });
+  const roundHadToolsRef = useRef(false);
+  const needParagraphBreakRef = useRef(false);
+  const roundTriggeredThinkRef = useRef(false);
+  const roundToolsSettleTimerRef = useRef<number | null>(null);
+  const sessionRoundHadToolsRef = useRef<Record<string, boolean>>({});
 
   const [voiceRecording, setVoiceRecording] = useState(false);
   const [voiceTranscribing, setVoiceTranscribing] = useState(false);
@@ -593,6 +937,8 @@ export function DesktopPetWindow() {
     const msgId = buf.messageId;
     buf.delta = "";
     buf.messageId = null;
+    const needBreak = needParagraphBreakRef.current;
+    needParagraphBreakRef.current = false;
     setMiniTurns((prev) => {
       const last = prev[prev.length - 1];
       if (
@@ -600,13 +946,18 @@ export function DesktopPetWindow() {
         last.role === "assistant" &&
         (last.streaming || (!last.text.trim() && !last.error))
       ) {
+        const sep =
+          needBreak && last.text.trim() && !last.text.endsWith("\n")
+            ? "\n\n"
+            : "";
         return [
           ...prev.slice(0, -1),
           {
             ...last,
-            text: last.text + chunk,
+            text: last.text + sep + chunk,
             streaming: true,
             statusText: null,
+            thinkingSnippet: null,
           },
         ];
       }
@@ -794,6 +1145,9 @@ export function DesktopPetWindow() {
       if (clickTimerRef.current !== null) {
         window.clearTimeout(clickTimerRef.current);
       }
+      if (roundToolsSettleTimerRef.current !== null) {
+        window.clearTimeout(roundToolsSettleTimerRef.current);
+      }
     };
   }, []);
 
@@ -833,10 +1187,62 @@ export function DesktopPetWindow() {
       }
     );
 
+    const clearRoundSettleTimer = () => {
+      if (roundToolsSettleTimerRef.current !== null) {
+        window.clearTimeout(roundToolsSettleTimerRef.current);
+        roundToolsSettleTimerRef.current = null;
+      }
+    };
+
+    const ensureStreamingAssistantTurn = (
+      prev: MiniChatTurn[],
+      fallbackId: string,
+      updater: (turn: MiniChatTurn) => MiniChatTurn
+    ): MiniChatTurn[] => {
+      const last = prev[prev.length - 1];
+      if (
+        last &&
+        last.role === "assistant" &&
+        (last.streaming ||
+          (!last.text.trim() && !last.error && !(last.tools && last.tools.length > 0)))
+      ) {
+        return [...prev.slice(0, -1), updater({ ...last, streaming: true })];
+      }
+      const created = updater({
+        id: fallbackId,
+        role: "assistant",
+        text: "",
+        streaming: true,
+      });
+      return [...prev.slice(-14), created];
+    };
+
+    const upsertMiniTool = (
+      tools: MiniToolStep[] | undefined,
+      step: MiniToolStep
+    ): MiniToolStep[] => {
+      const list = tools ?? [];
+      const idx = list.findIndex((t) => t.id === step.id);
+      if (idx >= 0) {
+        const existing = list[idx];
+        const merged: MiniToolStep = {
+          ...existing,
+          ...step,
+          startedAt: existing.startedAt || step.startedAt,
+        };
+        return [...list.slice(0, idx), merged, ...list.slice(idx + 1)];
+      }
+      return [...list, step];
+    };
+
     const unlistenAgent = listen<AgentEvent>("agent-event", (ev) => {
       const e = ev.payload;
       const personality = personalityRef.current;
       const personalSid = activePersonalSessionIdRef.current;
+      const evSid =
+        "session_id" in e && typeof e.session_id === "string"
+          ? e.session_id
+          : "__global__";
       const isPersonalSession =
         "session_id" in e &&
         Boolean(personalSid) &&
@@ -850,49 +1256,150 @@ export function DesktopPetWindow() {
         agentResetTimerRef.current = null;
       }
 
-      // Live stream Personal-Agent multi-turn replies into the persistent mini-chat drawer
+      // Live stream Personal-Agent multi-turn replies + tool process into the persistent mini-chat drawer
       if (isPersonalSession) {
         if (e.type === "message_start") {
+          clearRoundSettleTimer();
+          roundHadToolsRef.current = false;
+          roundTriggeredThinkRef.current = false;
           flushMiniDelta();
           setMiniStreaming(true);
-          setMiniTurns((prev) => {
-            const last = prev[prev.length - 1];
-            if (
-              last &&
-              last.role === "assistant" &&
-              (last.streaming || (!last.text.trim() && !last.error))
-            ) {
-              return [
-                ...prev.slice(0, -1),
-                { ...last, streaming: true },
-              ];
-            }
-            return [
-              ...prev.slice(-14),
-              {
-                id: e.message_id || `stream-${Date.now()}`,
-                role: "assistant",
-                text: "",
+          setMiniTurns((prev) =>
+            ensureStreamingAssistantTurn(
+              prev,
+              e.message_id || `stream-${Date.now()}`,
+              (turn) => ({
+                ...turn,
                 streaming: true,
-              },
-            ];
-          });
-        } else if (e.type === "tool_call_start") {
-          flushMiniDelta();
-          const toolStatus =
-            MINI_TOOL_LABELS[e.name] ?? `正在处理 ${e.name}…`;
+                statusText:
+                  turn.tools && turn.tools.length > 0
+                    ? "正在综合工具结果继续推理…"
+                    : turn.statusText || "正在思考…",
+              })
+            )
+          );
+        } else if (e.type === "harness_status") {
           setMiniStreaming(true);
-          setMiniTurns((prev) => {
-            const last = prev[prev.length - 1];
-            if (last && last.role === "assistant" && last.streaming) {
-              return [
-                ...prev.slice(0, -1),
-                { ...last, statusText: toolStatus },
-              ];
-            }
-            return prev;
-          });
+          setMiniTurns((prev) =>
+            ensureStreamingAssistantTurn(prev, `stream-${Date.now()}`, (turn) => ({
+              ...turn,
+              harnessSummary: e.summary,
+              statusText: e.summary || turn.statusText,
+            }))
+          );
+        } else if (e.type === "thinking_delta") {
+          setMiniStreaming(true);
+          const snippet = truncateInline(e.delta, 44);
+          if (snippet) {
+            setMiniTurns((prev) =>
+              ensureStreamingAssistantTurn(
+                prev,
+                e.message_id || `stream-${Date.now()}`,
+                (turn) => ({
+                  ...turn,
+                  thinkingSnippet: snippet,
+                  statusText: `思考中：${snippet}`,
+                })
+              )
+            );
+          }
+        } else if (e.type === "tool_call_progress") {
+          clearRoundSettleTimer();
+          roundHadToolsRef.current = true;
+          flushMiniDelta();
+          const fmt = formatMiniToolCall(e.name, null, e.target_label);
+          const liveDesc = `${fmt.label}${fmt.detail ? ` · ${fmt.detail}` : ""}`;
+          setActiveLiveToolLabel(liveDesc);
+          setMiniStreaming(true);
+          setMiniTurns((prev) =>
+            ensureStreamingAssistantTurn(
+              prev,
+              e.message_id || `stream-${Date.now()}`,
+              (turn) => ({
+                ...turn,
+                statusText: `正在准备：${liveDesc}…`,
+                tools: upsertMiniTool(turn.tools, {
+                  id: e.tool_use_id,
+                  name: e.name,
+                  label: fmt.label,
+                  detail: fmt.detail,
+                  status: "preparing",
+                  startedAt: Date.now(),
+                  bytes: e.bytes,
+                  lines: e.lines,
+                }),
+              })
+            )
+          );
+        } else if (e.type === "tool_call_start") {
+          clearRoundSettleTimer();
+          roundHadToolsRef.current = true;
+          flushMiniDelta();
+          const fmt = formatMiniToolCall(e.name, e.input);
+          const liveDesc = `${fmt.label}${fmt.detail ? ` · ${fmt.detail}` : ""}`;
+          setActiveLiveToolLabel(liveDesc);
+          setMiniStreaming(true);
+          setMiniTurns((prev) =>
+            ensureStreamingAssistantTurn(
+              prev,
+              e.message_id || `stream-${Date.now()}`,
+              (turn) => ({
+                ...turn,
+                statusText: `正在${liveDesc}…`,
+                tools: upsertMiniTool(turn.tools, {
+                  id: e.tool_use_id,
+                  name: e.name,
+                  label: fmt.label,
+                  detail: fmt.detail,
+                  status: "running",
+                  startedAt: Date.now(),
+                }),
+              })
+            )
+          );
+        } else if (e.type === "tool_call_result") {
+          clearRoundSettleTimer();
+          const fmt = formatMiniToolCall(e.name, null);
+          const preview = truncateInline(e.output, 110);
+          const now = Date.now();
+          setMiniTurns((prev) =>
+            ensureStreamingAssistantTurn(prev, `stream-${now}`, (turn) => {
+              const existing = (turn.tools ?? []).find(
+                (t) => t.id === e.tool_use_id
+              );
+              const startedAt = existing?.startedAt || now;
+              const nextStep: MiniToolStep = {
+                id: e.tool_use_id,
+                name: e.name,
+                label: existing?.label ?? fmt.label,
+                detail: existing?.detail ?? fmt.detail,
+                status: e.is_error ? "error" : "done",
+                outputPreview: preview || undefined,
+                startedAt,
+                durationMs: existing?.startedAt ? now - startedAt : undefined,
+              };
+              const nextTools = upsertMiniTool(turn.tools, nextStep);
+              const stillRunning = nextTools.find(
+                (t) => t.status === "running" || t.status === "preparing"
+              );
+              if (stillRunning) {
+                setActiveLiveToolLabel(
+                  `${stillRunning.label}${stillRunning.detail ? ` · ${stillRunning.detail}` : ""}`
+                );
+              } else {
+                setActiveLiveToolLabel("工具已返回，正在整理结果…");
+              }
+              return {
+                ...turn,
+                tools: nextTools,
+                statusText: stillRunning
+                  ? `正在${stillRunning.label}${stillRunning.detail ? ` · ${stillRunning.detail}` : ""}…`
+                  : "工具执行完成，继续分析…",
+              };
+            })
+          );
         } else if (e.type === "text_delta") {
+          clearRoundSettleTimer();
           setMiniStreaming(true);
           const buf = miniDeltaRef.current;
           buf.delta += e.delta;
@@ -905,20 +1412,73 @@ export function DesktopPetWindow() {
           (e as { type: string }).type === "message_complete"
         ) {
           flushMiniDelta();
-          setMiniStreaming(false);
-          setMiniTurns((prev) =>
-            prev
-              .map((t) =>
-                t.streaming ? { ...t, streaming: false, statusText: null } : t
-              )
-              .filter(
-                (t) =>
-                  t.role === "user" ||
-                  Boolean(t.text.trim()) ||
-                  Boolean(t.error)
-              )
-          );
+          if (roundHadToolsRef.current) {
+            // Intermediate tool-execution round: keep the streaming turn open across the next LLM round!
+            roundHadToolsRef.current = false;
+            needParagraphBreakRef.current = true;
+            setMiniStreaming(true);
+            setActiveLiveToolLabel("工具完成，继续思考下一步…");
+            setMiniTurns((prev) =>
+              prev.map((t) => {
+                if (!t.streaming) return t;
+                const finalizedTools = t.tools?.map((step) =>
+                  step.status === "running" || step.status === "preparing"
+                    ? { ...step, status: "done" as const }
+                    : step
+                );
+                return {
+                  ...t,
+                  tools: finalizedTools,
+                  statusText: "工具执行完成，正在继续推理…",
+                };
+              })
+            );
+            // Safety fallback in case the agent loop terminated on a tool round (cancelled / max steps)
+            clearRoundSettleTimer();
+            roundToolsSettleTimerRef.current = window.setTimeout(() => {
+              roundToolsSettleTimerRef.current = null;
+              needParagraphBreakRef.current = false;
+              setActiveLiveToolLabel(null);
+              setMiniStreaming(false);
+              setMiniTurns((prev) =>
+                prev.map((t) =>
+                  t.streaming
+                    ? { ...t, streaming: false, statusText: null, thinkingSnippet: null }
+                    : t
+                )
+              );
+            }, 9000);
+          } else {
+            clearRoundSettleTimer();
+            needParagraphBreakRef.current = false;
+            setActiveLiveToolLabel(null);
+            setMiniStreaming(false);
+            setMiniTurns((prev) =>
+              prev
+                .map((t) =>
+                  t.streaming
+                    ? {
+                        ...t,
+                        streaming: false,
+                        statusText: null,
+                        thinkingSnippet: null,
+                      }
+                    : t
+                )
+                .filter(
+                  (t) =>
+                    t.role === "user" ||
+                    Boolean(t.text.trim()) ||
+                    Boolean(t.error) ||
+                    Boolean(t.tools && t.tools.length > 0)
+                )
+            );
+          }
         } else if (e.type === "error") {
+          clearRoundSettleTimer();
+          roundHadToolsRef.current = false;
+          needParagraphBreakRef.current = false;
+          setActiveLiveToolLabel(null);
           flushMiniDelta();
           setMiniStreaming(false);
           setMiniTurns((prev) => {
@@ -926,7 +1486,18 @@ export function DesktopPetWindow() {
             if (last && last.role === "assistant" && last.streaming) {
               return [
                 ...prev.slice(0, -1),
-                { ...last, streaming: false, error: e.message },
+                {
+                  ...last,
+                  streaming: false,
+                  statusText: null,
+                  thinkingSnippet: null,
+                  tools: last.tools?.map((step) =>
+                    step.status === "running" || step.status === "preparing"
+                      ? { ...step, status: "error" as const }
+                      : step
+                  ),
+                  error: e.message,
+                },
               ];
             }
             return [
@@ -944,8 +1515,8 @@ export function DesktopPetWindow() {
       }
 
       switch (e.type) {
-        case "message_start":
-        case "thinking_delta": {
+        case "message_start": {
+          sessionRoundHadToolsRef.current[evSid] = false;
           const wasThinking = agentPoseRef.current === "thinking";
           if (!wasThinking) {
             updateAgentPose("thinking");
@@ -955,25 +1526,51 @@ export function DesktopPetWindow() {
           }
           break;
         }
+        case "thinking_delta": {
+          const wasThinking = agentPoseRef.current === "thinking";
+          if (!wasThinking) {
+            updateAgentPose("thinking");
+            if (!miniChatOpenRef.current) {
+              flashBubble(getPersonalityBubble(personality, "thinking"), 4200);
+            }
+          }
+          if (!roundTriggeredThinkRef.current) {
+            roundTriggeredThinkRef.current = true;
+            trigger3DAction("think");
+          }
+          break;
+        }
         case "tool_call_progress": {
-          const hint = basenameShort(e.target_label);
+          sessionRoundHadToolsRef.current[evSid] = true;
+          const fmt = formatMiniToolCall(e.name, null, e.target_label);
+          const hint = fmt.detail || basenameShort(e.target_label);
           const { pose, bubble: msg } = classifyToolActivity(
             e.name,
             personality,
             hint
           );
           updateAgentPose(pose);
+          setActiveLiveToolLabel(
+            `${fmt.label}${fmt.detail ? ` · ${fmt.detail}` : ""}`
+          );
           if (!miniChatOpenRef.current) flashBubble(msg, 4200);
           break;
         }
         case "tool_call_start": {
-          const hint = basenameShort(e.input?.path ?? e.input?.file_path);
+          sessionRoundHadToolsRef.current[evSid] = true;
+          const fmt = formatMiniToolCall(e.name, e.input);
+          const hint =
+            fmt.detail || basenameShort(e.input?.path ?? e.input?.file_path);
           const { pose, bubble: msg } = classifyToolActivity(
             e.name,
             personality,
             hint
           );
           updateAgentPose(pose);
+          setActiveLiveToolLabel(
+            `${fmt.label}${fmt.detail ? ` · ${fmt.detail}` : ""}`
+          );
+          trigger3DAction(mapToolToAvatarAction(e.name, e.input));
           if (!miniChatOpenRef.current) flashBubble(msg, 4200);
           break;
         }
@@ -1000,15 +1597,20 @@ export function DesktopPetWindow() {
               : [...prev, req]
           );
           updateAgentPose("approval");
+          trigger3DAction("think");
           // Keep mini-chat open when user is already chatting; show approval inline inside the chat drawer!
           setPanelOpen(false);
+          setMotionPickerOpen(false);
           break;
         }
         case "error": {
+          sessionRoundHadToolsRef.current[evSid] = false;
+          setActiveLiveToolLabel(null);
           setApprovals((prev) =>
             prev.filter((a) => a.session_id !== e.session_id)
           );
           updateAgentPose("error");
+          trigger3DAction("surprised");
           if (!miniChatOpenRef.current) {
             flashBubble(getPersonalityBubble(personality, "error"), 4500);
           }
@@ -1022,7 +1624,18 @@ export function DesktopPetWindow() {
           setApprovals((prev) =>
             prev.filter((a) => a.session_id !== e.session_id)
           );
+          const wasIntermediateTools = Boolean(
+            sessionRoundHadToolsRef.current[evSid]
+          );
+          sessionRoundHadToolsRef.current[evSid] = false;
+          if (wasIntermediateTools) {
+            // Still in multi-step tool loop — keep thinking pose until true final answer
+            updateAgentPose("thinking");
+            break;
+          }
+          setActiveLiveToolLabel(null);
           updateAgentPose("celebrate");
+          trigger3DAction(Math.random() < 0.5 ? "cheer" : "wink");
           if (!miniChatOpenRef.current) {
             flashBubble(getPersonalityBubble(personality, "celebrate"), 4500);
           }
@@ -1037,11 +1650,14 @@ export function DesktopPetWindow() {
             const doneSid =
               "session_id" in e ? (e as { session_id?: string }).session_id : null;
             if (doneSid) {
+              sessionRoundHadToolsRef.current[doneSid] = false;
               setApprovals((prev) =>
                 prev.filter((a) => a.session_id !== doneSid)
               );
             }
+            setActiveLiveToolLabel(null);
             updateAgentPose("celebrate");
+            trigger3DAction("cheer");
             if (!miniChatOpenRef.current) {
               flashBubble(getPersonalityBubble(personality, "celebrate"), 4500);
             }
@@ -1102,6 +1718,7 @@ export function DesktopPetWindow() {
     );
 
     return () => {
+      clearRoundSettleTimer();
       if (miniDeltaRef.current.rafId !== null) {
         cancelAnimationFrame(miniDeltaRef.current.rafId);
         miniDeltaRef.current.rafId = null;
@@ -1115,7 +1732,7 @@ export function DesktopPetWindow() {
       unlistenAgent.then((u) => u());
       unlistenProactive.then((u) => u());
     };
-  }, [flashBubble, flashOverridePose, flushMiniDelta, updateAgentPose]);
+  }, [flashBubble, flashOverridePose, flushMiniDelta, trigger3DAction, updateAgentPose]);
 
   // Idle timer (> 3 minutes without agent/user activity -> sleeping)
   useEffect(() => {
@@ -1196,6 +1813,7 @@ export function DesktopPetWindow() {
         await api.focusMainWindow(sid || "");
       }
       setPanelOpen(false);
+      setMotionPickerOpen(false);
       setMiniChatOpen(false);
       setMiniChatExpanded(false);
     } catch (err) {
@@ -1472,6 +2090,7 @@ export function DesktopPetWindow() {
       setMiniChatInput("");
       setMiniPendingImages([]);
       setPanelOpen(false);
+      setMotionPickerOpen(false);
       setMiniChatOpen(true);
       miniUserScrolledUpRef.current = false;
 
@@ -1575,6 +2194,7 @@ export function DesktopPetWindow() {
 
   const handleHidePetWindow = useCallback(() => {
     setPanelOpen(false);
+    setMotionPickerOpen(false);
     setMiniChatOpen(false);
     if (isTauriRuntime()) {
       api.togglePetWindow(false).catch(() => {});
@@ -1591,11 +2211,13 @@ export function DesktopPetWindow() {
   const personalityTag =
     pet.personality === "custom" ? "自定义人设" : personalityMeta.label;
 
-  const showActions = hovered || miniChatOpen || panelOpen;
-  const hasTallOverlay = Boolean(currentApproval || panelOpen || miniChatOpen);
+  const showActions = hovered || miniChatOpen || panelOpen || motionPickerOpen;
+  const hasTallOverlay = Boolean(
+    currentApproval || panelOpen || miniChatOpen || motionPickerOpen
+  );
 
   const ambientBubble =
-    !bubble && !currentApproval && !panelOpen && !miniChatOpen
+    !bubble && !currentApproval && !panelOpen && !miniChatOpen && !motionPickerOpen
       ? effectivePose === "sleeping"
         ? getPersonalityBubble(pet.personality, "sleeping")
         : effectivePose === "hungry"
@@ -1603,9 +2225,22 @@ export function DesktopPetWindow() {
         : null
       : null;
 
+  const hasLiveToolPill = Boolean(
+    activeLiveToolLabel &&
+      !currentApproval &&
+      !panelOpen &&
+      !miniChatOpen &&
+      !motionPickerOpen
+  );
+
   const displayBubble = bubble ?? ambientBubble;
   const hasVisibleBubble = Boolean(
-    displayBubble && !currentApproval && !panelOpen && !miniChatOpen
+    displayBubble &&
+      !currentApproval &&
+      !panelOpen &&
+      !miniChatOpen &&
+      !motionPickerOpen &&
+      !hasLiveToolPill
   );
 
   // Auto-sync floating pet window size anchored at bottom-center (zero clipping for bubbles & drawers!)
@@ -1616,9 +2251,9 @@ export function DesktopPetWindow() {
         ? "expanded"
         : miniChatOpen
         ? "chat"
-        : panelOpen || Boolean(currentApproval)
+        : panelOpen || motionPickerOpen || Boolean(currentApproval)
         ? "popover"
-        : hasVisibleBubble
+        : hasVisibleBubble || hasLiveToolPill
         ? "bubble"
         : "compact";
     api.setPetWindowMode(mode).catch(() => {});
@@ -1626,8 +2261,10 @@ export function DesktopPetWindow() {
     miniChatOpen,
     miniChatExpanded,
     panelOpen,
+    motionPickerOpen,
     currentApproval,
     hasVisibleBubble,
+    hasLiveToolPill,
   ]);
 
   return (
@@ -1642,7 +2279,7 @@ export function DesktopPetWindow() {
         className={`w-full flex flex-col items-center justify-end min-h-0 ${
           hasTallOverlay
             ? "flex-1 overflow-hidden mb-1.5"
-            : hasVisibleBubble
+            : hasVisibleBubble || hasLiveToolPill
             ? "flex-1 overflow-visible mb-2"
             : "mb-1"
         }`}
@@ -2017,10 +2654,17 @@ export function DesktopPetWindow() {
                       turn.role === "user" ||
                       Boolean(turn.text.trim()) ||
                       Boolean(turn.error) ||
-                      Boolean(turn.streaming)
+                      Boolean(turn.streaming) ||
+                      Boolean(turn.tools && turn.tools.length > 0)
                   )
-                  .map((turn) =>
-                  turn.role === "user" ? (
+                  .map((turn) => {
+                  const hasRunningTool = Boolean(
+                    turn.tools?.some(
+                      (step) =>
+                        step.status === "preparing" || step.status === "running"
+                    )
+                  );
+                  return turn.role === "user" ? (
                     <div key={turn.id} className="flex justify-end">
                       <div className="max-w-[84%] px-2.5 py-1.5 rounded-2xl rounded-br-md bg-[#D97757] text-white text-[11.5px] leading-relaxed whitespace-pre-wrap break-words shadow-2xs">
                         {turn.text}
@@ -2028,7 +2672,13 @@ export function DesktopPetWindow() {
                     </div>
                   ) : (
                     <div key={turn.id} className="flex justify-start">
-                      <div className="max-w-[92%] min-w-0 px-2.5 py-1.5 rounded-2xl rounded-bl-md bg-[var(--bg-card)] border border-[var(--border-subtle)]/90 text-[var(--text-primary)] text-[11.5px] leading-relaxed break-words">
+                      <div className="max-w-[94%] min-w-0 px-2.5 py-1.5 rounded-2xl rounded-bl-md bg-[var(--bg-card)] border border-[var(--border-subtle)]/90 text-[var(--text-primary)] text-[11.5px] leading-relaxed break-words">
+                        {turn.tools && turn.tools.length > 0 && (
+                          <MiniToolTimeline
+                            tools={turn.tools}
+                            streaming={turn.streaming}
+                          />
+                        )}
                         {turn.error ? (
                           <span className="text-red-500">
                             发送出错：{turn.error}
@@ -2046,6 +2696,16 @@ export function DesktopPetWindow() {
                               content={turn.text}
                               isStreaming={Boolean(turn.streaming)}
                             />
+                            {turn.streaming && !hasRunningTool && (
+                              <div className="mt-1 inline-flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
+                                <Loader2 className="w-2.5 h-2.5 animate-spin text-[#D97757] shrink-0" />
+                                <span className="truncate">
+                                  {turn.statusText ||
+                                    turn.harnessSummary ||
+                                    "正在继续思考…"}
+                                </span>
+                              </div>
+                            )}
                             {!turn.streaming && (
                               <div className="flex justify-end mt-1">
                                 <button
@@ -2088,19 +2748,20 @@ export function DesktopPetWindow() {
                               </div>
                             )}
                           </div>
-                        ) : turn.streaming ? (
-                          <span className="text-[var(--text-muted)] inline-flex items-center gap-1">
-                            <Loader2 className="w-3 h-3 animate-spin text-[#D97757]" />
-                            <span>
+                        ) : turn.streaming && !hasRunningTool ? (
+                          <span className="text-[var(--text-muted)] inline-flex items-center gap-1 text-[11px]">
+                            <Loader2 className="w-3 h-3 animate-spin text-[#D97757] shrink-0" />
+                            <span className="truncate">
                               {turn.statusText ||
+                                turn.harnessSummary ||
                                 getPersonalityBubble(pet.personality, "thinking")}
                             </span>
                           </span>
                         ) : null}
                       </div>
                     </div>
-                  )
-                )
+                  );
+                })
               )}
             </div>
 
@@ -2531,13 +3192,49 @@ export function DesktopPetWindow() {
                   </div>
                 </div>
 
-                {/* Rich 3D Action Triggers */}
-                <div className="space-y-1 pt-1">
-                  <div className="text-[9.5px] font-medium text-[var(--text-muted)]">
-                    3D 动作表演
+                {/* Rich Portable 3D Motion Modules (all 18 actions across 4 packs) */}
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="text-[9.5px] font-medium text-[var(--text-muted)]">
+                      通用 3D 动作模组（{THREE_AVATAR_ACTIONS.length} 种 · 全形象通用）
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const pick =
+                          THREE_AVATAR_ACTIONS[
+                            Math.floor(Math.random() * THREE_AVATAR_ACTIONS.length)
+                          ];
+                        trigger3DAction(pick.id);
+                        spawnPop(`${pick.emoji} ${pick.label}`);
+                      }}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[9px] text-[#D97757] bg-[#D97757]/10 hover:bg-[#D97757]/18 cursor-pointer transition-colors"
+                      title="随机播放一个通用 3D 动作"
+                    >
+                      <Shuffle className="w-2.5 h-2.5" />
+                      <span>随机</span>
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {MOTION_PACKS.map((pack) => (
+                      <button
+                        key={pack.id}
+                        type="button"
+                        onClick={() => setActiveMotionPack(pack.id)}
+                        className={`flex-1 px-1.5 py-0.5 rounded-lg text-[9.5px] font-medium transition-colors cursor-pointer ${
+                          activeMotionPack === pack.id
+                            ? "bg-[#D97757]/16 text-[#D97757] border border-[#D97757]/40"
+                            : "bg-[var(--bg-card)] text-[var(--text-muted)] border border-[var(--border-subtle)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {pack.emoji} {pack.label.slice(0, 2)}
+                      </button>
+                    ))}
                   </div>
                   <div className="flex flex-wrap gap-1">
-                    {THREE_AVATAR_ACTIONS.slice(0, 8).map((act) => (
+                    {THREE_AVATAR_ACTIONS.filter(
+                      (act) => act.pack === activeMotionPack
+                    ).map((act) => (
                       <button
                         key={act.id}
                         type="button"
@@ -2545,11 +3242,15 @@ export function DesktopPetWindow() {
                           trigger3DAction(act.id);
                           spawnPop(`${act.emoji} ${act.label}`);
                         }}
-                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:border-[#D97757]/45 hover:text-[#D97757] transition-colors cursor-pointer"
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] border transition-colors cursor-pointer ${
+                          avatarAction === act.id
+                            ? "border-[#D97757] bg-[#D97757]/15 text-[#D97757] font-medium"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:border-[#D97757]/45 hover:text-[#D97757]"
+                        }`}
                         title={act.description}
                       >
                         <span>{act.emoji}</span>
-                        <span>{act.label.slice(0, 2)}</span>
+                        <span>{act.label}</span>
                       </button>
                     ))}
                   </div>
@@ -2797,6 +3498,118 @@ export function DesktopPetWindow() {
           </div>
         )}
 
+        {/* 3.5 QUICK PORTABLE 3D MOTION PACK POPOVER (one-click universal actions for any 3D avatar!) */}
+        {motionPickerOpen && !miniChatOpen && !panelOpen && !currentApproval && (
+          <div className="w-full max-w-[300px] rounded-2xl bg-[#FFFDFA]/96 dark:bg-[#22211F]/96 backdrop-blur-xl border border-[#D97757]/35 shadow-[0_14px_34px_rgba(24,20,16,0.22)] p-2.5 text-[var(--text-primary)] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Sparkles className="w-3.5 h-3.5 text-[#D97757] shrink-0" />
+                <span className="text-[11px] font-semibold truncate">
+                  3D 通用动作模组
+                </span>
+                <span className="px-1.5 py-0.2 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 text-[9px] font-medium shrink-0">
+                  全形象通用
+                </span>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const pick =
+                      THREE_AVATAR_ACTIONS[
+                        Math.floor(Math.random() * THREE_AVATAR_ACTIONS.length)
+                      ];
+                    trigger3DAction(pick.id);
+                    spawnPop(`${pick.emoji} ${pick.label}`);
+                  }}
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-lg bg-[#D97757]/12 hover:bg-[#D97757]/22 text-[#D97757] text-[9.5px] font-medium cursor-pointer transition-colors"
+                  title="随机表演一个动作"
+                >
+                  <Shuffle className="w-2.5 h-2.5" />
+                  <span>随机</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMotionPickerOpen(false)}
+                  className="p-0.5 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-muted)] cursor-pointer"
+                  title="收起动作面板"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-4 gap-1">
+              {MOTION_PACKS.map((pack) => (
+                <button
+                  key={pack.id}
+                  type="button"
+                  onClick={() => setActiveMotionPack(pack.id)}
+                  className={`px-1.5 py-1 rounded-xl text-[10px] font-medium transition-colors cursor-pointer ${
+                    activeMotionPack === pack.id
+                      ? "bg-[#D97757] text-white shadow-2xs"
+                      : "bg-[var(--bg-card)] text-[var(--text-secondary)] border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]"
+                  }`}
+                >
+                  {pack.emoji} {pack.label.slice(0, 2)}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5 max-h-[176px] overflow-y-auto pr-0.5">
+              {THREE_AVATAR_ACTIONS.filter(
+                (act) => act.pack === activeMotionPack
+              ).map((act) => (
+                <button
+                  key={act.id}
+                  type="button"
+                  onClick={() => {
+                    trigger3DAction(act.id);
+                    spawnPop(`${act.emoji} ${act.label}`);
+                  }}
+                  className={`flex items-center gap-1.5 px-2 py-1.5 rounded-xl border text-left transition-all cursor-pointer ${
+                    avatarAction === act.id
+                      ? "border-[#D97757] bg-[#D97757]/14 text-[#D97757] font-semibold"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-primary)] hover:border-[#D97757]/45 hover:bg-[#D97757]/6"
+                  }`}
+                  title={act.description}
+                >
+                  <span className="text-[13px] shrink-0">{act.emoji}</span>
+                  <div className="min-w-0">
+                    <div className="text-[10.5px] leading-tight truncate">
+                      {act.label}
+                    </div>
+                    <div className="text-[8.5px] text-[var(--text-muted)] truncate">
+                      {act.description}
+                    </div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* 3.8 PERSISTENT LIVE TOOL-CALL ACTIVITY PILL (stays visible while collapsed so process is never invisible!) */}
+        {hasLiveToolPill && activeLiveToolLabel && (
+          <button
+            type="button"
+            onClick={() => {
+              setPanelOpen(false);
+              setMotionPickerOpen(false);
+              setMiniChatOpen(true);
+            }}
+            className="relative max-w-[288px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#FFFDFA]/96 dark:bg-[#242321]/96 backdrop-blur-xl border border-[#D97757]/45 shadow-[0_8px_22px_rgba(24,20,16,0.18)] text-[11px] font-medium text-[var(--text-primary)] hover:border-[#D97757] transition-colors cursor-pointer"
+            title="点击展开查看实时工具执行过程"
+          >
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D97757] shrink-0" />
+            <Wrench className="w-3 h-3 text-[#D97757]/80 shrink-0" />
+            <span className="truncate">{activeLiveToolLabel}</span>
+            <span className="text-[9.5px] text-[#D97757] font-semibold shrink-0">
+              过程 →
+            </span>
+          </button>
+        )}
+
         {/* 4. PERSONALITY-STYLED SPEECH BUBBLE (window auto-expands to "bubble" 316x360 so top NEVER clips!) */}
         {hasVisibleBubble && displayBubble && (
           <div className="relative w-full max-w-[288px] max-h-[168px] flex flex-col rounded-2xl bg-[#FFFDFA]/96 dark:bg-[#242321]/96 backdrop-blur-lg border border-[#D97757]/32 shadow-[0_8px_22px_rgba(24,20,16,0.16)] text-[11.5px] font-medium text-[var(--text-primary)] leading-relaxed">
@@ -2928,6 +3741,25 @@ export function DesktopPetWindow() {
           type="button"
           onClick={() => {
             setPanelOpen(false);
+            setMiniChatOpen(false);
+            setMiniChatExpanded(false);
+            setMotionPickerOpen((v) => !v);
+          }}
+          className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+            motionPickerOpen
+              ? "bg-[#D97757] text-white"
+              : "text-violet-600 dark:text-violet-400 hover:bg-violet-500/14"
+          }`}
+          title="3D 通用动作模组（全形象适用）"
+        >
+          <Sparkles className="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setPanelOpen(false);
+            setMotionPickerOpen(false);
             setScreenControlMode(true);
             setMiniChatOpen(true);
           }}
@@ -2945,6 +3777,7 @@ export function DesktopPetWindow() {
           type="button"
           onClick={() => {
             setPanelOpen(false);
+            setMotionPickerOpen(false);
             setMiniChatOpen((v) => {
               const next = !v;
               if (!next) setMiniChatExpanded(false);
@@ -2966,6 +3799,7 @@ export function DesktopPetWindow() {
           onClick={() => {
             setMiniChatOpen(false);
             setMiniChatExpanded(false);
+            setMotionPickerOpen(false);
             setPanelOpen((v) => !v);
           }}
           className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors cursor-pointer ${

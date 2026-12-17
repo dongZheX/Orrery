@@ -33,9 +33,12 @@ import {
   type AiCharacter3DAvatarMeta,
 } from "../utils/aiCharacterAvatars";
 import {
+  MOTION_PACKS,
   THREE_AVATAR_ACTIONS,
+  type MotionPackId,
   type ThreeAvatarAction,
 } from "../utils/avatarMotionEngine";
+import type { RigAdapterSummary } from "../utils/avatarRigAdapter";
 import {
   getAvatarThumbnailUrl,
   inferSpeciesForCustomAvatar,
@@ -126,6 +129,10 @@ export function AvatarLibraryView({
     "wave"
   );
   const [previewActionNonce, setPreviewActionNonce] = useState(0);
+  const [activeMotionPack, setActiveMotionPack] = useState<
+    MotionPackId | "all"
+  >("all");
+  const [rigSummary, setRigSummary] = useState<RigAdapterSummary | null>(null);
   const [previewEmotion, setPreviewEmotion] = useState<PetEmotion>("happy");
   const [previewAccessory, setPreviewAccessory] = useState<
     Exclude<PetAccessory, "auto">
@@ -550,7 +557,7 @@ export function AvatarLibraryView({
               </span>
             </div>
             <p className="text-[12.5px] text-[var(--text-muted)] mt-0.5">
-              管理你的 3D 桌面伴侣形象库 · 8 位 AI 大模型娘独立 3D 建模还原，搭载关节骨骼驱动与 14 种互动动作
+              管理你的 3D 桌面伴侣形象库 · 通用动作模组自动重定向至 VRM / 带骨 GLB / 自动 13 骨人偶 / 3D 萌宠（{THREE_AVATAR_ACTIONS.length} 种跨模型动作）
             </p>
           </div>
 
@@ -928,6 +935,7 @@ export function AvatarLibraryView({
                     action={previewAction}
                     actionNonce={previewActionNonce}
                     interactiveOrbit={selectedIs3D}
+                    onRigReady={setRigSummary}
                     cameraZoomOverride={selectedIs3D ? stageZoom : undefined}
                     cameraOffsetYOverride={
                       selectedIs3D ? stageOffsetY : undefined
@@ -1000,26 +1008,80 @@ export function AvatarLibraryView({
               </p>
             </div>
 
-            {/* 14-ACTION INTERACTIVE 3D MOTION STUDIO */}
+            {/* PORTABLE MULTI-PACK 3D MOTION STUDIO (MIGRATES TO EVERY 3D AVATAR) */}
             {selectedIs3D && (
               <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-main)] p-3 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
-                    <Sparkles className="w-3.5 h-3.5 text-[#D97757]" />
-                    <span>3D 动作试演台（{THREE_AVATAR_ACTIONS.length} 种）</span>
+                  <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)] min-w-0">
+                    <Sparkles className="w-3.5 h-3.5 text-[#D97757] shrink-0" />
+                    <span className="truncate">
+                      通用动作模组（{THREE_AVATAR_ACTIONS.length} 种）
+                    </span>
                   </div>
                   <button
                     type="button"
                     onClick={handleRandomShowcase}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] hover:border-[#D97757]/50 text-[10.5px] text-[var(--text-secondary)] hover:text-[#D97757] transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] hover:border-[#D97757]/50 text-[10.5px] text-[var(--text-secondary)] hover:text-[#D97757] transition-colors cursor-pointer shrink-0"
                   >
                     <Shuffle className="w-2.5 h-2.5" />
                     <span>随机动作</span>
                   </button>
                 </div>
 
+                {rigSummary && (
+                  <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-[#D97757]/8 border border-[#D97757]/20 text-[10.5px] text-[var(--text-secondary)]">
+                    <span className="truncate">
+                      当前驱动：
+                      <strong className="text-[#B95738] dark:text-[#F4A689] font-medium">
+                        {rigSummary.label}
+                      </strong>
+                    </span>
+                    <span className="text-[9.5px] px-1.5 py-0.2 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 shrink-0">
+                      全形象通用
+                    </span>
+                  </div>
+                )}
+
+                {/* Portable Motion Pack Filter Tabs */}
+                <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveMotionPack("all")}
+                    className={`px-2 py-0.5 rounded-full text-[10.5px] border transition-colors cursor-pointer shrink-0 ${
+                      activeMotionPack === "all"
+                        ? "bg-[var(--text-primary)] text-[var(--bg-main)] border-transparent font-medium"
+                        : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    全部
+                  </button>
+                  {MOTION_PACKS.map((pack) => {
+                    const active = activeMotionPack === pack.id;
+                    return (
+                      <button
+                        key={pack.id}
+                        type="button"
+                        onClick={() => setActiveMotionPack(pack.id)}
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] border transition-colors cursor-pointer shrink-0 ${
+                          active
+                            ? "bg-[#D97757] text-white border-[#D97757] font-medium"
+                            : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        }`}
+                        title={pack.description}
+                      >
+                        <span>{pack.emoji}</span>
+                        <span>{pack.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
                 <div className="grid grid-cols-2 gap-1.5">
-                  {THREE_AVATAR_ACTIONS.map((act) => {
+                  {THREE_AVATAR_ACTIONS.filter(
+                    (act) =>
+                      activeMotionPack === "all" ||
+                      act.pack === activeMotionPack
+                  ).map((act) => {
                     const isLast = previewAction === act.id;
                     return (
                       <button

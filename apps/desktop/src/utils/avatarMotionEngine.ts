@@ -1,29 +1,74 @@
 import * as THREE from "three";
-import type { VRM } from "@pixiv/three-vrm";
-import type { AnimatedCharacterProps } from "./characterStyling3d";
-import type {
-  RiggedBoneKey,
-  RiggedHumanoidHandle,
-} from "./autoRigHumanoidGlb";
+import {
+  createNeutralMotionPose,
+  type ActionFxCue,
+  type ActionFxKind,
+  type ExpressionOverride,
+  type NormalizedMotionPose,
+  type UniversalRigAdapter,
+} from "./avatarRigAdapter";
+
+export type { ActionFxCue, ActionFxKind, ExpressionOverride, NormalizedMotionPose };
+
+export type MotionPackId = "daily" | "cute" | "stage" | "work";
 
 export type ThreeAvatarAction =
   | "wave"
-  | "cheer"
-  | "shy"
-  | "think"
   | "nod"
   | "bow"
-  | "dance"
   | "stretch"
-  | "spin"
-  | "wink"
-  | "petted"
-  | "typing"
   | "sleepy"
-  | "surprised";
+  | "petted"
+  | "shy"
+  | "wink"
+  | "tsundere"
+  | "blow_kiss"
+  | "surprised"
+  | "cheer"
+  | "dance"
+  | "spin"
+  | "encourage"
+  | "think"
+  | "typing"
+  | "casting";
+
+export interface MotionPackMeta {
+  id: MotionPackId;
+  label: string;
+  emoji: string;
+  description: string;
+}
+
+export const MOTION_PACKS: MotionPackMeta[] = [
+  {
+    id: "daily",
+    label: "日常问候",
+    emoji: "👋",
+    description: "挥手、点头、鞠躬、伸懒腰与打盹",
+  },
+  {
+    id: "cute",
+    label: "互动傲娇",
+    emoji: "😤",
+    description: "摸头蹭蹭、傲娇叉腰、俏皮飞吻、眨眼害羞",
+  },
+  {
+    id: "stage",
+    label: "活力舞蹈",
+    emoji: "💃",
+    description: "轻快律动、开心转圈、欢呼雀跃与加油打气",
+  },
+  {
+    id: "work",
+    label: "工作伴侣",
+    emoji: "⚡",
+    description: "托腮思考、专注敲码与屏控魔法指挥（随工具执行联动）",
+  },
+];
 
 export interface ThreeAvatarActionMeta {
   id: ThreeAvatarAction;
+  pack: MotionPackId;
   label: string;
   emoji: string;
   durationSec: number;
@@ -31,108 +76,113 @@ export interface ThreeAvatarActionMeta {
 }
 
 export const THREE_AVATAR_ACTIONS: ThreeAvatarActionMeta[] = [
-  { id: "wave", label: "挥手问好", emoji: "👋", durationSec: 2.8, description: "元气挥手打招呼" },
-  { id: "cheer", label: "欢呼雀跃", emoji: "🙌", durationSec: 2.6, description: "双手举高开心欢呼" },
-  { id: "wink", label: "俏皮眨眼", emoji: "😉", durationSec: 2.4, description: "俏皮歪头单眼眨眼" },
-  { id: "shy", label: "害羞扭捏", emoji: "😳", durationSec: 2.8, description: "双臂微收害羞低头" },
-  { id: "think", label: "托腮思考", emoji: "🤔", durationSec: 3.2, description: "右手托腮认真琢磨" },
-  { id: "dance", label: "轻快律动", emoji: "💃", durationSec: 4.0, description: "节奏摇摆开心小舞" },
-  { id: "spin", label: "开心转圈", emoji: "🌀", durationSec: 1.9, description: "360°轻盈转圈甩发" },
-  { id: "stretch", label: "伸个懒腰", emoji: "🙆", durationSec: 2.9, description: "高举双臂舒展放松" },
-  { id: "bow", label: "优雅鞠躬", emoji: "🙇", durationSec: 2.4, description: "礼貌弯腰点头致意" },
-  { id: "nod", label: "点头赞同", emoji: "✨", durationSec: 2.0, description: "暖心连点两下头" },
-  { id: "petted", label: "摸头蹭蹭", emoji: "🥰", durationSec: 2.8, description: "幸福歪头蹭蹭手心" },
-  { id: "typing", label: "专注敲码", emoji: "⌨️", durationSec: 3.6, description: "双臂前抬高效敲代码" },
-  { id: "surprised", label: "惊喜一跳", emoji: "😮", durationSec: 2.0, description: "微微后仰惊喜反应" },
-  { id: "sleepy", label: "犯困打盹", emoji: "😴", durationSec: 3.4, description: "小鸡啄米困倦打盹" },
+  // Daily Pack
+  { id: "wave", pack: "daily", label: "挥手问好", emoji: "👋", durationSec: 2.8, description: "高举右手元气挥手打招呼" },
+  { id: "nod", pack: "daily", label: "点头赞同", emoji: "✨", durationSec: 2.0, description: "暖心连点两下头表示赞同" },
+  { id: "bow", pack: "daily", label: "优雅鞠躬", emoji: "🙇", durationSec: 2.4, description: "礼貌弯腰点头致意" },
+  { id: "stretch", pack: "daily", label: "伸个懒腰", emoji: "🙆", durationSec: 2.9, description: "高举双臂仰头舒展放松" },
+  { id: "sleepy", pack: "daily", label: "犯困打盹", emoji: "😴", durationSec: 3.4, description: "小鸡啄米困倦点瞌睡" },
+  // Cute & Interactive Pack
+  { id: "tsundere", pack: "cute", label: "傲娇叉腰", emoji: "😤", durationSec: 2.9, description: "双手叉腰傲娇歪头轻哼" },
+  { id: "blow_kiss", pack: "cute", label: "俏皮飞吻", emoji: "😘", durationSec: 3.1, description: "右手轻贴唇边再向前送出爱心飞吻" },
+  { id: "wink", pack: "cute", label: "俏皮眨眼", emoji: "😉", durationSec: 2.4, description: "俏皮歪头单眼眨眼挥手" },
+  { id: "petted", pack: "cute", label: "摸头蹭蹭", emoji: "🥰", durationSec: 2.8, description: "幸福歪头蹭蹭手心" },
+  { id: "shy", pack: "cute", label: "害羞扭捏", emoji: "😳", durationSec: 2.8, description: "双手胸前微收害羞扭腰" },
+  { id: "surprised", pack: "cute", label: "惊喜一跳", emoji: "😮", durationSec: 2.0, description: "惊喜后仰小跳张开双臂" },
+  // Stage & Energy Pack
+  { id: "cheer", pack: "stage", label: "欢呼雀跃", emoji: "🙌", durationSec: 2.6, description: "高举双臂开心连续蹦跳" },
+  { id: "dance", pack: "stage", label: "轻快律动", emoji: "💃", durationSec: 4.0, description: "全身节拍摇摆开心小舞" },
+  { id: "spin", pack: "stage", label: "开心转圈", emoji: "🌀", durationSec: 1.9, description: "360° 轻盈展臂转圈" },
+  { id: "encourage", pack: "stage", label: "加油打气", emoji: "💪", durationSec: 2.7, description: "双拳交替挥舞全力应援" },
+  // Work Companion Pack
+  { id: "think", pack: "work", label: "托腮思考", emoji: "🤔", durationSec: 3.2, description: "右手托腮歪头认真琢磨" },
+  { id: "typing", pack: "work", label: "专注敲码", emoji: "⌨️", durationSec: 3.6, description: "双臂前抬高效敲击键盘" },
+  { id: "casting", pack: "work", label: "屏控指挥", emoji: "🪄", durationSec: 3.2, description: "优雅挥手操控桌面与工具" },
 ];
 
-export const ACTION_DURATION_MAP: Record<ThreeAvatarAction, number> =
+export const ACTION_DURATION_MAP: Record<string, number> =
   THREE_AVATAR_ACTIONS.reduce(
     (acc, item) => {
       acc[item.id] = item.durationSec;
       return acc;
     },
-    {} as Record<ThreeAvatarAction, number>
+    {} as Record<string, number>
   );
 
-type BoneKey =
-  | "hips"
-  | "spine"
-  | "chest"
-  | "upperChest"
-  | "neck"
-  | "head"
-  | "leftShoulder"
-  | "rightShoulder"
-  | "leftUpperArm"
-  | "rightUpperArm"
-  | "leftLowerArm"
-  | "rightLowerArm"
-  | "leftHand"
-  | "rightHand";
+// ============================================================================
+// Portable Declarative Motion Clip Registry (Write Once -> Migrate Everywhere)
+// ============================================================================
 
-const ALL_BONES: BoneKey[] = [
-  "hips",
-  "spine",
-  "chest",
-  "upperChest",
-  "neck",
-  "head",
-  "leftShoulder",
-  "rightShoulder",
-  "leftUpperArm",
-  "rightUpperArm",
-  "leftLowerArm",
-  "rightLowerArm",
-  "leftHand",
-  "rightHand",
-];
+export type MotionPosePatch = {
+  [K in keyof NormalizedMotionPose]?: NormalizedMotionPose[K] extends object
+    ? Partial<NormalizedMotionPose[K]>
+    : NormalizedMotionPose[K];
+};
 
-interface Vec3 {
-  x: number;
-  y: number;
-  z: number;
+export interface PortableMotionKeyframe {
+  /** Normalized progress in [0, 1] */
+  t: number;
+  pose: MotionPosePatch;
 }
 
-export interface ExpressionOverride {
-  happy?: number;
-  angry?: number;
-  sad?: number;
-  relaxed?: number;
-  surprised?: number;
-  blinkLeft?: number;
-  blinkRight?: number;
-  sleepClosed?: boolean;
+export interface PortableMotionClipDef {
+  id: string;
+  pack: MotionPackId;
+  label: string;
+  emoji: string;
+  durationSec: number;
+  description?: string;
+  keyframes: PortableMotionKeyframe[];
 }
 
-interface PoseTarget {
-  bones: Record<BoneKey, Vec3>;
-  rootPosY: number;
-  rootPosX: number;
-  rootRotY: number;
-  expressionOverride: ExpressionOverride | null;
-  tailWagSpeed: number;
-  tailWagAmp: number;
-  earPerk: number;
+const customMotionClips = new Map<string, PortableMotionClipDef>();
+
+/**
+ * Registers a portable keyframe-based motion clip that automatically works across
+ * VRM, pre-rigged GLB, 13-bone auto-rigged figurines, and 3D animal pets.
+ */
+export function registerPortableMotionClip(clip: PortableMotionClipDef): void {
+  const sorted = [...clip.keyframes].sort((a, b) => a.t - b.t);
+  customMotionClips.set(clip.id, { ...clip, keyframes: sorted });
+  ACTION_DURATION_MAP[clip.id] = Math.max(0.4, clip.durationSec || 2.4);
 }
 
-function emptyBones(): Record<BoneKey, Vec3> {
-  const out = {} as Record<BoneKey, Vec3>;
-  for (const k of ALL_BONES) {
-    out[k] = { x: 0, y: 0, z: 0 };
+export function listCustomMotionClips(): PortableMotionClipDef[] {
+  return Array.from(customMotionClips.values());
+}
+
+export function importPortableMotionPackJson(rawJson: string): number {
+  const parsed = JSON.parse(rawJson) as unknown;
+  const items = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === "object" && Array.isArray((parsed as { clips?: unknown[] }).clips)
+    ? (parsed as { clips: unknown[] }).clips
+    : [];
+  let loaded = 0;
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const c = item as Partial<PortableMotionClipDef>;
+    if (typeof c.id === "string" && c.id.trim() && Array.isArray(c.keyframes) && c.keyframes.length > 0) {
+      registerPortableMotionClip({
+        id: c.id.trim(),
+        pack: c.pack ?? "daily",
+        label: c.label || c.id.trim(),
+        emoji: c.emoji || "✨",
+        durationSec: typeof c.durationSec === "number" ? c.durationSec : 2.5,
+        description: c.description,
+        keyframes: c.keyframes,
+      });
+      loaded += 1;
+    }
   }
-  return out;
+  return loaded;
 }
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-/**
- * Smooth bell envelope (0 -> 1 -> 0) over progress u in [0, 1].
- */
-function envelope(u: number, fadeIn = 0.16, fadeOut = 0.22): number {
+function envelope(u: number, fadeIn = 0.15, fadeOut = 0.2): number {
   if (u <= 0 || u >= 1) return 0;
   if (u < fadeIn) {
     const t = u / fadeIn;
@@ -145,8 +195,89 @@ function envelope(u: number, fadeIn = 0.16, fadeOut = 0.22): number {
   return 1;
 }
 
+function smoothPulse(t: number): number {
+  const c = clamp(t, 0, 1);
+  return c * c * (3 - 2 * c);
+}
+
+function blendNumber(base: number, patch: number | undefined, weight: number): number {
+  return typeof patch === "number" ? base + patch * weight : base;
+}
+
+function applyPosePatch(
+  target: NormalizedMotionPose,
+  patch: MotionPosePatch,
+  weight: number
+): void {
+  if (weight <= 1e-4) return;
+  for (const key of ["hips", "spine", "chest", "neck", "head"] as const) {
+    const p = patch[key];
+    if (!p) continue;
+    target[key].pitch = blendNumber(target[key].pitch, p.pitch, weight);
+    target[key].yaw = blendNumber(target[key].yaw, p.yaw, weight);
+    target[key].roll = blendNumber(target[key].roll, p.roll, weight);
+  }
+  for (const key of ["leftArm", "rightArm"] as const) {
+    const p = patch[key];
+    if (!p) continue;
+    target[key].raise = blendNumber(target[key].raise, p.raise, weight);
+    target[key].forward = blendNumber(target[key].forward, p.forward, weight);
+    target[key].inward = blendNumber(target[key].inward, p.inward, weight);
+    target[key].twist = blendNumber(target[key].twist, p.twist, weight);
+    target[key].elbowBend = blendNumber(target[key].elbowBend, p.elbowBend, weight);
+    target[key].forearmPitch = blendNumber(target[key].forearmPitch, p.forearmPitch, weight);
+    target[key].elbowWave = blendNumber(target[key].elbowWave, p.elbowWave, weight);
+    target[key].handTilt = blendNumber(target[key].handTilt, p.handTilt, weight);
+  }
+  for (const key of ["leftLeg", "rightLeg"] as const) {
+    const p = patch[key];
+    if (!p) continue;
+    target[key].raise = blendNumber(target[key].raise, p.raise, weight);
+    target[key].spread = blendNumber(target[key].spread, p.spread, weight);
+    target[key].kneeBend = blendNumber(target[key].kneeBend, p.kneeBend, weight);
+    target[key].twist = blendNumber(target[key].twist, p.twist, weight);
+    target[key].footPitch = blendNumber(target[key].footPitch, p.footPitch, weight);
+  }
+  target.rootPosY = blendNumber(target.rootPosY, patch.rootPosY, weight);
+  target.rootPosX = blendNumber(target.rootPosX, patch.rootPosX, weight);
+  target.rootRotY = blendNumber(target.rootRotY, patch.rootRotY, weight);
+  target.rootPitch = blendNumber(target.rootPitch, patch.rootPitch, weight);
+  target.rootRoll = blendNumber(target.rootRoll, patch.rootRoll, weight);
+  target.squashY = blendNumber(target.squashY, patch.squashY, weight);
+  if (patch.expressionOverride && weight > 0.3) {
+    target.expressionOverride = patch.expressionOverride;
+  }
+}
+
+function evaluateKeyframeClip(
+  clip: PortableMotionClipDef,
+  u: number,
+  target: NormalizedMotionPose
+): void {
+  const frames = clip.keyframes;
+  if (frames.length === 0) return;
+  if (frames.length === 1) {
+    applyPosePatch(target, frames[0].pose, envelope(u));
+    return;
+  }
+  let a = frames[0];
+  let b = frames[frames.length - 1];
+  for (let i = 0; i < frames.length - 1; i++) {
+    if (u >= frames[i].t && u <= frames[i + 1].t) {
+      a = frames[i];
+      b = frames[i + 1];
+      break;
+    }
+  }
+  const span = Math.max(1e-4, b.t - a.t);
+  const localT = smoothPulse((u - a.t) / span);
+  const env = envelope(u, 0.1, 0.14);
+  applyPosePatch(target, a.pose, (1 - localT) * env);
+  applyPosePatch(target, b.pose, localT * env);
+}
+
 /**
- * Maps PetInteractionAction or click events to rich 3D actions.
+ * Maps PetInteractionAction to rich 3D actions.
  */
 export function mapPetInteractionToAction(
   interaction: string
@@ -163,7 +294,7 @@ export function mapPetInteractionToAction(
     case "gift":
       return "cheer";
     case "poke":
-      return "surprised";
+      return "tsundere";
     case "feed":
       return "nod";
     case "nap":
@@ -173,15 +304,50 @@ export function mapPetInteractionToAction(
   }
 }
 
+/**
+ * Maps live Agent tool execution to an expressive, context-aware 3D action.
+ */
+export function mapToolToAvatarAction(
+  toolName: string,
+  input?: Record<string, unknown>
+): ThreeAvatarAction {
+  const lower = toolName.toLowerCase();
+  if (lower === "computer_use") {
+    const act = typeof input?.action === "string" ? input.action : "";
+    if (act === "type_text" || act === "key_press") return "typing";
+    if (act === "list_windows" || act === "screenshot" || act === "inspect_region") {
+      return "think";
+    }
+    return "casting";
+  }
+  if (lower.startsWith("workspace_") || lower === "shell_exec") {
+    return "typing";
+  }
+  if (
+    lower.startsWith("artifact_") ||
+    lower.startsWith("office_") ||
+    lower.startsWith("whiteboard_") ||
+    lower.startsWith("design_")
+  ) {
+    return "casting";
+  }
+  if (lower === "web_search" || lower.startsWith("browser_") || lower.startsWith("memory_")) {
+    return "think";
+  }
+  return "nod";
+}
+
 const CLICK_REACTION_POOL: ThreeAvatarAction[] = [
   "wave",
   "wink",
+  "tsundere",
+  "blow_kiss",
   "cheer",
   "shy",
   "spin",
   "petted",
   "dance",
-  "nod",
+  "encourage",
 ];
 
 let clickReactionCounter = 0;
@@ -198,43 +364,71 @@ const AUTONOMOUS_IDLE_POOL: ThreeAvatarAction[] = [
   "wink",
   "stretch",
   "think",
+  "tsundere",
   "nod",
+  "shy",
+  "blow_kiss",
+];
+
+const AUTONOMOUS_SLEEPY_POOL: ThreeAvatarAction[] = [
+  "sleepy",
+  "stretch",
   "shy",
 ];
 
+/**
+ * Universal Portable 3D Motion Controller.
+ * Evaluates model-agnostic normalized poses (living breathing + weight shift +
+ * gaze tracking + context poses + 18 portable actions + custom JSON clips) and
+ * delegates execution to any UniversalRigAdapter (VRM / Skinned GLB / Auto-Rigged GLB / 3D Pet).
+ */
 export class VrmMotionController {
-  private currentBones: Record<BoneKey, Vec3> = emptyBones();
-  private currentRootY = 0;
-  private currentRootX = 0;
-  private currentRootRotY = 0;
   private initialized = false;
-
-  private activeAction: ThreeAvatarAction | null = null;
+  private activeAction: string | null = null;
   private actionElapsed = 0;
   private actionDuration = 2.6;
 
-  private nextAutoIdleIn = 7.5;
+  // Trigger first gentle idle life quickly so the 3D companion feels alive right away
+  private nextAutoIdleIn = 3.8;
   private autoIdleCounter = 0;
-  private earTwitchTimer = 2.8;
-  private earTwitchProgress = -1;
-  private earTwitchSide: 1 | -1 = 1;
 
-  public triggerAction(action: ThreeAvatarAction): void {
+  // Timed 3D action FX cue emitter (e.g. floating hearts on blow_kiss release, sparkles on cheer)
+  private fxSeq = 0;
+  private fxStage = 0;
+  private pendingFxCue: ActionFxCue | null = null;
+
+  public triggerAction(action: ThreeAvatarAction | string): void {
     this.activeAction = action;
     this.actionElapsed = 0;
     this.actionDuration = ACTION_DURATION_MAP[action] ?? 2.6;
-    this.nextAutoIdleIn = 10 + Math.random() * 7;
+    this.fxStage = 0;
+    this.nextAutoIdleIn = 7.5 + Math.random() * 5.5;
   }
 
-  public getActiveAction(): ThreeAvatarAction | null {
+  public consumeFxCue(): ActionFxCue | null {
+    const cue = this.pendingFxCue;
+    this.pendingFxCue = null;
+    return cue;
+  }
+
+  private emitFxOnce(stage: number, kind: ActionFxKind): void {
+    if (this.fxStage >= stage) return;
+    this.fxStage = stage;
+    this.fxSeq += 1;
+    this.pendingFxCue = { id: this.fxSeq, kind };
+  }
+
+  public getActiveAction(): string | null {
     return this.activeAction;
   }
 
-  public stepVrm(params: {
-    vrm: VRM;
+  /**
+   * Unified per-frame step for ANY 3D model via its UniversalRigAdapter.
+   */
+  public step(params: {
+    adapter: UniversalRigAdapter;
     rootGroup: THREE.Group;
     baseRootY: number;
-    isVrm0: boolean;
     delta: number;
     elapsed: number;
     isAnim: boolean;
@@ -244,13 +438,11 @@ export class VrmMotionController {
     smoothPitch: number;
     voiceLevel: number;
     userOrbitYaw: number;
-    props?: AnimatedCharacterProps | null;
   }): ExpressionOverride | null {
     const {
-      vrm,
+      adapter,
       rootGroup,
       baseRootY,
-      isVrm0,
       delta,
       elapsed,
       isAnim,
@@ -260,13 +452,9 @@ export class VrmMotionController {
       smoothPitch,
       voiceLevel,
       userOrbitYaw,
-      props,
     } = params;
 
-    const armSign = isVrm0 ? 1 : -1;
-    const pitchSign = isVrm0 ? -1 : 1;
-
-    // Advance active one-shot action
+    // 1. Advance active one-shot action
     if (isAnim && this.activeAction) {
       this.actionElapsed += delta;
       if (this.actionElapsed >= this.actionDuration) {
@@ -275,30 +463,33 @@ export class VrmMotionController {
       }
     }
 
-    // Autonomous organic micro-actions when gently idling so companion never looks frozen
+    // 2. Autonomous organic idle life (works for ALL 3D models & even sleepy emotion!)
     if (
       isAnim &&
       !this.activeAction &&
-      (pose === "idle" || pose === "happy") &&
-      emotion !== "sleepy"
+      (pose === "idle" || pose === "happy" || pose === "sleeping")
     ) {
       this.nextAutoIdleIn -= delta;
       if (this.nextAutoIdleIn <= 0) {
-        const picked =
-          AUTONOMOUS_IDLE_POOL[
-            this.autoIdleCounter % AUTONOMOUS_IDLE_POOL.length
-          ];
+        const pool =
+          pose === "sleeping" || emotion === "sleepy"
+            ? AUTONOMOUS_SLEEPY_POOL
+            : AUTONOMOUS_IDLE_POOL;
+        const picked = pool[this.autoIdleCounter % pool.length];
         this.autoIdleCounter += 1;
         this.activeAction = picked;
         this.actionElapsed = 0;
-        this.actionDuration = ACTION_DURATION_MAP[picked] ?? 2.5;
-        this.nextAutoIdleIn = 11 + Math.random() * 8;
+        this.actionDuration = ACTION_DURATION_MAP[picked] ?? 2.6;
+        this.fxStage = 0;
+        this.nextAutoIdleIn =
+          pose === "sleeping" || emotion === "sleepy"
+            ? 8.5 + Math.random() * 5.5
+            : 6.0 + Math.random() * 5.5;
       }
     }
 
-    const target = this.computeTargetPose({
-      armSign,
-      pitchSign,
+    // 3. Evaluate universal normalized motion frame
+    const target = this.evaluatePose({
       elapsed,
       isAnim,
       pose,
@@ -308,49 +499,28 @@ export class VrmMotionController {
       voiceLevel,
     });
 
-    const lerpFactor =
-      !this.initialized || !isAnim ? 1 : 1 - Math.exp(-delta * 9.2);
+    const smoothFactor =
+      !this.initialized || !isAnim ? 1 : 1 - Math.exp(-delta * 10.5);
+    const rotSmoothFactor =
+      this.activeAction === "spin"
+        ? 1 - Math.exp(-delta * 18)
+        : smoothFactor;
     this.initialized = true;
 
-    for (const key of ALL_BONES) {
-      const cur = this.currentBones[key];
-      const dst = target.bones[key];
-      cur.x += (dst.x - cur.x) * lerpFactor;
-      cur.y += (dst.y - cur.y) * lerpFactor;
-      cur.z += (dst.z - cur.z) * lerpFactor;
-
-      const node = vrm.humanoid?.getNormalizedBoneNode(key);
-      if (node) {
-        node.rotation.set(cur.x, cur.y, cur.z);
-      }
-    }
-
-    this.currentRootY += (target.rootPosY - this.currentRootY) * lerpFactor;
-    this.currentRootX += (target.rootPosX - this.currentRootX) * lerpFactor;
-    // Allow smooth full 360° spin without wrap-around snapping
-    const rotLerp =
-      this.activeAction === "spin"
-        ? 1 - Math.exp(-delta * 16)
-        : lerpFactor;
-    this.currentRootRotY +=
-      (target.rootRotY - this.currentRootRotY) * rotLerp;
-
-    rootGroup.position.y = baseRootY + this.currentRootY;
-    rootGroup.position.x = this.currentRootX;
-    rootGroup.rotation.y = userOrbitYaw + this.currentRootRotY;
-
-    // Animate sculpted 3D character props (cat ears, whale/cat/dragon tails, ahoge, knitted scarf)
-    if (props && isAnim) {
-      this.animateProps(props, delta, elapsed, target);
-    }
-
-    return target.expressionOverride;
+    return adapter.applyPose({
+      pose: target,
+      rootGroup,
+      baseRootY,
+      userOrbitYaw,
+      delta,
+      elapsed,
+      isAnim,
+      smoothFactor,
+      rotSmoothFactor,
+    });
   }
 
-  public stepGlb(params: {
-    rootGroup: THREE.Group;
-    baseRootY: number;
-    delta: number;
+  private evaluatePose(params: {
     elapsed: number;
     isAnim: boolean;
     pose: string;
@@ -358,12 +528,8 @@ export class VrmMotionController {
     smoothYaw: number;
     smoothPitch: number;
     voiceLevel: number;
-    userOrbitYaw: number;
-  }): void {
+  }): NormalizedMotionPose {
     const {
-      rootGroup,
-      baseRootY,
-      delta,
       elapsed,
       isAnim,
       pose,
@@ -371,981 +537,866 @@ export class VrmMotionController {
       smoothYaw,
       smoothPitch,
       voiceLevel,
-      userOrbitYaw,
     } = params;
 
-    if (isAnim && this.activeAction) {
-      this.actionElapsed += delta;
-      if (this.actionElapsed >= this.actionDuration) {
-        this.activeAction = null;
-        this.actionElapsed = 0;
-      }
-    }
+    const out = createNeutralMotionPose();
 
+    // ---- Layer 1: Living Breathing, Weight-Shift & Gaze Baseline ----
     const breath = isAnim ? Math.sin(elapsed * 1.65) : 0;
-    const slowSway = isAnim ? Math.sin(elapsed * 0.9) : 0;
-    let yOff = breath * 0.012 + voiceLevel * 0.022;
-    let yawOff = smoothYaw * 0.24 + slowSway * 0.06;
-    let pitchOff = smoothPitch * 0.12 + breath * 0.018 - voiceLevel * 0.06;
-    let rollOff = slowSway * 0.03;
-
-    if (isAnim && this.activeAction) {
-      const u = clamp(this.actionElapsed / Math.max(0.1, this.actionDuration), 0, 1);
-      const env = envelope(u, 0.12, 0.18);
-      switch (this.activeAction) {
-        case "spin":
-          yawOff += u * Math.PI * 2;
-          yOff += Math.sin(u * Math.PI) * 0.04;
-          break;
-        case "cheer":
-        case "surprised":
-          yOff += Math.abs(Math.sin(u * Math.PI * 4)) * 0.055 * env;
-          pitchOff -= 0.08 * env;
-          break;
-        case "dance":
-          rollOff += Math.sin(elapsed * 7.2) * 0.16 * env;
-          yOff += Math.abs(Math.sin(elapsed * 7.2)) * 0.03 * env;
-          break;
-        case "petted":
-        case "shy":
-          rollOff += Math.sin(elapsed * 4.5) * 0.12 * env;
-          pitchOff += 0.1 * env;
-          break;
-        case "bow":
-        case "nod":
-          pitchOff += Math.sin(u * Math.PI * 2) * 0.2 * env;
-          break;
-        case "sleepy":
-          pitchOff += 0.18 * env;
-          break;
-        default:
-          yawOff += Math.sin(elapsed * 5.5) * 0.16 * env;
-          yOff += Math.abs(Math.sin(elapsed * 5.5)) * 0.02 * env;
-          break;
-      }
-    } else if (pose === "celebrate" || emotion === "ecstatic") {
-      yOff += Math.abs(Math.sin(elapsed * 4.4)) * 0.035;
-    }
-
-    rootGroup.position.y = baseRootY + yOff;
-    rootGroup.rotation.y = userOrbitYaw + yawOff;
-    rootGroup.rotation.x = pitchOff;
-    rootGroup.rotation.z = rollOff;
-  }
-
-  /**
-   * Drives our auto-rigged 9-bone A-pose 3D figurines with organic, non-tearing
-   * head gaze, breathing, autonomous idle micro-motions, context poses, and all 14 actions.
-   */
-  public stepRiggedGlb(params: {
-    rig: RiggedHumanoidHandle;
-    rootGroup: THREE.Group;
-    baseRootY: number;
-    delta: number;
-    elapsed: number;
-    isAnim: boolean;
-    pose: string;
-    emotion: string;
-    smoothYaw: number;
-    smoothPitch: number;
-    voiceLevel: number;
-    userOrbitYaw: number;
-  }): void {
-    const {
-      rig,
-      rootGroup,
-      baseRootY,
-      delta,
-      elapsed,
-      isAnim,
-      pose,
-      emotion,
-      smoothYaw,
-      smoothPitch,
-      voiceLevel,
-      userOrbitYaw,
-    } = params;
-
-    if (isAnim && this.activeAction) {
-      this.actionElapsed += delta;
-      if (this.actionElapsed >= this.actionDuration) {
-        this.activeAction = null;
-        this.actionElapsed = 0;
-      }
-    }
-
-    // Autonomous organic micro-actions while idling
-    if (
-      isAnim &&
-      !this.activeAction &&
-      (pose === "idle" || pose === "happy") &&
-      emotion !== "sleepy"
-    ) {
-      this.nextAutoIdleIn -= delta;
-      if (this.nextAutoIdleIn <= 0) {
-        const picked =
-          AUTONOMOUS_IDLE_POOL[
-            this.autoIdleCounter % AUTONOMOUS_IDLE_POOL.length
-          ];
-        this.autoIdleCounter += 1;
-        this.activeAction = picked;
-        this.actionElapsed = 0;
-        this.actionDuration = ACTION_DURATION_MAP[picked] ?? 2.5;
-        this.nextAutoIdleIn = 10 + Math.random() * 8;
-      }
-    }
-
-    const keys: RiggedBoneKey[] = [
-      "hips",
-      "spine",
-      "chest",
-      "neck",
-      "head",
-      "leftUpperArm",
-      "leftLowerArm",
-      "rightUpperArm",
-      "rightLowerArm",
-    ];
-    const dst: Record<RiggedBoneKey, Vec3> = {
-      hips: { x: 0, y: 0, z: 0 },
-      spine: { x: 0, y: 0, z: 0 },
-      chest: { x: 0, y: 0, z: 0 },
-      neck: { x: 0, y: 0, z: 0 },
-      head: { x: 0, y: 0, z: 0 },
-      leftUpperArm: { x: 0, y: 0, z: 0 },
-      leftLowerArm: { x: 0, y: 0, z: 0 },
-      rightUpperArm: { x: 0, y: 0, z: 0 },
-      rightLowerArm: { x: 0, y: 0, z: 0 },
-    };
-
-    const breath = isAnim ? Math.sin(elapsed * 1.65) : 0;
-    const slowSway = isAnim ? Math.sin(elapsed * 0.85) : 0;
+    const breath2 = isAnim ? Math.cos(elapsed * 0.82) : 0;
+    const sway = isAnim ? Math.sin(elapsed * 0.78) : 0;
+    const lookWanderYaw = isAnim ? Math.sin(elapsed * 0.43) * 0.09 : 0;
+    const lookWanderPitch = isAnim ? Math.sin(elapsed * 0.58 + 1.1) * 0.04 : 0;
     const talk = isAnim ? voiceLevel : 0;
 
-    // 1. Living A-pose resting posture (zero rest rotation = natural relaxed A-pose!)
-    dst.spine.z = slowSway * 0.028;
-    dst.spine.x = breath * 0.018;
-    dst.chest.x = breath * 0.025;
-    dst.chest.z = slowSway * 0.022;
+    // Gentle living weight shift so nobody ever stands rigidly still
+    out.rootPosY = breath * 0.011 + talk * 0.016;
+    out.rootPosX = sway * 0.011;
+    out.squashY = breath * 0.012 + talk * 0.025;
 
-    // Gentle living arm sway (in +Z facing A-pose: leftUpperArm +Z raises up, rightUpperArm -Z raises up)
-    dst.leftUpperArm.z = breath * 0.032 - 0.04;
-    dst.leftUpperArm.y = -0.05 - talk * 0.14;
-    dst.leftLowerArm.y = -0.08 - talk * 0.16;
+    out.hips.roll = -sway * 0.045;
+    out.hips.yaw = sway * 0.04;
 
-    dst.rightUpperArm.z = -breath * 0.032 + 0.04;
-    dst.rightUpperArm.y = 0.05 + talk * 0.14;
-    dst.rightLowerArm.y = 0.08 + talk * 0.16;
+    out.spine.pitch = breath * 0.022 + 0.015;
+    out.spine.roll = sway * 0.042;
+    out.spine.yaw = sway * 0.032;
 
-    // Gaze tracking + organic head sway
-    const baseYaw = smoothYaw * 0.28 + slowSway * 0.045;
-    const basePitch =
-      smoothPitch * 0.16 +
-      (pose === "sleeping" || emotion === "sleepy" ? 0.16 : 0) -
+    out.chest.pitch = breath * 0.028 - talk * 0.03;
+    out.chest.roll = sway * 0.028;
+    out.chest.yaw = breath2 * 0.025;
+
+    // Natural head gaze + soft organic head tilt
+    const headYaw = smoothYaw * 0.34 + lookWanderYaw + sway * 0.045;
+    const headPitch =
+      smoothPitch * 0.2 +
+      lookWanderPitch +
+      (pose === "sleeping" || emotion === "sleepy" ? 0.14 : 0) -
       talk * 0.06;
-    dst.neck.y = baseYaw * 0.35;
-    dst.neck.x = basePitch * 0.35;
-    dst.head.y = baseYaw * 0.65;
-    dst.head.x = basePitch * 0.65;
-    dst.head.z = -slowSway * 0.05 + smoothYaw * 0.06;
+    out.neck.yaw = headYaw * 0.34;
+    out.neck.pitch = headPitch * 0.34;
+    out.neck.roll = -sway * 0.035;
 
-    let rootPosY = breath * 0.008 + talk * 0.014;
-    let rootPosX = slowSway * 0.006;
-    let rootRotY = 0;
+    out.head.yaw = headYaw * 0.66;
+    out.head.pitch = headPitch * 0.66;
+    out.head.roll = -sway * 0.065 + smoothYaw * 0.075;
 
-    // 2. Context-driven continuous poses
+    // Living resting arms + natural talking hand gestures
+    const talkWave = talk > 0.05 ? Math.sin(elapsed * 8.5) * talk : 0;
+    out.leftArm.raise = 0.05 + breath * 0.035 + talk * 0.14;
+    out.leftArm.forward = 0.06 + talk * 0.22 + Math.max(0, talkWave) * 0.12;
+    out.leftArm.elbowBend = 0.1 + talk * 0.28 + Math.abs(talkWave) * 0.15;
+
+    out.rightArm.raise = 0.05 + breath * 0.035 + talk * 0.16;
+    out.rightArm.forward = 0.06 + talk * 0.24 + Math.max(0, -talkWave) * 0.12;
+    out.rightArm.elbowBend = 0.1 + talk * 0.3 + Math.abs(talkWave) * 0.15;
+
+    // Subtle graceful idle contrapposto & knee relaxation synced with weight shift
+    out.leftLeg.spread = 0.08;
+    out.rightLeg.spread = 0.08;
+    out.leftLeg.kneeBend = 0.04 + Math.max(0, sway) * 0.1;
+    out.rightLeg.kneeBend = 0.04 + Math.max(0, -sway) * 0.1;
+    out.leftArm.forearmPitch = 0.08;
+    out.rightArm.forearmPitch = 0.08;
+
+    out.tailWagSpeed = emotion === "ecstatic" || pose === "celebrate" ? 4.8 : 2.1;
+    out.tailWagAmp = emotion === "ecstatic" || pose === "celebrate" ? 0.3 : 0.18;
+
+    // ---- Layer 2: Continuous Context Poses (when no explicit one-shot action) ----
     if (isAnim && !this.activeAction) {
-      if (pose === "coding" || pose === "automating") {
-        const tapL = Math.sin(elapsed * 12) * 0.08;
-        const tapR = Math.sin(elapsed * 12 + 1.8) * 0.08;
-        dst.leftUpperArm.y = -0.36;
-        dst.leftUpperArm.x = -0.22;
-        dst.leftLowerArm.x = -0.22 + tapL;
-        dst.rightUpperArm.y = 0.36;
-        dst.rightUpperArm.x = -0.22;
-        dst.rightLowerArm.x = -0.22 + tapR;
-        dst.head.x += 0.1 + Math.sin(elapsed * 2.4) * 0.035;
+      if (pose === "coding") {
+        const tapL = Math.sin(elapsed * 13) * 0.12;
+        const tapR = Math.sin(elapsed * 13 + 1.8) * 0.12;
+        out.spine.pitch += 0.1;
+        out.head.pitch += 0.16 + Math.sin(elapsed * 2.4) * 0.04;
+        out.leftArm.raise = 0.16;
+        out.leftArm.forward = 0.62;
+        out.leftArm.inward = 0.24;
+        out.leftArm.elbowBend = 0.84;
+        out.leftArm.forearmPitch = 0.02 + tapL;
+        out.rightArm.raise = 0.16;
+        out.rightArm.forward = 0.62;
+        out.rightArm.inward = 0.24;
+        out.rightArm.elbowBend = 0.84;
+        out.rightArm.forearmPitch = 0.02 + tapR;
+        out.leftLeg.spread = 0.14;
+        out.rightLeg.spread = 0.14;
+        out.leftLeg.kneeBend = 0.12;
+        out.rightLeg.kneeBend = 0.12;
+      } else if (pose === "automating" || pose === "designing") {
+        const sweep = Math.sin(elapsed * 3.8);
+        out.hips.yaw = -0.14;
+        out.chest.yaw = sweep * 0.16;
+        out.head.yaw += sweep * 0.14;
+        out.head.roll -= 0.08;
+        out.rightArm.raise = 0.62;
+        out.rightArm.forward = 0.8;
+        out.rightArm.inward = 0.12;
+        out.rightArm.elbowBend = 0.36;
+        out.rightArm.forearmPitch = 0.44;
+        out.rightArm.elbowWave = sweep * 0.55;
+        out.leftArm.raise = 0.32;
+        out.leftArm.forward = 0.56;
+        out.leftArm.inward = 0.34;
+        out.leftArm.elbowBend = 0.78;
+        out.leftArm.forearmPitch = 0.14;
+        out.leftLeg.raise = 0.14;
+        out.leftLeg.kneeBend = 0.2;
+        out.rightLeg.spread = 0.16;
       } else if (pose === "thinking" || pose === "browsing") {
-        dst.rightUpperArm.z = -0.34;
-        dst.rightUpperArm.y = 0.42;
-        dst.rightLowerArm.y = 0.55;
-        dst.rightLowerArm.z = -0.32;
-        dst.head.z -= 0.14;
-        dst.head.x -= 0.05;
-      } else if (pose === "celebrate" || emotion === "ecstatic") {
-        const hop = Math.abs(Math.sin(elapsed * 5.2));
-        rootPosY += hop * 0.032;
-        dst.leftUpperArm.z = 0.52 + Math.sin(elapsed * 5.2) * 0.12;
-        dst.rightUpperArm.z = -0.52 - Math.sin(elapsed * 5.2) * 0.12;
-        dst.leftLowerArm.z = 0.2;
-        dst.rightLowerArm.z = -0.2;
-      } else if (pose === "sleeping" || emotion === "sleepy") {
-        dst.spine.x += 0.08;
-        dst.head.x += 0.2 + Math.max(0, Math.sin(elapsed * 1.15)) * 0.1;
-        dst.head.z -= 0.12;
-      }
-    }
-
-    // 3. Explicit interactive 14-action choreography calibrated for smooth PVC figurine skinning
-    if (isAnim && this.activeAction) {
-      const u = clamp(
-        this.actionElapsed / Math.max(0.1, this.actionDuration),
-        0,
-        1
-      );
-      const env = envelope(u, 0.16, 0.22);
-
-      switch (this.activeAction) {
-        case "wave": {
-          const osc = Math.sin(this.actionElapsed * 9.2);
-          // Raise right arm (-X) smoothly up & wave forearm
-          dst.rightUpperArm.z = -0.38 * env;
-          dst.rightUpperArm.y = 0.22 * env;
-          dst.rightLowerArm.z = (-0.36 + osc * 0.28) * env;
-          dst.rightLowerArm.y = 0.22 * env;
-          dst.leftUpperArm.z = 0.1 * env;
-          dst.chest.z = 0.06 * env;
-          dst.head.z -= 0.16 * env;
-          dst.head.y += 0.12 * env;
-          rootPosY += Math.abs(osc) * 0.014 * env;
-          break;
-        }
-        case "cheer": {
-          const hop = Math.abs(Math.sin(this.actionElapsed * 7.0));
-          const sway = Math.sin(this.actionElapsed * 7.0);
-          dst.leftUpperArm.z = (0.42 + sway * 0.1) * env;
-          dst.leftLowerArm.z = 0.24 * env;
-          dst.rightUpperArm.z = (-0.42 - sway * 0.1) * env;
-          dst.rightLowerArm.z = -0.24 * env;
-          dst.chest.x -= 0.09 * env;
-          dst.head.x -= 0.09 * env;
-          rootPosY += hop * 0.048 * env;
-          break;
-        }
-        case "wink": {
-          dst.rightUpperArm.z = -0.42 * env;
-          dst.rightUpperArm.y = 0.36 * env;
-          dst.rightLowerArm.z = -0.38 * env;
-          dst.rightLowerArm.y = 0.34 * env;
-          dst.leftUpperArm.z = 0.16 * env;
-          dst.chest.y -= 0.14 * env;
-          dst.head.z += 0.2 * env;
-          dst.head.y += 0.16 * env;
-          rootPosY += 0.012 * env;
-          break;
-        }
-        case "shy": {
-          const fid = Math.sin(this.actionElapsed * 5.2);
-          dst.leftUpperArm.y = -0.36 * env;
-          dst.leftLowerArm.y = -0.45 * env;
-          dst.rightUpperArm.y = 0.36 * env;
-          dst.rightLowerArm.y = 0.45 * env;
-          dst.spine.y += fid * 0.15 * env;
-          dst.head.x += 0.18 * env;
-          dst.head.z -= (0.14 + fid * 0.06) * env;
-          break;
-        }
-        case "think": {
-          dst.rightUpperArm.z = -0.34 * env;
-          dst.rightUpperArm.y = 0.48 * env;
-          dst.rightLowerArm.y = 0.62 * env;
-          dst.rightLowerArm.z = -0.34 * env;
-          dst.leftUpperArm.y = -0.22 * env;
-          dst.head.z -= 0.18 * env;
-          dst.head.y += 0.14 * env;
-          dst.head.x += (-0.06 + Math.sin(this.actionElapsed * 2.2) * 0.04) * env;
-          break;
-        }
-        case "dance": {
-          const beat = this.actionElapsed * 6.4;
-          const groove = Math.sin(beat);
-          const bounce = Math.abs(Math.cos(beat));
-          rootPosX += groove * 0.03 * env;
-          rootPosY += bounce * 0.032 * env;
-          dst.hips.z = -groove * 0.08 * env;
-          dst.spine.z = groove * 0.11 * env;
-          dst.chest.y = groove * 0.18 * env;
-          dst.leftUpperArm.z = (0.34 + groove * 0.26) * env;
-          dst.leftLowerArm.z = (0.24 + groove * 0.16) * env;
-          dst.rightUpperArm.z = (-0.34 + groove * 0.26) * env;
-          dst.rightLowerArm.z = (-0.24 + groove * 0.16) * env;
-          dst.head.z -= groove * 0.16 * env;
-          dst.head.x += (bounce - 0.5) * 0.09 * env;
-          break;
-        }
-        case "spin": {
-          const easeSpin =
-            u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
-          rootRotY = easeSpin * Math.PI * 2;
-          rootPosY += Math.sin(u * Math.PI) * 0.045;
-          dst.leftUpperArm.z = 0.36 * env;
-          dst.rightUpperArm.z = -0.36 * env;
-          dst.head.z += 0.12 * env;
-          break;
-        }
-        case "stretch": {
-          const arch = Math.sin(u * Math.PI);
-          dst.leftUpperArm.z = 0.46 * env;
-          dst.leftLowerArm.z = 0.22 * env;
-          dst.rightUpperArm.z = -0.46 * env;
-          dst.rightLowerArm.z = -0.22 * env;
-          dst.spine.x -= 0.14 * arch;
-          dst.chest.x -= 0.12 * arch;
-          dst.head.x -= 0.16 * arch;
-          rootPosY += arch * 0.028;
-          break;
-        }
-        case "bow": {
-          const bowCurve = Math.sin(u * Math.PI);
-          dst.spine.x += 0.28 * bowCurve;
-          dst.chest.x += 0.2 * bowCurve;
-          dst.neck.x += 0.12 * bowCurve;
-          dst.head.x += 0.18 * bowCurve;
-          dst.leftUpperArm.y = -0.22 * bowCurve;
-          dst.rightUpperArm.y = 0.22 * bowCurve;
-          break;
-        }
-        case "nod": {
-          const nodWave = Math.sin(u * Math.PI * 4) * 0.5 + 0.5;
-          dst.head.x += nodWave * 0.28 * env;
-          dst.neck.x += nodWave * 0.09 * env;
-          dst.chest.x += nodWave * 0.05 * env;
-          dst.rightUpperArm.y = 0.34 * env;
-          dst.rightLowerArm.y = 0.42 * env;
-          break;
-        }
-        case "petted": {
-          const nuzzle = Math.sin(this.actionElapsed * 4.4);
-          dst.head.z -= (0.22 + nuzzle * 0.1) * env;
-          dst.head.x += 0.1 * env;
-          dst.leftUpperArm.z = 0.16 * env;
-          dst.rightUpperArm.z = -0.16 * env;
-          rootPosY += Math.abs(nuzzle) * 0.014 * env;
-          break;
-        }
-        case "typing": {
-          const tapL = Math.sin(this.actionElapsed * 15) * 0.11;
-          const tapR = Math.sin(this.actionElapsed * 15 + 1.9) * 0.11;
-          dst.leftUpperArm.y = -0.38 * env;
-          dst.leftUpperArm.x = -0.24 * env;
-          dst.leftLowerArm.x = (-0.25 + tapL) * env;
-          dst.rightUpperArm.y = 0.38 * env;
-          dst.rightUpperArm.x = -0.24 * env;
-          dst.rightLowerArm.x = (-0.25 + tapR) * env;
-          dst.head.x += 0.12 * env;
-          dst.head.y += Math.sin(this.actionElapsed * 3.2) * 0.09 * env;
-          break;
-        }
-        case "surprised": {
-          const pop = Math.sin(Math.min(1, u * 1.5) * Math.PI);
-          rootPosY += pop * 0.042;
-          dst.spine.x -= 0.14 * env;
-          dst.head.x -= 0.1 * env;
-          dst.leftUpperArm.z = 0.4 * env;
-          dst.leftLowerArm.z = 0.25 * env;
-          dst.rightUpperArm.z = -0.4 * env;
-          dst.rightLowerArm.z = -0.25 * env;
-          break;
-        }
-        case "sleepy": {
-          const droop =
-            u < 0.72 ? smoothPulse(u / 0.72) : ((1 - u) / 0.28) * 0.2;
-          dst.spine.x += 0.14 * droop;
-          dst.head.x += 0.34 * droop;
-          dst.head.z -= 0.18 * droop;
-          break;
-        }
-      }
-    }
-
-    const lerpF = !this.initialized || !isAnim ? 1 : 1 - Math.exp(-delta * 9.2);
-    this.initialized = true;
-
-    for (const k of keys) {
-      const cur = this.currentBones[k];
-      const tgt = dst[k];
-      cur.x += (tgt.x - cur.x) * lerpF;
-      cur.y += (tgt.y - cur.y) * lerpF;
-      cur.z += (tgt.z - cur.z) * lerpF;
-      rig.bones[k].rotation.set(cur.x, cur.y, cur.z);
-    }
-
-    this.currentRootY += (rootPosY - this.currentRootY) * lerpF;
-    this.currentRootX += (rootPosX - this.currentRootX) * lerpF;
-    const rotLerp =
-      this.activeAction === "spin" ? 1 - Math.exp(-delta * 16) : lerpF;
-    this.currentRootRotY += (rootRotY - this.currentRootRotY) * rotLerp;
-
-    rootGroup.position.y = baseRootY + this.currentRootY;
-    rootGroup.position.x = this.currentRootX;
-    rootGroup.rotation.y = userOrbitYaw + this.currentRootRotY;
-  }
-
-  private animateProps(
-    props: AnimatedCharacterProps,
-    delta: number,
-    elapsed: number,
-    target: PoseTarget
-  ): void {
-    // Organic cat ear twitches
-    if (props.leftEar || props.rightEar) {
-      this.earTwitchTimer -= delta;
-      if (this.earTwitchTimer <= 0 && this.earTwitchProgress < 0) {
-        this.earTwitchProgress = 0;
-        this.earTwitchSide = Math.random() > 0.5 ? 1 : -1;
-        this.earTwitchTimer = 2.6 + Math.random() * 3.8;
-      }
-      let twitch = 0;
-      if (this.earTwitchProgress >= 0) {
-        this.earTwitchProgress += delta / 0.22;
-        if (this.earTwitchProgress >= 1) {
-          this.earTwitchProgress = -1;
-        } else {
-          twitch = Math.sin(this.earTwitchProgress * Math.PI) * 0.22;
-        }
-      }
-      const perk = target.earPerk;
-      if (props.leftEar) {
-        props.leftEar.rotation.z =
-          -0.32 - perk * 0.14 - (this.earTwitchSide > 0 ? twitch : 0);
-      }
-      if (props.rightEar) {
-        props.rightEar.rotation.z =
-          0.32 + perk * 0.14 + (this.earTwitchSide < 0 ? twitch : 0);
-      }
-    }
-
-    // Whale / cat / dragon tail smooth wave wagging
-    if (props.tailRoot) {
-      const wag =
-        Math.sin(elapsed * target.tailWagSpeed) * target.tailWagAmp;
-      props.tailRoot.rotation.y = wag;
-      props.tailRoot.rotation.z = wag * 0.32;
-      if (props.tailTip) {
-        props.tailTip.rotation.z =
-          0.2 + Math.sin(elapsed * target.tailWagSpeed - 0.8) * target.tailWagAmp * 0.9;
-      }
-    }
-
-    // Springy ahoge bounce
-    if (props.ahoge) {
-      props.ahoge.rotation.z =
-        Math.sin(elapsed * 2.4) * 0.08 + target.earPerk * 0.1;
-      props.ahoge.rotation.x = Math.cos(elapsed * 1.9) * 0.06;
-    }
-
-    // Knitted red scarf front tails gentle sway
-    if (props.scarfTails && props.scarfTails.length > 0) {
-      props.scarfTails.forEach((tail, idx) => {
-        const phase = idx * 0.9;
-        tail.rotation.z =
-          (idx === 0 ? 0.06 : -0.14) + Math.sin(elapsed * 1.7 + phase) * 0.035;
-        tail.rotation.x = -0.14 + Math.cos(elapsed * 1.3 + phase) * 0.025;
-      });
-    }
-  }
-
-  private computeTargetPose(input: {
-    armSign: number;
-    pitchSign: number;
-    elapsed: number;
-    isAnim: boolean;
-    pose: string;
-    emotion: string;
-    smoothYaw: number;
-    smoothPitch: number;
-    voiceLevel: number;
-  }): PoseTarget {
-    const {
-      armSign,
-      pitchSign,
-      elapsed,
-      isAnim,
-      pose,
-      emotion,
-      smoothYaw,
-      smoothPitch,
-      voiceLevel,
-    } = input;
-
-    const b = emptyBones();
-    const breath = isAnim ? Math.sin(elapsed * 1.65) : 0;
-    const slowSway = isAnim ? Math.sin(elapsed * 0.85) : 0;
-    const talkPulse = isAnim ? voiceLevel : 0;
-
-    // 1. Natural relaxed resting stance (far more alive than static T-pose)
-    b.spine.z = slowSway * 0.02;
-    b.spine.x = breath * 0.014 * pitchSign;
-    b.chest.x = breath * 0.022 * pitchSign;
-    b.chest.z = slowSway * 0.018;
-    b.upperChest.x = breath * 0.012 * pitchSign;
-
-    b.leftShoulder.z = armSign * (-0.03 - breath * 0.025);
-    b.rightShoulder.z = -armSign * (-0.03 - breath * 0.025);
-
-    // Relaxed natural arms with gentle breathing sway & slight elbow softness
-    b.leftUpperArm.z = armSign * (1.16 + breath * 0.025);
-    b.leftUpperArm.x = armSign * (0.06 + slowSway * 0.02);
-    b.leftUpperArm.y = -0.08 - talkPulse * 0.14;
-
-    b.rightUpperArm.z = -armSign * (1.16 + breath * 0.025);
-    b.rightUpperArm.x = armSign * (0.06 - slowSway * 0.02);
-    b.rightUpperArm.y = 0.08 + talkPulse * 0.14;
-
-    b.leftLowerArm.z = armSign * 0.16;
-    b.leftLowerArm.y = -0.18 - talkPulse * 0.22;
-    b.rightLowerArm.z = -armSign * 0.16;
-    b.rightLowerArm.y = 0.18 + talkPulse * 0.22;
-
-    // Head + neck gaze tracking & speaking nod
-    const baseYaw = smoothYaw * 0.26 + slowSway * 0.04;
-    const basePitch =
-      (smoothPitch * 0.15 +
-        (pose === "sleeping" || emotion === "sleepy" ? 0.16 : 0) -
-        talkPulse * 0.05) *
-      pitchSign;
-    b.neck.y = baseYaw * 0.35;
-    b.neck.x = basePitch * 0.35;
-    b.head.y = baseYaw * 0.65;
-    b.head.x = basePitch * 0.65;
-    b.head.z = armSign * (slowSway * 0.045 - smoothYaw * 0.055);
-
-    let rootPosY = breath * 0.005;
-    let rootPosX = slowSway * 0.005;
-    let rootRotY = 0;
-    let expressionOverride: ExpressionOverride | null = null;
-    let tailWagSpeed = 2.2;
-    let tailWagAmp = 0.18;
-    let earPerk = 0;
-
-    // 2. Context-driven continuous pose choreography (when no explicit one-shot action is overriding)
-    if (isAnim && !this.activeAction) {
-      if (pose === "coding" || pose === "automating") {
-        // Focused typing motion
-        const tapL = Math.sin(elapsed * 12.5) * 0.08;
-        const tapR = Math.sin(elapsed * 12.5 + 1.8) * 0.08;
-        b.leftUpperArm.z = armSign * 0.88;
-        b.leftUpperArm.y = -0.58;
-        b.leftUpperArm.x = armSign * 0.24;
-        b.leftLowerArm.y = -0.92;
-        b.leftLowerArm.x = armSign * (0.18 + tapL);
-
-        b.rightUpperArm.z = -armSign * 0.88;
-        b.rightUpperArm.y = 0.58;
-        b.rightUpperArm.x = armSign * 0.24;
-        b.rightLowerArm.y = 0.92;
-        b.rightLowerArm.x = armSign * (0.18 + tapR);
-
-        b.head.x += 0.08 * pitchSign + Math.sin(elapsed * 2.4) * 0.03 * pitchSign;
-        tailWagSpeed = 3.2;
-        tailWagAmp = 0.12;
-      } else if (pose === "thinking" || pose === "browsing") {
-        // Right hand gently raised near chin, slight head tilt
-        b.rightUpperArm.z = -armSign * 0.45;
-        b.rightUpperArm.y = 0.92;
-        b.rightUpperArm.x = armSign * 0.25;
-        b.rightLowerArm.y = 1.62;
-        b.rightLowerArm.z = -armSign * -0.45;
-        b.leftUpperArm.z = armSign * 1.04;
-        b.leftUpperArm.y = -0.42;
-        b.leftLowerArm.y = -0.88;
-        b.head.z += armSign * 0.11;
-        b.head.x -= 0.04 * pitchSign;
-        earPerk = 0.35;
-      } else if (pose === "designing") {
-        // Creative sketching gesture with right hand
-        const sketch = Math.sin(elapsed * 5.2);
-        b.rightUpperArm.z = -armSign * (0.68 - sketch * 0.08);
-        b.rightUpperArm.y = 0.72;
-        b.rightLowerArm.y = 1.15;
-        b.rightHand.z = -armSign * sketch * 0.25;
-        b.head.z += armSign * -0.06;
-        tailWagSpeed = 3.4;
-      } else if (pose === "celebrate" || emotion === "ecstatic") {
+        out.hips.roll = -0.09;
+        out.rightArm.raise = 0.36;
+        out.rightArm.forward = 0.74;
+        out.rightArm.inward = 0.48;
+        out.rightArm.elbowBend = 0.9;
+        out.rightArm.forearmPitch = 0.3;
+        out.leftArm.raise = 0.22;
+        out.leftArm.forward = 0.52;
+        out.leftArm.inward = 0.56;
+        out.leftArm.elbowBend = 0.84;
+        out.leftArm.forearmPitch = 0.02;
+        out.rightLeg.raise = 0.06;
+        out.rightLeg.kneeBend = 0.22;
+        out.rightLeg.twist = 0.16;
+        out.head.roll += 0.16;
+        out.head.pitch -= 0.04;
+        out.head.yaw += -0.12 + Math.sin(elapsed * 1.4) * 0.08;
+      } else if (pose === "celebrate") {
         const hop = Math.abs(Math.sin(elapsed * 5.4));
-        rootPosY += hop * 0.026;
-        b.leftUpperArm.z = armSign * (-0.38 + Math.sin(elapsed * 5.4) * 0.12);
-        b.leftUpperArm.y = -0.25;
-        b.leftLowerArm.z = armSign * -0.25;
-        b.rightUpperArm.z = -armSign * (-0.38 - Math.sin(elapsed * 5.4) * 0.12);
-        b.rightUpperArm.y = 0.25;
-        b.rightLowerArm.z = -armSign * -0.25;
-        tailWagSpeed = 6.2;
-        tailWagAmp = 0.42;
-        earPerk = 0.7;
-      } else if (pose === "sleeping" || emotion === "sleepy") {
-        const nodOff = Math.sin(elapsed * 1.15);
-        b.spine.x += 0.06 * pitchSign;
-        b.head.x += (0.18 + Math.max(0, nodOff) * 0.1) * pitchSign;
-        b.head.z += armSign * 0.12;
-        tailWagSpeed = 0.9;
-        tailWagAmp = 0.08;
-        earPerk = -0.5;
+        const wave = Math.sin(elapsed * 5.4);
+        out.rootPosY += hop * 0.045;
+        out.squashY += (hop - 0.35) * 0.06;
+        out.leftArm.raise = 0.86 + wave * 0.1;
+        out.leftArm.forward = 0.18;
+        out.leftArm.elbowBend = 0.34;
+        out.leftArm.forearmPitch = 0.88;
+        out.rightArm.raise = 0.86 - wave * 0.1;
+        out.rightArm.forward = 0.18;
+        out.rightArm.elbowBend = 0.34;
+        out.rightArm.forearmPitch = 0.88;
+        out.leftLeg.spread = 0.16;
+        out.rightLeg.spread = 0.16;
+        out.leftLeg.kneeBend = (1 - hop) * 0.28 + hop * 0.2;
+        out.rightLeg.kneeBend = (1 - hop) * 0.28 + hop * 0.2;
       } else if (pose === "approval") {
-        b.rightUpperArm.z = -armSign * 0.55;
-        b.rightUpperArm.y = 0.52;
-        b.rightLowerArm.y = 1.1;
-        b.head.z += armSign * -0.1;
-        earPerk = 0.8;
+        out.head.roll += 0.14;
+        out.rightArm.raise = 0.44;
+        out.rightArm.forward = 0.58;
+        out.rightArm.inward = 0.22;
+        out.rightArm.elbowBend = 0.72;
+        out.rightArm.forearmPitch = 0.38;
+      } else if (pose === "error") {
+        out.spine.pitch += 0.09;
+        out.head.pitch += 0.14;
+        out.head.roll -= 0.12;
+      } else if (pose === "sleeping" || emotion === "sleepy") {
+        const bob = Math.max(0, Math.sin(elapsed * 1.2));
+        out.spine.pitch += 0.1 + bob * 0.04;
+        out.head.pitch += 0.18 + bob * 0.12;
+        out.head.roll -= 0.12;
+        out.leftLeg.kneeBend = 0.14;
+        out.rightLeg.kneeBend = 0.14;
       }
     }
 
-    // 3. Explicit interactive one-shot action choreography
+    // ---- Layer 3: Full-Body Coordinated Portable 18-Action Choreography + Custom Clips ----
     if (isAnim && this.activeAction) {
       const u = clamp(
         this.actionElapsed / Math.max(0.1, this.actionDuration),
         0,
         1
       );
-      const env = envelope(u, 0.16, 0.22);
+      const env = envelope(u, 0.15, 0.2);
+
+      // Check custom portable JSON clips first so users can override or extend any action
+      const customClip = customMotionClips.get(this.activeAction);
+      if (customClip) {
+        evaluateKeyframeClip(customClip, u, out);
+        return out;
+      }
 
       switch (this.activeAction) {
         case "wave": {
-          // Enthusiastic right-hand wave!
-          const waveOsc = Math.sin(this.actionElapsed * 9.5);
-          b.rightUpperArm.z =
-            b.rightUpperArm.z * (1 - env) + -armSign * (-0.18) * env;
-          b.rightUpperArm.y = 0.32 * env;
-          b.rightUpperArm.x = armSign * 0.15 * env;
-          b.rightLowerArm.z = -armSign * (-0.78 + waveOsc * 0.34) * env;
-          b.rightLowerArm.y = 0.42 * env;
-          b.rightHand.z = -armSign * waveOsc * 0.22 * env;
+          // Friendly cheek/ear-height anime wave + contrapposto hip shift + relaxed popped right knee!
+          const osc = Math.sin(this.actionElapsed * 9.8);
+          out.hips.roll = -0.1 * env;
+          out.hips.yaw = -0.08 * env;
+          out.rootPosX += 0.014 * env;
+          out.rootPosY += Math.abs(osc) * 0.018 * env;
+          out.squashY += Math.abs(osc) * 0.028 * env;
+          out.chest.roll = 0.08 * env;
+          out.chest.yaw = 0.08 * env;
 
-          // Left arm cute balance
-          b.leftUpperArm.z += armSign * -0.14 * env;
-          b.chest.z += armSign * -0.05 * env;
-          b.head.z += armSign * 0.12 * env;
-          b.head.y += -0.08 * env;
-          rootPosY += Math.abs(waveOsc) * 0.008 * env;
-          tailWagSpeed = 5.4;
-          tailWagAmp = 0.36;
-          earPerk = 0.6 * env;
-          expressionOverride = { happy: 0.78 * env };
+          out.rightArm.raise = 0.68 * env;
+          out.rightArm.forward = 0.26 * env;
+          out.rightArm.inward = -0.04 * env;
+          out.rightArm.elbowBend = 0.74 * env;
+          out.rightArm.forearmPitch = 0.92;
+          out.rightArm.elbowWave = osc * 0.85 * env;
+          out.rightArm.handTilt = osc * 0.68 * env;
+
+          out.leftArm.raise = 0.24 * env;
+          out.leftArm.forward = 0.06 * env;
+          out.leftArm.inward = -0.26 * env;
+          out.leftArm.elbowBend = 0.68 * env;
+          out.leftArm.forearmPitch = -0.62;
+
+          out.leftLeg.spread = 0.14 * env;
+          out.leftLeg.kneeBend = 0.04 * env;
+          out.rightLeg.raise = -0.08 * env;
+          out.rightLeg.spread = 0.12 * env;
+          out.rightLeg.kneeBend = 0.36 * env;
+          out.rightLeg.twist = 0.18 * env;
+          out.rightLeg.footPitch = 0.42 * env;
+
+          out.head.roll += 0.16 * env;
+          out.head.yaw -= 0.08 * env;
+          out.head.pitch -= 0.04 * env;
+          out.tailWagSpeed = 5.4;
+          out.tailWagAmp = 0.32;
+          out.earPerk = 0.55 * env;
+          out.expressionOverride = { happy: 0.95 * env };
           break;
         }
-
         case "cheer": {
-          // Joyful two-arm V-cheer with bouncy hops!
+          // Rhythmic double-hop cheer: dynamic knees + soft energetic V-curve arm pumps + radiant face!
+          if (u >= 0.14) this.emitFxOnce(1, "sparkles");
+          if (u >= 0.52) this.emitFxOnce(2, "sparkles");
           const hop = Math.abs(Math.sin(this.actionElapsed * 7.2));
-          const sway = Math.sin(this.actionElapsed * 7.2);
-          b.leftUpperArm.z =
-            b.leftUpperArm.z * (1 - env) + armSign * (-0.58 + sway * 0.14) * env;
-          b.leftUpperArm.y = -0.22 * env;
-          b.leftLowerArm.z = armSign * -0.22 * env;
+          const swayArm = Math.sin(this.actionElapsed * 7.2);
+          out.rootPosY += (hop * 0.062 - (1 - hop) * 0.018) * env;
+          out.squashY += (hop - 0.35) * 0.075 * env;
+          out.hips.roll = -swayArm * 0.08 * env;
+          out.chest.pitch -= 0.12 * env;
+          out.head.pitch -= 0.12 * env;
+          out.head.roll += swayArm * 0.14 * env;
 
-          b.rightUpperArm.z =
-            b.rightUpperArm.z * (1 - env) + -armSign * (-0.58 - sway * 0.14) * env;
-          b.rightUpperArm.y = 0.22 * env;
-          b.rightLowerArm.z = -armSign * -0.22 * env;
+          out.leftArm.raise = (0.86 + swayArm * 0.1) * env;
+          out.leftArm.forward = 0.18 * env;
+          out.leftArm.elbowBend = 0.34 * env;
+          out.leftArm.forearmPitch = 0.92;
+          out.leftArm.elbowWave = swayArm * 0.45 * env;
 
-          b.chest.x -= 0.08 * pitchSign * env;
-          b.head.x -= 0.08 * pitchSign * env;
-          rootPosY += hop * 0.036 * env;
-          tailWagSpeed = 7.4;
-          tailWagAmp = 0.48;
-          earPerk = 0.9 * env;
-          expressionOverride = { happy: 0.96 * env, surprised: 0.16 * env };
-          break;
-        }
+          out.rightArm.raise = (0.86 - swayArm * 0.1) * env;
+          out.rightArm.forward = 0.18 * env;
+          out.rightArm.elbowBend = 0.34 * env;
+          out.rightArm.forearmPitch = 0.92;
+          out.rightArm.elbowWave = -swayArm * 0.45 * env;
 
-        case "wink": {
-          // Idol pose: playful head tilt, right hand up by cheek, single eye wink!
-          const winkEnv = envelope(u, 0.2, 0.25);
-          b.rightUpperArm.z =
-            b.rightUpperArm.z * (1 - env) + -armSign * 0.12 * env;
-          b.rightUpperArm.y = 0.65 * env;
-          b.rightLowerArm.z = -armSign * -0.82 * env;
-          b.rightLowerArm.y = 0.85 * env;
-          b.rightHand.z = -armSign * 0.2 * env;
+          out.leftLeg.spread = 0.18 * env;
+          out.rightLeg.spread = 0.18 * env;
+          out.leftLeg.raise = hop * 0.24 * env;
+          out.rightLeg.raise = hop * 0.24 * env;
+          out.leftLeg.kneeBend = (0.28 + hop * 0.32) * env;
+          out.rightLeg.kneeBend = (0.28 + hop * 0.32) * env;
+          out.leftLeg.footPitch = hop * 0.55 * env;
+          out.rightLeg.footPitch = hop * 0.55 * env;
 
-          b.leftUpperArm.z += armSign * -0.16 * env;
-          b.leftLowerArm.y -= 0.35 * env;
-
-          b.chest.y += -0.12 * env;
-          b.head.z += armSign * -0.18 * env;
-          b.head.y += 0.14 * env;
-          tailWagSpeed = 4.6;
-          tailWagAmp = 0.32;
-          earPerk = 0.55 * env;
-          expressionOverride = {
-            happy: 0.68 * env,
-            blinkLeft: 0.95 * winkEnv,
-            blinkRight: 0,
+          out.tailWagSpeed = 6.5;
+          out.tailWagAmp = 0.38;
+          out.earPerk = 0.8 * env;
+          out.expressionOverride = {
+            happy: 1.0 * env,
+            surprised: 0.15 * env,
+            aa: 0.45 * hop * env,
           };
           break;
         }
+        case "wink": {
+          // Idol cheek-frame pose: right hand frames beside right cheek/eye + left hand on hip + cute popped knee!
+          if (u >= 0.2) this.emitFxOnce(1, "sparkles");
+          out.hips.roll = -0.11 * env;
+          out.hips.yaw = -0.12 * env;
+          out.rootPosX += 0.016 * env;
+          out.rootPosY += 0.012 * env;
+          out.chest.yaw = 0.12 * env;
+          out.chest.roll = 0.08 * env;
 
+          out.rightArm.raise = 0.54 * env;
+          out.rightArm.forward = 0.52 * env;
+          out.rightArm.inward = 0.2 * env;
+          out.rightArm.elbowBend = 0.86 * env;
+          out.rightArm.forearmPitch = 0.62;
+          out.rightArm.handTilt = 0.42 * env;
+
+          out.leftArm.raise = 0.3 * env;
+          out.leftArm.forward = 0.06 * env;
+          out.leftArm.inward = -0.35 * env;
+          out.leftArm.elbowBend = 0.84 * env;
+          out.leftArm.forearmPitch = -0.74;
+
+          out.leftLeg.spread = 0.12 * env;
+          out.rightLeg.raise = -0.08 * env;
+          out.rightLeg.spread = 0.12 * env;
+          out.rightLeg.kneeBend = 0.48 * env;
+          out.rightLeg.twist = 0.26 * env;
+          out.rightLeg.footPitch = 0.56 * env;
+
+          out.head.roll += 0.2 * env;
+          out.head.yaw -= 0.12 * env;
+          out.head.pitch -= 0.04 * env;
+          out.earPerk = 0.6 * env;
+          out.expressionOverride = {
+            happy: 0.88 * env,
+            blinkRight: clamp(env * 1.25, 0, 1),
+            blinkLeft: 0,
+          };
+          break;
+        }
+        case "tsundere": {
+          // Confident wide grounded stance + sassy hip pop + hands cleanly on hips + sharp defiant head turn ("哼！")
+          if (u >= 0.16) this.emitFxOnce(1, "tsundere_puff");
+          const huff = Math.sin(this.actionElapsed * 4.4);
+          out.hips.roll = 0.13 * env;
+          out.hips.yaw = 0.18 * env;
+          out.rootPosX -= 0.018 * env;
+          out.rootPosY += Math.abs(huff) * 0.012 * env;
+          out.spine.roll = -0.1 * env;
+          out.chest.yaw = 0.16 * env;
+          out.chest.pitch -= 0.1 * env;
+
+          out.leftArm.raise = 0.34 * env;
+          out.leftArm.forward = 0.06 * env;
+          out.leftArm.inward = -0.4 * env;
+          out.leftArm.elbowBend = 0.88 * env;
+          out.leftArm.forearmPitch = -0.78;
+
+          out.rightArm.raise = 0.34 * env;
+          out.rightArm.forward = 0.06 * env;
+          out.rightArm.inward = -0.4 * env;
+          out.rightArm.elbowBend = 0.88 * env;
+          out.rightArm.forearmPitch = -0.78;
+
+          out.leftLeg.spread = 0.22 * env;
+          out.leftLeg.twist = -0.16 * env;
+          out.leftLeg.kneeBend = 0.05 * env;
+          out.rightLeg.raise = 0.1 * env;
+          out.rightLeg.spread = 0.24 * env;
+          out.rightLeg.kneeBend = 0.26 * env;
+          out.rightLeg.twist = -0.18 * env;
+
+          out.head.yaw = -0.44 * env;
+          out.head.roll = 0.14 * env;
+          out.head.pitch -= (0.12 + Math.abs(huff) * 0.05) * env;
+          out.tailWagSpeed = 4.6;
+          out.tailWagAmp = 0.28;
+          out.expressionOverride = { angry: 0.78 * env, relaxed: 0.1 * env };
+          break;
+        }
+        case "blow_kiss": {
+          // Full-body idol blow-kiss:
+          // Legs: grounded left leg + playful popped right heel (anime contrapposto!)
+          // Phase 1 (0..0.46): right fingertips touch LIPS (not forehead!), head tilts lovingly in, wink + puckered 'ou' lips
+          // Phase 2 (0.46..1): lean warmly forward & sweep right arm straight out toward camera -> burst 3D pink hearts!
+          const bringIn =
+            u < 0.44
+              ? smoothPulse(u / 0.24)
+              : Math.max(0, 1 - smoothPulse((u - 0.44) / 0.14));
+          const pushOut =
+            u >= 0.42
+              ? smoothPulse((u - 0.42) / 0.16) * envelope(u, 0.04, 0.22)
+              : 0;
+
+          if (u >= 0.45) this.emitFxOnce(1, "kiss_hearts");
+          if (u >= 0.62) this.emitFxOnce(2, "kiss_hearts");
+
+          out.hips.roll = -0.12 * env;
+          out.hips.yaw = (-0.14 * bringIn - 0.06 * pushOut) * env;
+          out.rootPosX += 0.018 * env;
+          out.rootPosY += (0.008 * bringIn + 0.024 * pushOut) * env;
+          out.squashY += 0.042 * pushOut;
+          out.spine.roll = 0.09 * env;
+          out.spine.pitch += (-0.04 * bringIn + 0.14 * pushOut) * env;
+          out.chest.yaw = (0.12 * bringIn - 0.06 * pushOut) * env;
+
+          out.rightArm.raise = (0.48 * bringIn + 0.48 * pushOut) * env;
+          out.rightArm.forward = (0.8 * bringIn + 1.08 * pushOut) * env;
+          out.rightArm.inward = (0.58 * bringIn + 0.56 * pushOut) * env;
+          out.rightArm.elbowBend = (0.9 * bringIn + 0.16 * pushOut) * env;
+          out.rightArm.forearmPitch = 0.42 * bringIn + 0.24 * pushOut;
+          out.rightArm.handTilt = (0.25 * bringIn - 0.58 * pushOut) * env;
+
+          out.leftArm.raise = 0.3 * env;
+          out.leftArm.forward = 0.06 * env;
+          out.leftArm.inward = -0.36 * env;
+          out.leftArm.elbowBend = 0.85 * env;
+          out.leftArm.forearmPitch = -0.75;
+
+          out.leftLeg.spread = 0.12 * env;
+          out.leftLeg.kneeBend = 0.04 * env;
+          out.rightLeg.raise = (-0.12 * bringIn - 0.16 * pushOut) * env;
+          out.rightLeg.spread = 0.1 * env;
+          out.rightLeg.kneeBend = (0.58 * bringIn + 0.68 * pushOut) * env;
+          out.rightLeg.twist = 0.22 * env;
+          out.rightLeg.footPitch = 0.72 * env;
+
+          out.head.roll += (0.18 * bringIn + 0.12 * pushOut) * env;
+          out.head.yaw += (-0.1 * bringIn + 0.04 * pushOut) * env;
+          out.head.pitch += (0.04 * bringIn - 0.06 * pushOut) * env;
+          out.tailWagSpeed = 5.8;
+          out.tailWagAmp = 0.34;
+          out.earPerk = 0.72 * env;
+          out.expressionOverride = {
+            happy: (0.48 * bringIn + 0.98 * pushOut) * env,
+            ou: clamp(bringIn * 0.84, 0, 0.84),
+            blinkRight: clamp(bringIn * 1.15 + pushOut * 0.85, 0, 1),
+            blinkLeft: 0,
+          };
+          break;
+        }
         case "shy": {
-          // Cute blushing shy fidget: hands drawn together near chest, shoulders shrugged, gentle sway
-          const fidget = Math.sin(this.actionElapsed * 5.2);
-          b.leftShoulder.z += armSign * -0.14 * env;
-          b.rightShoulder.z += -armSign * -0.14 * env;
+          // Cute anime uchimata (pigeon-toed knees-in!) + hands fidgeting at lower chest (NOT covering eyes!) + bashful peek
+          if (u >= 0.2) this.emitFxOnce(1, "love_hearts");
+          const fid = Math.sin(this.actionElapsed * 5.2);
+          out.hips.roll += fid * 0.08 * env;
+          out.hips.yaw += fid * 0.12 * env;
+          out.spine.yaw += fid * 0.18 * env;
+          out.spine.pitch += 0.06 * env;
+          out.rootPosX += fid * 0.015 * env;
+          out.rootPosY -= 0.016 * env;
 
-          b.leftUpperArm.z =
-            b.leftUpperArm.z * (1 - env) + armSign * 0.92 * env;
-          b.leftUpperArm.y = -0.68 * env;
-          b.leftLowerArm.y = -1.35 * env;
-          b.leftLowerArm.z = armSign * -0.45 * env;
+          out.leftArm.raise = 0.18 * env;
+          out.leftArm.forward = 0.56 * env;
+          out.leftArm.inward = 0.44 * env;
+          out.leftArm.elbowBend = 0.8 * env;
+          out.leftArm.forearmPitch = 0.04;
 
-          b.rightUpperArm.z =
-            b.rightUpperArm.z * (1 - env) + -armSign * 0.92 * env;
-          b.rightUpperArm.y = 0.68 * env;
-          b.rightLowerArm.y = 1.35 * env;
-          b.rightLowerArm.z = -armSign * -0.45 * env;
+          out.rightArm.raise = 0.18 * env;
+          out.rightArm.forward = 0.56 * env;
+          out.rightArm.inward = 0.44 * env;
+          out.rightArm.elbowBend = 0.8 * env;
+          out.rightArm.forearmPitch = 0.04;
 
-          b.spine.y += fidget * 0.12 * env;
-          b.head.x += 0.15 * pitchSign * env;
-          b.head.z += armSign * (0.14 + fidget * 0.06) * env;
-          tailWagSpeed = 3.8;
-          tailWagAmp = 0.28;
-          earPerk = -0.35 * env;
-          expressionOverride = { happy: 0.45 * env, relaxed: 0.52 * env };
+          out.leftLeg.spread = 0.06 * env;
+          out.leftLeg.kneeBend = (0.2 + Math.max(0, fid) * 0.1) * env;
+          out.leftLeg.twist = 0.42 * env;
+          out.rightLeg.spread = 0.06 * env;
+          out.rightLeg.kneeBend = (0.2 + Math.max(0, -fid) * 0.1) * env;
+          out.rightLeg.twist = 0.42 * env;
+
+          out.head.pitch += 0.22 * env;
+          out.head.yaw += 0.18 * env;
+          out.head.roll += (-0.18 + fid * 0.09) * env;
+          out.expressionOverride = { happy: 0.52 * env, relaxed: 0.52 * env };
           break;
         }
-
         case "think": {
-          // Classic anime chin-rest thinking pose
-          b.rightUpperArm.z =
-            b.rightUpperArm.z * (1 - env) + -armSign * 0.44 * env;
-          b.rightUpperArm.y = 0.96 * env;
-          b.rightUpperArm.x = armSign * 0.22 * env;
-          b.rightLowerArm.y = 1.72 * env;
-          b.rightLowerArm.z = -armSign * -0.52 * env;
+          // Classic anime thinker: right hand under CHIN (not forehead!), left arm folded horizontally supporting right elbow + contrapposto!
+          out.hips.roll = -0.1 * env;
+          out.hips.yaw = 0.1 * env;
+          out.rootPosX += 0.014 * env;
+          out.chest.yaw = -0.08 * env;
 
-          b.leftUpperArm.z =
-            b.leftUpperArm.z * (1 - env) + armSign * 0.98 * env;
-          b.leftUpperArm.y = -0.52 * env;
-          b.leftLowerArm.y = -1.12 * env;
+          out.rightArm.raise = 0.36 * env;
+          out.rightArm.forward = 0.74 * env;
+          out.rightArm.inward = 0.48 * env;
+          out.rightArm.elbowBend = 0.9 * env;
+          out.rightArm.forearmPitch = 0.3;
 
-          b.head.z += armSign * 0.16 * env;
-          b.head.y += 0.12 * env;
-          b.head.x += (-0.06 + Math.sin(this.actionElapsed * 2.2) * 0.04) * pitchSign * env;
-          tailWagSpeed = 1.6;
-          tailWagAmp = 0.12;
-          earPerk = 0.4 * env;
-          expressionOverride = { relaxed: 0.45 * env };
+          out.leftArm.raise = 0.22 * env;
+          out.leftArm.forward = 0.52 * env;
+          out.leftArm.inward = 0.56 * env;
+          out.leftArm.elbowBend = 0.84 * env;
+          out.leftArm.forearmPitch = 0.02;
+
+          out.leftLeg.spread = 0.12 * env;
+          out.rightLeg.raise = 0.08 * env;
+          out.rightLeg.spread = 0.12 * env;
+          out.rightLeg.kneeBend = 0.28 * env;
+          out.rightLeg.twist = 0.18 * env;
+
+          out.head.roll += 0.18 * env;
+          out.head.yaw -= 0.14 * env;
+          out.head.pitch += (-0.04 + Math.sin(this.actionElapsed * 2.4) * 0.05) * env;
+          out.expressionOverride = { relaxed: 0.45 * env };
           break;
         }
-
         case "dance": {
-          // Upbeat side-to-side rhythmic anime groove!
+          // Full-body musical groove: alternating knee steps + hip pops + asymmetric rhythmic arm arcs + head bob!
+          if (u >= 0.18) this.emitFxOnce(1, "sparkles");
+          if (u >= 0.55) this.emitFxOnce(2, "sparkles");
           const beat = this.actionElapsed * 6.4;
           const groove = Math.sin(beat);
           const bounce = Math.abs(Math.cos(beat));
+          const leftHigh = Math.max(0, groove);
+          const rightHigh = Math.max(0, -groove);
 
-          rootPosX += groove * 0.022 * env;
-          rootPosY += bounce * 0.024 * env;
-          b.hips.z += armSign * groove * 0.08 * env;
-          b.spine.z += armSign * -groove * 0.09 * env;
-          b.chest.y += groove * 0.16 * env;
+          out.rootPosX += groove * 0.042 * env;
+          out.rootPosY += (bounce * 0.044 - 0.016) * env;
+          out.squashY += (bounce - 0.4) * 0.065 * env;
+          out.hips.roll = -groove * 0.14 * env;
+          out.hips.yaw = groove * 0.18 * env;
+          out.spine.roll = groove * 0.14 * env;
+          out.chest.yaw = -groove * 0.22 * env;
 
-          b.leftUpperArm.z =
-            b.leftUpperArm.z * (1 - env) + armSign * (0.42 + groove * 0.36) * env;
-          b.leftUpperArm.y = -0.35 * env;
-          b.leftLowerArm.z = armSign * (-0.65 - groove * 0.25) * env;
-          b.leftLowerArm.y = -0.55 * env;
+          out.leftArm.raise = (0.3 + leftHigh * 0.5) * env;
+          out.leftArm.forward = (0.34 + rightHigh * 0.22) * env;
+          out.leftArm.inward = (0.28 - leftHigh * 0.34) * env;
+          out.leftArm.elbowBend = (0.62 - leftHigh * 0.16) * env;
+          out.leftArm.forearmPitch = 0.12 + leftHigh * 0.62;
+          out.leftArm.elbowWave = groove * 0.38 * env;
 
-          b.rightUpperArm.z =
-            b.rightUpperArm.z * (1 - env) + -armSign * (0.42 - groove * 0.36) * env;
-          b.rightUpperArm.y = 0.35 * env;
-          b.rightLowerArm.z = -armSign * (-0.65 + groove * 0.25) * env;
-          b.rightLowerArm.y = 0.55 * env;
+          out.rightArm.raise = (0.3 + rightHigh * 0.5) * env;
+          out.rightArm.forward = (0.34 + leftHigh * 0.22) * env;
+          out.rightArm.inward = (0.28 - rightHigh * 0.34) * env;
+          out.rightArm.elbowBend = (0.62 - rightHigh * 0.16) * env;
+          out.rightArm.forearmPitch = 0.12 + rightHigh * 0.62;
+          out.rightArm.elbowWave = -groove * 0.38 * env;
 
-          b.head.z += armSign * groove * 0.14 * env;
-          b.head.x += (bounce - 0.5) * 0.08 * pitchSign * env;
-          tailWagSpeed = 6.4;
-          tailWagAmp = 0.46;
-          earPerk = 0.65 * env;
-          expressionOverride = { happy: 0.86 * env };
+          out.leftLeg.spread = 0.16 * env;
+          out.leftLeg.raise = leftHigh * 0.36 * env;
+          out.leftLeg.kneeBend = (0.14 + leftHigh * 0.56) * env;
+          out.leftLeg.footPitch = leftHigh * 0.52 * env;
+
+          out.rightLeg.spread = 0.16 * env;
+          out.rightLeg.raise = rightHigh * 0.36 * env;
+          out.rightLeg.kneeBend = (0.14 + rightHigh * 0.56) * env;
+          out.rightLeg.footPitch = rightHigh * 0.52 * env;
+
+          out.head.roll += -groove * 0.2 * env;
+          out.head.pitch += (bounce - 0.5) * 0.14 * env;
+          out.tailWagSpeed = 7.2;
+          out.tailWagAmp = 0.42;
+          out.earPerk = 0.65 * env;
+          out.expressionOverride = { happy: 0.98 * env };
           break;
         }
-
         case "spin": {
-          // Graceful 360-degree twirl showing off spring-bone hair!
+          // Graceful ballerina twirl: asymmetric sweeping arms + lifted right knee with pointed toe!
+          if (u >= 0.3) this.emitFxOnce(1, "sparkles");
           const easeSpin =
             u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
-          rootRotY = easeSpin * Math.PI * 2;
-          rootPosY += Math.sin(u * Math.PI) * 0.032;
+          const apex = Math.sin(u * Math.PI);
+          out.rootRotY = easeSpin * Math.PI * 2;
+          out.rootPosY += apex * 0.055;
+          out.squashY += apex * 0.05;
 
-          b.leftUpperArm.z =
-            b.leftUpperArm.z * (1 - env) + armSign * 0.25 * env;
-          b.leftUpperArm.y = -0.18 * env;
-          b.leftLowerArm.z = armSign * -0.28 * env;
+          out.rightArm.raise = 0.86 * env;
+          out.rightArm.forward = 0.14 * env;
+          out.rightArm.elbowBend = 0.42 * env;
+          out.rightArm.forearmPitch = 0.85;
 
-          b.rightUpperArm.z =
-            b.rightUpperArm.z * (1 - env) + -armSign * 0.25 * env;
-          b.rightUpperArm.y = 0.18 * env;
-          b.rightLowerArm.z = -armSign * -0.28 * env;
+          out.leftArm.raise = 0.52 * env;
+          out.leftArm.forward = 0.18 * env;
+          out.leftArm.elbowBend = 0.32 * env;
+          out.leftArm.forearmPitch = 0.35;
 
-          b.head.z += armSign * -0.1 * env;
-          tailWagSpeed = 8.0;
-          tailWagAmp = 0.45;
-          earPerk = 0.8 * env;
-          expressionOverride = { happy: 0.9 * env };
+          out.leftLeg.kneeBend = (1 - apex) * 0.18 * env;
+          out.rightLeg.raise = apex * 0.26;
+          out.rightLeg.kneeBend = apex * 0.68;
+          out.rightLeg.footPitch = apex * 0.78;
+
+          out.head.roll += 0.16 * env;
+          out.tailWagSpeed = 7.5;
+          out.tailWagAmp = 0.4;
+          out.expressionOverride = { happy: 0.96 * env };
           break;
         }
+        case "encourage": {
+          // Energetic "加油！" fist-pumps at CHEST/SHOULDER height (NOT overhead!) + athletic bouncy stance!
+          if (u >= 0.2) this.emitFxOnce(1, "sparkles");
+          const pump = Math.sin(this.actionElapsed * 8.6);
+          const hop = Math.abs(Math.cos(this.actionElapsed * 4.3));
+          const leftPump = Math.max(0, pump);
+          const rightPump = Math.max(0, -pump);
 
+          out.rootPosY += (hop * 0.028 - 0.018) * env;
+          out.squashY += (hop - 0.35) * 0.045 * env;
+          out.spine.pitch += 0.08 * env;
+          out.chest.yaw = pump * 0.18 * env;
+
+          out.leftArm.raise = (0.36 + leftPump * 0.18) * env;
+          out.leftArm.forward = (0.64 + leftPump * 0.22) * env;
+          out.leftArm.inward = 0.06 * env;
+          out.leftArm.elbowBend = 0.86 * env;
+          out.leftArm.forearmPitch = 0.32 + leftPump * 0.16;
+
+          out.rightArm.raise = (0.36 + rightPump * 0.18) * env;
+          out.rightArm.forward = (0.64 + rightPump * 0.22) * env;
+          out.rightArm.inward = 0.06 * env;
+          out.rightArm.elbowBend = 0.86 * env;
+          out.rightArm.forearmPitch = 0.32 + rightPump * 0.16;
+
+          out.leftLeg.spread = 0.24 * env;
+          out.rightLeg.spread = 0.24 * env;
+          out.leftLeg.kneeBend = (0.18 + hop * 0.22) * env;
+          out.rightLeg.kneeBend = (0.18 + hop * 0.22) * env;
+
+          out.head.pitch += (-0.06 + hop * 0.08) * env;
+          out.head.roll += pump * 0.12 * env;
+          out.tailWagSpeed = 6.0;
+          out.tailWagAmp = 0.35;
+          out.earPerk = 0.7 * env;
+          out.expressionOverride = { happy: 0.95 * env, aa: 0.28 * hop * env };
+          break;
+        }
         case "stretch": {
-          // Refreshing overhead arms stretch & deep sigh
+          // Wide refreshing stretch: curved elbows overhead + arched back + rising onto tiptoes + blissful closed eyes!
           const arch = Math.sin(u * Math.PI);
-          b.leftUpperArm.z =
-            b.leftUpperArm.z * (1 - env) + armSign * (-0.98) * env;
-          b.leftUpperArm.y = -0.12 * env;
-          b.leftLowerArm.z = armSign * 0.22 * env;
+          out.leftArm.raise = 0.96 * env;
+          out.leftArm.forward = 0.08 * env;
+          out.leftArm.elbowBend = 0.34 * env;
+          out.leftArm.forearmPitch = 0.88;
 
-          b.rightUpperArm.z =
-            b.rightUpperArm.z * (1 - env) + -armSign * (-0.98) * env;
-          b.rightUpperArm.y = 0.12 * env;
-          b.rightLowerArm.z = -armSign * 0.22 * env;
+          out.rightArm.raise = 0.96 * env;
+          out.rightArm.forward = 0.08 * env;
+          out.rightArm.elbowBend = 0.34 * env;
+          out.rightArm.forearmPitch = 0.88;
 
-          b.spine.x -= 0.12 * pitchSign * arch;
-          b.chest.x -= 0.1 * pitchSign * arch;
-          b.head.x -= 0.14 * pitchSign * arch;
-          rootPosY += arch * 0.018;
-          tailWagSpeed = 1.8;
-          tailWagAmp = 0.22;
-          expressionOverride = { relaxed: 0.82 * env, happy: 0.35 * env };
+          out.spine.pitch -= 0.18 * arch;
+          out.chest.pitch -= 0.16 * arch;
+          out.head.pitch -= 0.24 * arch;
+          out.rootPosY += arch * 0.042;
+          out.squashY += arch * 0.068;
+
+          out.leftLeg.spread = 0.22 * env;
+          out.rightLeg.spread = 0.22 * env;
+          out.leftLeg.kneeBend = (1 - arch) * 0.16 * env;
+          out.rightLeg.kneeBend = (1 - arch) * 0.16 * env;
+          out.leftLeg.footPitch = arch * 0.55;
+          out.rightLeg.footPitch = arch * 0.55;
+
+          out.expressionOverride = {
+            relaxed: 0.9 * env,
+            happy: 0.4 * env,
+            sleepClosed: arch > 0.45,
+          };
           break;
         }
-
         case "bow": {
-          // Graceful polite bow
+          // Graceful polite ojigi: hands neatly clasped in front of lower waist + progressive spine/head bow + soft knees!
           const bowCurve = Math.sin(u * Math.PI);
-          b.spine.x += 0.26 * pitchSign * bowCurve;
-          b.chest.x += 0.18 * pitchSign * bowCurve;
-          b.neck.x += 0.12 * pitchSign * bowCurve;
-          b.head.x += 0.16 * pitchSign * bowCurve;
+          out.hips.pitch += 0.12 * bowCurve;
+          out.spine.pitch += 0.32 * bowCurve;
+          out.chest.pitch += 0.22 * bowCurve;
+          out.neck.pitch += 0.14 * bowCurve;
+          out.head.pitch += 0.22 * bowCurve;
 
-          b.leftUpperArm.z += armSign * 0.08 * bowCurve;
-          b.leftUpperArm.y = -0.35 * bowCurve;
-          b.leftLowerArm.y = -0.58 * bowCurve;
+          out.leftArm.raise = 0.12 * env;
+          out.leftArm.forward = 0.44 * env;
+          out.leftArm.inward = 0.48 * env;
+          out.leftArm.elbowBend = 0.72 * env;
+          out.leftArm.forearmPitch = -0.22;
 
-          b.rightUpperArm.z -= armSign * 0.08 * bowCurve;
-          b.rightUpperArm.y = 0.35 * bowCurve;
-          b.rightLowerArm.y = 0.58 * bowCurve;
+          out.rightArm.raise = 0.12 * env;
+          out.rightArm.forward = 0.44 * env;
+          out.rightArm.inward = 0.48 * env;
+          out.rightArm.elbowBend = 0.72 * env;
+          out.rightArm.forearmPitch = -0.22;
 
-          expressionOverride = { happy: 0.55 * bowCurve, relaxed: 0.4 * bowCurve };
+          out.leftLeg.spread = 0.04 * env;
+          out.rightLeg.spread = 0.04 * env;
+          out.leftLeg.kneeBend = 0.14 * bowCurve;
+          out.rightLeg.kneeBend = 0.14 * bowCurve;
+
+          out.rootPosY -= 0.018 * bowCurve;
+          out.expressionOverride = {
+            relaxed: 0.75 * env,
+            happy: 0.45 * env,
+            sleepClosed: bowCurve > 0.55,
+          };
           break;
         }
-
         case "nod": {
-          // Warm affirmative double-nod + hand over heart
+          // Warm rhythmic double-nod + politely clasped hands at waist + subtle synced knee bounce!
           const nodWave = Math.sin(u * Math.PI * 4) * 0.5 + 0.5;
-          b.head.x += nodWave * 0.24 * pitchSign * env;
-          b.neck.x += nodWave * 0.08 * pitchSign * env;
-          b.chest.x += nodWave * 0.04 * pitchSign * env;
+          out.head.pitch += nodWave * 0.36 * env;
+          out.neck.pitch += nodWave * 0.14 * env;
+          out.chest.pitch += nodWave * 0.08 * env;
+          out.rootPosY -= nodWave * 0.014 * env;
 
-          b.rightUpperArm.z =
-            b.rightUpperArm.z * (1 - env) + -armSign * 0.88 * env;
-          b.rightUpperArm.y = 0.72 * env;
-          b.rightLowerArm.y = 1.48 * env;
-          b.rightLowerArm.z = -armSign * -0.45 * env;
+          out.leftArm.raise = 0.16 * env;
+          out.leftArm.forward = 0.5 * env;
+          out.leftArm.inward = 0.42 * env;
+          out.leftArm.elbowBend = 0.75 * env;
+          out.leftArm.forearmPitch = 0.02;
 
-          tailWagSpeed = 4.2;
-          tailWagAmp = 0.28;
-          expressionOverride = { happy: 0.72 * env };
+          out.rightArm.raise = 0.16 * env;
+          out.rightArm.forward = 0.5 * env;
+          out.rightArm.inward = 0.42 * env;
+          out.rightArm.elbowBend = 0.75 * env;
+          out.rightArm.forearmPitch = 0.02;
+
+          out.leftLeg.kneeBend = nodWave * 0.16 * env;
+          out.rightLeg.kneeBend = nodWave * 0.16 * env;
+          out.expressionOverride = { happy: 0.78 * env, relaxed: 0.25 * env };
           break;
         }
-
         case "petted": {
-          // Affectionate nuzzle into headpat!
-          const nuzzle = Math.sin(this.actionElapsed * 4.4);
-          b.head.z += armSign * (0.2 + nuzzle * 0.09) * env;
-          b.head.x += 0.08 * pitchSign * env;
-          b.leftShoulder.z += armSign * -0.12 * env;
-          b.rightShoulder.z += -armSign * -0.12 * env;
-          b.leftUpperArm.z += armSign * -0.18 * env;
-          b.leftLowerArm.y -= 0.6 * env;
-          b.rightUpperArm.z -= armSign * -0.18 * env;
-          b.rightLowerArm.y += 0.6 * env;
-          rootPosY += Math.abs(nuzzle) * 0.008 * env;
-          tailWagSpeed = 6.8;
-          tailWagAmp = 0.44;
-          earPerk = -0.45 * env;
-          expressionOverride = { happy: 0.92 * env, relaxed: 0.65 * env };
+          // Cozy affectionate squish-crouch + knees turned gently in + hands near collar + blissful closed-eye nuzzle!
+          if (u >= 0.18) this.emitFxOnce(1, "love_hearts");
+          const nuzzle = Math.sin(this.actionElapsed * 4.6);
+          out.rootPosY += (-0.024 + Math.abs(nuzzle) * 0.014) * env;
+          out.squashY += (-0.04 + nuzzle * 0.03) * env;
+          out.hips.roll = -nuzzle * 0.06 * env;
+          out.head.roll += (0.24 + nuzzle * 0.16) * env;
+          out.head.pitch += 0.1 * env;
+
+          out.leftArm.raise = 0.26 * env;
+          out.leftArm.forward = 0.52 * env;
+          out.leftArm.inward = 0.38 * env;
+          out.leftArm.elbowBend = 0.82 * env;
+          out.leftArm.forearmPitch = 0.22;
+
+          out.rightArm.raise = 0.26 * env;
+          out.rightArm.forward = 0.52 * env;
+          out.rightArm.inward = 0.38 * env;
+          out.rightArm.elbowBend = 0.82 * env;
+          out.rightArm.forearmPitch = 0.22;
+
+          out.leftLeg.kneeBend = 0.28 * env;
+          out.leftLeg.twist = 0.28 * env;
+          out.rightLeg.kneeBend = 0.28 * env;
+          out.rightLeg.twist = 0.28 * env;
+
+          out.tailWagSpeed = 6.2;
+          out.tailWagAmp = 0.36;
+          out.earPerk = -0.35 * env;
+          out.expressionOverride = {
+            happy: 1.0 * env,
+            relaxed: 0.55 * env,
+            sleepClosed: env > 0.35,
+          };
           break;
         }
-
         case "typing": {
-          const tapL = Math.sin(this.actionElapsed * 15) * 0.11;
-          const tapR = Math.sin(this.actionElapsed * 15 + 1.9) * 0.11;
-          b.leftUpperArm.z =
-            b.leftUpperArm.z * (1 - env) + armSign * 0.84 * env;
-          b.leftUpperArm.y = -0.62 * env;
-          b.leftUpperArm.x = armSign * 0.28 * env;
-          b.leftLowerArm.y = -1.0 * env;
-          b.leftLowerArm.x = armSign * (0.2 + tapL) * env;
+          // Authentic desk-height typing: elbows at ribs, forearms horizontal (forearmPitch ~ 0.02) + head scanning code!
+          const tapL = Math.sin(this.actionElapsed * 15) * 0.14;
+          const tapR = Math.sin(this.actionElapsed * 15 + 1.9) * 0.14;
+          out.spine.pitch += 0.12 * env;
 
-          b.rightUpperArm.z =
-            b.rightUpperArm.z * (1 - env) + -armSign * 0.84 * env;
-          b.rightUpperArm.y = 0.62 * env;
-          b.rightUpperArm.x = armSign * 0.28 * env;
-          b.rightLowerArm.y = 1.0 * env;
-          b.rightLowerArm.x = armSign * (0.2 + tapR) * env;
+          out.leftArm.raise = 0.16 * env;
+          out.leftArm.forward = 0.62 * env;
+          out.leftArm.inward = 0.24 * env;
+          out.leftArm.elbowBend = 0.84 * env;
+          out.leftArm.forearmPitch = 0.02 + tapL;
 
-          b.head.x += 0.1 * pitchSign * env;
-          b.head.y += Math.sin(this.actionElapsed * 3.2) * 0.08 * env;
-          expressionOverride = { relaxed: 0.32 * env, happy: 0.22 * env };
+          out.rightArm.raise = 0.16 * env;
+          out.rightArm.forward = 0.62 * env;
+          out.rightArm.inward = 0.24 * env;
+          out.rightArm.elbowBend = 0.84 * env;
+          out.rightArm.forearmPitch = 0.02 + tapR;
+
+          out.leftLeg.spread = 0.14 * env;
+          out.rightLeg.spread = 0.14 * env;
+          out.leftLeg.kneeBend = 0.12 * env;
+          out.rightLeg.kneeBend = 0.12 * env;
+
+          out.head.pitch += 0.18 * env;
+          out.head.yaw += Math.sin(this.actionElapsed * 3.4) * 0.14 * env;
+          out.expressionOverride = { relaxed: 0.35 * env };
           break;
         }
+        case "casting": {
+          // Dramatic conductor / holographic screen-control stance: 3/4 lunge + sweeping mid-front right arm + anchor left hand!
+          if (u >= 0.18) this.emitFxOnce(1, "magic_sparks");
+          if (u >= 0.55) this.emitFxOnce(2, "magic_sparks");
+          const wave = Math.sin(this.actionElapsed * 4.4);
+          const pulse = Math.sin(this.actionElapsed * 8.8);
 
+          out.hips.yaw = -0.18 * env;
+          out.hips.roll = -0.06 * env;
+          out.chest.yaw = (0.14 + wave * 0.18) * env;
+          out.spine.roll = -wave * 0.07 * env;
+
+          out.rightArm.raise = (0.62 + pulse * 0.08) * env;
+          out.rightArm.forward = 0.84 * env;
+          out.rightArm.inward = 0.12 * env;
+          out.rightArm.elbowBend = 0.36 * env;
+          out.rightArm.forearmPitch = 0.45;
+          out.rightArm.elbowWave = wave * 0.65 * env;
+          out.rightArm.handTilt = pulse * 0.4 * env;
+
+          out.leftArm.raise = 0.34 * env;
+          out.leftArm.forward = 0.6 * env;
+          out.leftArm.inward = 0.36 * env;
+          out.leftArm.elbowBend = 0.78 * env;
+          out.leftArm.forearmPitch = 0.16;
+
+          out.leftLeg.raise = 0.18 * env;
+          out.leftLeg.spread = 0.16 * env;
+          out.leftLeg.kneeBend = 0.24 * env;
+          out.rightLeg.raise = -0.1 * env;
+          out.rightLeg.spread = 0.18 * env;
+          out.rightLeg.kneeBend = 0.18 * env;
+
+          out.head.yaw += wave * 0.2 * env;
+          out.head.roll -= 0.1 * env;
+          out.rootPosY += Math.abs(wave) * 0.016 * env;
+          out.earPerk = 0.65 * env;
+          out.expressionOverride = { happy: 0.5 * env, relaxed: 0.25 * env };
+          break;
+        }
         case "surprised": {
-          // Cute startled jump-back with hands up near chest
-          const pop = Math.sin(Math.min(1, u * 1.5) * Math.PI);
-          rootPosY += pop * 0.032;
-          b.spine.x -= 0.12 * pitchSign * env;
-          b.head.x -= 0.08 * pitchSign * env;
+          // Real startle-hop recoil: mid-air knee tuck + defensive hands at shoulder height (NOT rigid Y-pose!) + open mouth!
+          if (u >= 0.08) this.emitFxOnce(1, "surprise_pop");
+          const pop = Math.sin(Math.min(1, u * 1.45) * Math.PI);
+          out.rootPosY += (pop * 0.068 - (1 - pop) * 0.015 * env);
+          out.squashY += pop * 0.085;
+          out.spine.pitch -= 0.18 * env;
+          out.head.pitch -= 0.14 * env;
 
-          b.leftUpperArm.z =
-            b.leftUpperArm.z * (1 - env) + armSign * 0.56 * env;
-          b.leftUpperArm.y = -0.52 * env;
-          b.leftLowerArm.y = -1.25 * env;
-          b.leftLowerArm.z = armSign * -0.58 * env;
+          out.leftArm.raise = 0.44 * env;
+          out.leftArm.forward = 0.62 * env;
+          out.leftArm.inward = 0.18 * env;
+          out.leftArm.elbowBend = 0.82 * env;
+          out.leftArm.forearmPitch = 0.4;
 
-          b.rightUpperArm.z =
-            b.rightUpperArm.z * (1 - env) + -armSign * 0.56 * env;
-          b.rightUpperArm.y = 0.52 * env;
-          b.rightLowerArm.y = 1.25 * env;
-          b.rightLowerArm.z = -armSign * -0.58 * env;
+          out.rightArm.raise = 0.44 * env;
+          out.rightArm.forward = 0.62 * env;
+          out.rightArm.inward = 0.18 * env;
+          out.rightArm.elbowBend = 0.82 * env;
+          out.rightArm.forearmPitch = 0.4;
 
-          earPerk = 1.0 * env;
-          tailWagSpeed = 7.2;
-          tailWagAmp = 0.35;
-          expressionOverride = { surprised: 0.92 * env };
+          out.leftLeg.spread = 0.16 * env;
+          out.rightLeg.spread = 0.16 * env;
+          out.leftLeg.raise = 0.42 * pop;
+          out.rightLeg.raise = 0.42 * pop;
+          out.leftLeg.kneeBend = (0.18 + 0.56 * pop) * env;
+          out.rightLeg.kneeBend = (0.18 + 0.56 * pop) * env;
+          out.leftLeg.footPitch = 0.45 * pop;
+          out.rightLeg.footPitch = 0.45 * pop;
+
+          out.earPerk = 1.0 * env;
+          out.expressionOverride = {
+            surprised: 1.0 * env,
+            aa: 0.68 * pop,
+          };
           break;
         }
-
         case "sleepy": {
-          // Drowsy nod-off followed by cute wake-up bob
-          const droop = u < 0.72 ? smoothPulse(u / 0.72) : (1 - u) / 0.28 * 0.2;
-          b.spine.x += 0.12 * pitchSign * droop;
-          b.head.x += 0.34 * pitchSign * droop;
-          b.head.z += armSign * 0.18 * droop;
-          b.leftShoulder.z += armSign * 0.08 * droop;
-          b.rightShoulder.z += -armSign * 0.08 * droop;
-          tailWagSpeed = 0.8;
-          tailWagAmp = 0.06;
-          earPerk = -0.6 * env;
-          expressionOverride = { relaxed: 0.75 * env, sleepClosed: u > 0.14 && u < 0.78 };
+          // Drowsy swaying droop + right hand rubbing sleepy eye + soft buckled knees + closed eyes + Zzz!
+          if (u >= 0.22) this.emitFxOnce(1, "sleep_zzz");
+          if (u >= 0.56) this.emitFxOnce(2, "sleep_zzz");
+          const droop =
+            u < 0.72 ? smoothPulse(u / 0.72) : ((1 - u) / 0.28) * 0.22;
+          const drowsySway = Math.sin(this.actionElapsed * 1.9);
+          out.spine.pitch += 0.18 * droop;
+          out.spine.roll += drowsySway * 0.08 * droop;
+          out.hips.roll -= drowsySway * 0.06 * droop;
+          out.head.pitch += 0.36 * droop;
+          out.head.roll -= (0.22 - drowsySway * 0.06) * droop;
+
+          out.rightArm.raise = 0.38 * droop;
+          out.rightArm.forward = 0.58 * droop;
+          out.rightArm.inward = 0.32 * droop;
+          out.rightArm.elbowBend = 0.84 * droop;
+          out.rightArm.forearmPitch = 0.42;
+
+          out.leftLeg.kneeBend = 0.22 * droop;
+          out.rightLeg.kneeBend = 0.22 * droop;
+          out.rootPosY -= 0.022 * droop;
+          out.squashY -= 0.045 * droop;
+          out.expressionOverride = {
+            relaxed: 0.72 * env,
+            sleepClosed: u > 0.14 && u < 0.8,
+          };
           break;
         }
       }
     }
 
-    return {
-      bones: b,
-      rootPosY,
-      rootPosX,
-      rootRotY,
-      expressionOverride,
-      tailWagSpeed,
-      tailWagAmp,
-      earPerk,
-    };
+    return out;
   }
 }
 
-function smoothPulse(t: number): number {
-  const k = clamp(t, 0, 1);
-  return k * k * (3 - 2 * k);
-}
+export { VrmMotionController as UniversalMotionController };

@@ -2527,6 +2527,7 @@ async fn run_single_step(
     // DSH error taxonomy + backoff retry + ContextOverflow & max_tokens auto-step-down
     let mut final_completion: Option<CompletionResponse> = None;
     let mut effective_max_tokens = rt.settings.max_output_tokens.clamp(4096, 131_072);
+    let mut emitted_tool_starts_final: HashSet<String> = HashSet::new();
     for attempt in 0..rt.retry_policy.max_attempts {
         if rt.ctx.cancel_handle.is_cancelled() {
             emit_event(
@@ -2545,8 +2546,10 @@ async fn run_single_step(
         let mid_clone = assistant_msg_id.clone();
         let partial_text = Arc::new(Mutex::new(String::new()));
         let partial_thinking = Arc::new(Mutex::new(String::new()));
+        let emitted_starts = Arc::new(Mutex::new(HashSet::<String>::new()));
         let pt_clone = partial_text.clone();
         let pth_clone = partial_thinking.clone();
+        let emitted_starts_clone = emitted_starts.clone();
 
         let forward_task = tokio::spawn(async move {
             let mut flush_tick = tokio::time::interval(std::time::Duration::from_millis(24));
@@ -2637,6 +2640,9 @@ async fn run_single_step(
                             }
                             StreamChunk::ToolCall { id, name, input } => {
                                 flush_buffers(&mut pending_text, &mut pending_thinking);
+                                if let Ok(mut g) = emitted_starts_clone.lock() {
+                                    g.insert(id.clone());
+                                }
                                 emit_event(
                                     &app_clone,
                                     AgentEvent::ToolCallStart {
@@ -2698,6 +2704,9 @@ async fn run_single_step(
 
         match response {
             Ok(completion) => {
+                if let Ok(g) = emitted_starts.lock() {
+                    emitted_tool_starts_final = g.clone();
+                }
                 final_completion = Some(completion);
                 break;
             }
@@ -2903,6 +2912,23 @@ async fn run_single_step(
         return Ok(StepOutcome::Finished("completed"));
     }
 
+    // Guarantee every tool call in this batch has emitted `ToolCallStart` before execution
+    // (covers non-streaming or provider-buffered tool call paths so the UI never loses process visibility).
+    for (call_id, tool_name, input) in &tool_calls {
+        if !emitted_tool_starts_final.contains(call_id) {
+            emit_event(
+                &rt.ctx.app,
+                AgentEvent::ToolCallStart {
+                    session_id: session_id.to_string(),
+                    message_id: assistant_msg_id.clone(),
+                    tool_use_id: call_id.clone(),
+                    name: tool_name.clone(),
+                    input: input.clone(),
+                },
+            );
+        }
+    }
+
     // Parallel read-only vs serial mutating tool wave execution
     let tool_calls_pairs: Vec<(String, Value)> = tool_calls
         .iter()
@@ -2943,7 +2969,7 @@ async fn run_single_step(
                 );
 
                 let futs = idxs.iter().map(|&idx| {
-                    let (_, ref tool_name, ref input) = tool_calls[idx];
+                    let (ref call_id, ref tool_name, ref input) = tool_calls[idx];
                     async move {
                         let outcome = tokio::select! {
                             biased;
@@ -2966,6 +2992,17 @@ async fn run_single_step(
                                 Err(e) => (format!("Error: {e}"), true, None),
                             }
                         };
+                        emit_event(
+                            &rt.ctx.app,
+                            AgentEvent::ToolCallResult {
+                                session_id: session_id.to_string(),
+                                tool_use_id: call_id.clone(),
+                                name: tool_name.clone(),
+                                output: outcome.0.clone(),
+                                is_error: outcome.1,
+                                image_base64: outcome.2.clone(),
+                            },
+                        );
                         (idx, outcome)
                     }
                 });
@@ -2976,7 +3013,7 @@ async fn run_single_step(
             }
             ToolWave::Parallel(idxs) => {
                 for idx in idxs {
-                    let (_, ref tool_name, ref input) = tool_calls[idx];
+                    let (ref call_id, ref tool_name, ref input) = tool_calls[idx];
                     let outcome = tokio::select! {
                         biased;
                         _ = rt.ctx.cancel_handle.cancelled() => {
@@ -2998,11 +3035,22 @@ async fn run_single_step(
                             Err(e) => (format!("Error: {e}"), true, None),
                         }
                     };
+                    emit_event(
+                        &rt.ctx.app,
+                        AgentEvent::ToolCallResult {
+                            session_id: session_id.to_string(),
+                            tool_use_id: call_id.clone(),
+                            name: tool_name.clone(),
+                            output: outcome.0.clone(),
+                            is_error: outcome.1,
+                            image_base64: outcome.2.clone(),
+                        },
+                    );
                     wave_results[idx] = Some(outcome);
                 }
             }
             ToolWave::Serial(idx) => {
-                let (_, ref tool_name, ref input) = tool_calls[idx];
+                let (ref call_id, ref tool_name, ref input) = tool_calls[idx];
                 let outcome = tokio::select! {
                     biased;
                     _ = rt.ctx.cancel_handle.cancelled() => {
@@ -3024,6 +3072,17 @@ async fn run_single_step(
                         Err(e) => (format!("Error: {e}"), true, None),
                     }
                 };
+                emit_event(
+                    &rt.ctx.app,
+                    AgentEvent::ToolCallResult {
+                        session_id: session_id.to_string(),
+                        tool_use_id: call_id.clone(),
+                        name: tool_name.clone(),
+                        output: outcome.0.clone(),
+                        is_error: outcome.1,
+                        image_base64: outcome.2.clone(),
+                    },
+                );
                 wave_results[idx] = Some(outcome);
             }
         }
@@ -3033,21 +3092,24 @@ async fn run_single_step(
     let mut tool_result_blocks = Vec::with_capacity(tool_calls.len());
     let mut resolved_outputs: Vec<(bool, String)> = Vec::with_capacity(tool_calls.len());
     for (idx, (call_id, tool_name, _)) in tool_calls.into_iter().enumerate() {
-        let (output, is_error, img_b64) = wave_results[idx]
-            .take()
-            .unwrap_or_else(|| ("Tool did not execute.".to_string(), true, None));
-
-        emit_event(
-            &rt.ctx.app,
-            AgentEvent::ToolCallResult {
-                session_id: session_id.to_string(),
-                tool_use_id: call_id.clone(),
-                name: tool_name.clone(),
-                output: output.clone(),
-                is_error,
-                image_base64: img_b64.clone(),
-            },
-        );
+        let (output, is_error, img_b64) = match wave_results[idx].take() {
+            Some(outcome) => outcome,
+            None => {
+                let fallback = ("Tool did not execute.".to_string(), true, None);
+                emit_event(
+                    &rt.ctx.app,
+                    AgentEvent::ToolCallResult {
+                        session_id: session_id.to_string(),
+                        tool_use_id: call_id.clone(),
+                        name: tool_name.clone(),
+                        output: fallback.0.clone(),
+                        is_error: fallback.1,
+                        image_base64: None,
+                    },
+                );
+                fallback
+            }
+        };
 
         resolved_outputs.push((is_error, output.clone()));
 
