@@ -1,22 +1,44 @@
 use chrono::{DateTime, Utc};
 use cr_core::{
-    AppSettings, Artifact, ArtifactKind, ArtifactVersion, ContentBlock, CoreError, FileCheckpoint,
-    Message, PetState, Project, ProviderKind, Result, Role, ScheduledTask, Session, SessionMode,
-    TokenUsage,
+    AppSettings, Artifact, ArtifactKind, ArtifactVersion, ChecklistItem, ContentBlock, CoreError,
+    FileCheckpoint, Message, PetState, Project, ProviderKind, Result, Role, ScheduledTask, Session,
+    SessionMode, TokenUsage, TrajectoryEvent, TrajectoryKind,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+pub const MAX_STORED_TRAJECTORY_EVENTS: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub session: Session,
     pub messages: Vec<Message>,
     pub artifacts: Vec<Artifact>,
+    #[serde(default)]
+    pub artifact_versions: Vec<ArtifactVersion>,
+    #[serde(default)]
+    pub file_checkpoints: Vec<FileCheckpoint>,
+    #[serde(default)]
+    pub trajectory_events: Vec<TrajectoryEvent>,
+    #[serde(default)]
+    pub checklist: Vec<ChecklistItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checklist_updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub deleted_message_ids: Vec<String>,
     pub exported_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StoredClientUiState {
+    #[serde(default)]
+    pub data: serde_json::Value,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +212,36 @@ impl Storage {
             );
             CREATE INDEX IF NOT EXISTS idx_checkpoints_session
                 ON file_checkpoints(session_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS session_trajectory_events (
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                turn INTEGER NOT NULL,
+                step INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                meta_json TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                PRIMARY KEY (session_id, seq),
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_trajectory_session_seq
+                ON session_trajectory_events(session_id, seq);
+
+            CREATE TABLE IF NOT EXISTS session_checklists (
+                session_id TEXT PRIMARY KEY,
+                items_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS session_deleted_messages (
+                session_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                deleted_at TEXT NOT NULL,
+                PRIMARY KEY (session_id, message_id),
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
             ",
         )
         .map_err(|e| CoreError::Storage(format!("init schema failed: {e}")))?;
@@ -197,6 +249,33 @@ impl Storage {
         // Safe additive migration for existing DBs
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN project_id TEXT", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN acp_harness_id TEXT", []);
+
+        // One-time snapshot schema v2 backfill: invalidate pre-v2 sync_journal watermarks
+        // so existing sessions re-upload full artifact_versions, file_checkpoints, trajectory,
+        // checklist, and message tombstones on the next WebDAV sync.
+        const CURRENT_SYNC_SNAPSHOT_SCHEMA_VERSION: i64 = 2;
+        let current_schema_ver: i64 = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'sync_snapshot_schema_version'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(1);
+        if current_schema_ver < CURRENT_SYNC_SNAPSHOT_SCHEMA_VERSION {
+            let _ = conn.execute(
+                "UPDATE sync_journal SET last_synced_version = 0, remote_etag = NULL WHERE deleted = 0",
+                [],
+            );
+            let _ = conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES ('sync_snapshot_schema_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                params![CURRENT_SYNC_SNAPSHOT_SCHEMA_VERSION.to_string()],
+            );
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -238,10 +317,92 @@ impl Storage {
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
+        self.save_settings_with_timestamp(settings, Utc::now())
+    }
+
+    pub fn save_settings_with_timestamp(
+        &self,
+        settings: &AppSettings,
+        updated_at: DateTime<Utc>,
+    ) -> Result<()> {
         let conn = self.lock_conn()?;
         let json = serde_json::to_string(settings)?;
         conn.execute(
             "INSERT INTO settings (key, value_json) VALUES ('app_settings', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![json],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let ts_json = serde_json::to_string(&updated_at.to_rfc3339())?;
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES ('app_settings_updated_at', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![ts_json],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn has_saved_settings(&self) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM settings WHERE key = 'app_settings')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(exists)
+    }
+
+    pub fn app_settings_updated_at(&self) -> Result<Option<DateTime<Utc>>> {
+        let conn = self.lock_conn()?;
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'app_settings_updated_at'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(row.and_then(|raw| {
+            let s = serde_json::from_str::<String>(&raw).unwrap_or(raw);
+            DateTime::parse_from_rfc3339(&s)
+                .ok()
+                .map(|d| d.with_timezone(&Utc))
+        }))
+    }
+
+    pub fn load_client_ui_state(&self) -> Result<Option<StoredClientUiState>> {
+        let conn = self.lock_conn()?;
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'client_ui_state'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        match row {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_client_ui_state(&self, data: serde_json::Value) -> Result<StoredClientUiState> {
+        let state = StoredClientUiState {
+            data,
+            updated_at: Utc::now(),
+        };
+        self.save_client_ui_state_with_timestamp(&state)?;
+        Ok(state)
+    }
+
+    pub fn save_client_ui_state_with_timestamp(&self, state: &StoredClientUiState) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let json = serde_json::to_string(state)?;
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES ('client_ui_state', ?1)
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
             params![json],
         )
@@ -546,6 +707,12 @@ impl Storage {
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         conn.execute("DELETE FROM file_checkpoints WHERE session_id = ?1", params![id])
             .map_err(|e| CoreError::Storage(e.to_string()))?;
+        conn.execute("DELETE FROM session_trajectory_events WHERE session_id = ?1", params![id])
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        conn.execute("DELETE FROM session_checklists WHERE session_id = ?1", params![id])
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        conn.execute("DELETE FROM session_deleted_messages WHERE session_id = ?1", params![id])
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
         conn.execute("DELETE FROM sessions WHERE id = ?1", params![id])
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         conn.execute(
@@ -694,6 +861,7 @@ impl Storage {
             return Err(CoreError::NotFound(format!("session {session_id}")));
         }
 
+        let deleted_at = Utc::now().to_rfc3339();
         for chunk in older_ids.chunks(400) {
             if chunk.is_empty() {
                 continue;
@@ -721,6 +889,14 @@ impl Storage {
                 ),
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
+            for msg_id in chunk {
+                tx.execute(
+                    "INSERT OR IGNORE INTO session_deleted_messages (session_id, message_id, deleted_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![session_id, msg_id, deleted_at],
+                )
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            }
         }
 
         if summary_msg.session_id == session_id {
@@ -757,6 +933,22 @@ impl Storage {
             return Ok(0);
         };
 
+        let mut victim_ids: Vec<String> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM messages
+                     WHERE session_id = ?1 AND (created_at > ?2 OR (created_at = ?2 AND rowid >= ?3))",
+                )
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![session_id, ts, rowid], |r| r.get::<_, String>(0))
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            for r in rows {
+                victim_ids.push(r.map_err(|e| CoreError::Storage(e.to_string()))?);
+            }
+        }
+
         let _ = conn.execute(
             "DELETE FROM messages_fts WHERE message_id IN (
                 SELECT id FROM messages
@@ -773,6 +965,14 @@ impl Storage {
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         if deleted > 0 {
             let now = Utc::now().to_rfc3339();
+            for vid in &victim_ids {
+                conn.execute(
+                    "INSERT OR IGNORE INTO session_deleted_messages (session_id, message_id, deleted_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![session_id, vid, now],
+                )
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            }
             conn.execute(
                 "UPDATE sessions SET updated_at = ?1, sync_version = sync_version + 1 WHERE id = ?2",
                 params![now, session_id],
@@ -797,6 +997,31 @@ impl Storage {
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         if !exists {
             return Err(CoreError::NotFound(format!("session {session_id}")));
+        }
+
+        let mut prev_ids: Vec<String> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT id FROM messages WHERE session_id = ?1")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![session_id], |r| r.get::<_, String>(0))
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            for r in rows {
+                prev_ids.push(r.map_err(|e| CoreError::Storage(e.to_string()))?);
+            }
+        }
+        let kept_ids: HashSet<&str> = messages.iter().map(|m| m.id.as_str()).collect();
+        let tombstone_now = Utc::now().to_rfc3339();
+        for old_id in &prev_ids {
+            if !kept_ids.contains(old_id.as_str()) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO session_deleted_messages (session_id, message_id, deleted_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![session_id, old_id, tombstone_now],
+                )
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            }
         }
 
         let _ = tx.execute(
@@ -1110,6 +1335,38 @@ impl Storage {
         Ok(out)
     }
 
+    pub fn list_session_artifact_versions(&self, session_id: &str) -> Result<Vec<ArtifactVersion>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT av.artifact_id, av.version, av.title, av.content, av.created_at
+                 FROM artifact_versions av
+                 INNER JOIN artifacts a ON a.id = av.artifact_id
+                 WHERE a.session_id = ?1
+                 ORDER BY av.artifact_id ASC, av.version ASC",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let iter = stmt
+            .query_map(params![session_id], |row| {
+                let created_s: String = row.get(4)?;
+                Ok(ArtifactVersion {
+                    artifact_id: row.get(0)?,
+                    version: row.get(1)?,
+                    title: row.get(2)?,
+                    content: row.get(3)?,
+                    created_at: DateTime::parse_from_rfc3339(&created_s)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                })
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in iter {
+            out.push(item.map_err(|e| CoreError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     pub fn list_all_artifacts(&self) -> Result<Vec<Artifact>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
@@ -1318,7 +1575,7 @@ impl Storage {
     pub fn save_checkpoint(&self, cp: &FileCheckpoint) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute(
-            "INSERT INTO file_checkpoints (id, session_id, file_path, existed_before, previous_content, summary, created_at)
+            "INSERT OR REPLACE INTO file_checkpoints (id, session_id, file_path, existed_before, previous_content, summary, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 cp.id,
@@ -1331,19 +1588,36 @@ impl Storage {
             ],
         )
         .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let now = Utc::now().to_rfc3339();
+        let _ = conn.execute(
+            "UPDATE sessions SET updated_at = ?1, sync_version = sync_version + 1 WHERE id = ?2",
+            params![now, cp.session_id],
+        );
         Ok(())
     }
 
     pub fn list_checkpoints(&self, session_id: &str) -> Result<Vec<FileCheckpoint>> {
+        self.list_checkpoints_limit(session_id, 50)
+    }
+
+    pub fn list_all_checkpoints(&self, session_id: &str) -> Result<Vec<FileCheckpoint>> {
+        self.list_checkpoints_limit(session_id, 500)
+    }
+
+    fn list_checkpoints_limit(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<FileCheckpoint>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, session_id, file_path, existed_before, previous_content, summary, created_at
-                 FROM file_checkpoints WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 50",
+                 FROM file_checkpoints WHERE session_id = ?1 ORDER BY created_at DESC LIMIT ?2",
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         let iter = stmt
-            .query_map(params![session_id], |row| {
+            .query_map(params![session_id, limit as i64], |row| {
                 let created_s: String = row.get(6)?;
                 Ok(FileCheckpoint {
                     id: row.get(0)?,
@@ -1442,6 +1716,275 @@ impl Storage {
         Ok(fs::read(path)?)
     }
 
+    pub fn has_blob(&self, sha256: &str) -> bool {
+        if sha256.is_empty() || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+            return false;
+        }
+        self.blobs_dir().join(sha256).is_file()
+    }
+
+    pub fn write_blob_verified(&self, sha256: &str, bytes: &[u8]) -> Result<()> {
+        if sha256.is_empty() || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(CoreError::Permission(format!(
+                "invalid blob digest '{sha256}'"
+            )));
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let actual = hex::encode(hasher.finalize());
+        if !actual.eq_ignore_ascii_case(sha256) {
+            return Err(CoreError::Storage(format!(
+                "blob sha256 mismatch: expected {sha256}, got {actual}"
+            )));
+        }
+        let blob_path = self.blobs_dir().join(&actual);
+        if !blob_path.exists() {
+            fs::create_dir_all(self.blobs_dir())?;
+            fs::write(&blob_path, bytes)?;
+        }
+        Ok(())
+    }
+
+    pub fn list_attachments(&self) -> Result<Vec<AttachmentMeta>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, sha256, filename, media_type, size_bytes, created_at
+                 FROM attachments ORDER BY created_at ASC",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let iter = stmt
+            .query_map([], |row| {
+                let created_s: String = row.get(5)?;
+                Ok(AttachmentMeta {
+                    id: row.get(0)?,
+                    sha256: row.get(1)?,
+                    filename: row.get(2)?,
+                    media_type: row.get(3)?,
+                    size_bytes: row.get::<_, i64>(4)?.max(0) as u64,
+                    created_at: DateTime::parse_from_rfc3339(&created_s)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                })
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in iter {
+            out.push(item.map_err(|e| CoreError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_attachment_meta(&self, meta: &AttachmentMeta) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO attachments (id, sha256, filename, media_type, size_bytes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                meta.id,
+                meta.sha256,
+                meta.filename,
+                meta.media_type,
+                meta.size_bytes as i64,
+                meta.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // ---- Session Execution Trajectory & Checklist & Message Tombstones ----
+
+    pub fn append_trajectory_event(&self, event: &TrajectoryEvent) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                params![event.session_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if !exists {
+            return Ok(());
+        }
+        let kind_json = serde_json::to_string(&event.kind)?;
+        let meta_json = serde_json::to_string(&event.meta)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO session_trajectory_events
+                (session_id, seq, turn, step, kind, summary, meta_json, timestamp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                event.session_id,
+                event.seq as i64,
+                event.turn as i64,
+                event.step as i64,
+                kind_json,
+                event.summary,
+                meta_json,
+                event.timestamp.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let _ = conn.execute(
+            "DELETE FROM session_trajectory_events
+             WHERE session_id = ?1
+               AND seq NOT IN (
+                   SELECT seq FROM session_trajectory_events
+                   WHERE session_id = ?1
+                   ORDER BY seq DESC
+                   LIMIT ?2
+               )",
+            params![event.session_id, MAX_STORED_TRAJECTORY_EVENTS as i64],
+        );
+        if event.kind == TrajectoryKind::TurnEnd {
+            let now = Utc::now().to_rfc3339();
+            let _ = conn.execute(
+                "UPDATE sessions SET updated_at = ?1, sync_version = sync_version + 1 WHERE id = ?2",
+                params![now, event.session_id],
+            );
+        }
+        Ok(())
+    }
+
+    pub fn list_trajectory_events(
+        &self,
+        session_id: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<TrajectoryEvent>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, session_id, turn, step, kind, summary, meta_json, timestamp
+                 FROM session_trajectory_events
+                 WHERE session_id = ?1
+                 ORDER BY seq ASC",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let iter = stmt
+            .query_map(params![session_id], |row| {
+                let kind_s: String = row.get(4)?;
+                let meta_s: String = row.get(6)?;
+                let ts_s: String = row.get(7)?;
+                Ok(TrajectoryEvent {
+                    seq: row.get::<_, i64>(0)?.max(0) as u64,
+                    session_id: row.get(1)?,
+                    turn: row.get::<_, i64>(2)?.max(0) as u32,
+                    step: row.get::<_, i64>(3)?.max(0) as u32,
+                    kind: serde_json::from_str(&kind_s).unwrap_or(TrajectoryKind::StepStart),
+                    summary: row.get(5)?,
+                    meta: serde_json::from_str(&meta_s).unwrap_or(serde_json::Value::Null),
+                    timestamp: DateTime::parse_from_rfc3339(&ts_s)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                })
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in iter {
+            out.push(item.map_err(|e| CoreError::Storage(e.to_string()))?);
+        }
+        if let Some(n) = limit
+            && out.len() > n
+        {
+            out.drain(..out.len() - n);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_trajectory_events(&self, session_id: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM session_trajectory_events WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn save_session_checklist(
+        &self,
+        session_id: &str,
+        items: &[ChecklistItem],
+    ) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if !exists {
+            return Ok(());
+        }
+        let items_json = serde_json::to_string(items)?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO session_checklists (session_id, items_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET
+                items_json = excluded.items_json,
+                updated_at = excluded.updated_at",
+            params![session_id, items_json, now],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        conn.execute(
+            "UPDATE sessions SET updated_at = ?1, sync_version = sync_version + 1 WHERE id = ?2",
+            params![now, session_id],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_session_checklist(&self, session_id: &str) -> Result<Vec<ChecklistItem>> {
+        Ok(self.get_session_checklist_with_time(session_id)?.0)
+    }
+
+    pub fn get_session_checklist_with_time(
+        &self,
+        session_id: &str,
+    ) -> Result<(Vec<ChecklistItem>, Option<DateTime<Utc>>)> {
+        let conn = self.lock_conn()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT items_json, updated_at FROM session_checklists WHERE session_id = ?1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        match row {
+            Some((items_json, updated_s)) => {
+                let items: Vec<ChecklistItem> =
+                    serde_json::from_str(&items_json).unwrap_or_default();
+                let ts = DateTime::parse_from_rfc3339(&updated_s)
+                    .ok()
+                    .map(|d| d.with_timezone(&Utc));
+                Ok((items, ts))
+            }
+            None => Ok((Vec::new(), None)),
+        }
+    }
+
+    pub fn list_deleted_message_ids(&self, session_id: &str) -> Result<Vec<String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT message_id FROM session_deleted_messages
+                 WHERE session_id = ?1
+                 ORDER BY deleted_at ASC, message_id ASC",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let iter = stmt
+            .query_map(params![session_id], |r| r.get::<_, String>(0))
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in iter {
+            out.push(item.map_err(|e| CoreError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     // ---- Snapshots for Remote Sync (Nutstore WebDAV) ----
 
     pub fn export_session_snapshot(&self, session_id: &str) -> Result<SessionSnapshot> {
@@ -1450,10 +1993,21 @@ impl Storage {
             .ok_or_else(|| CoreError::NotFound(format!("session {session_id}")))?;
         let messages = self.list_messages(session_id)?;
         let artifacts = self.list_artifacts(session_id)?;
+        let artifact_versions = self.list_session_artifact_versions(session_id)?;
+        let file_checkpoints = self.list_all_checkpoints(session_id)?;
+        let trajectory_events = self.list_trajectory_events(session_id, None)?;
+        let (checklist, checklist_updated_at) = self.get_session_checklist_with_time(session_id)?;
+        let deleted_message_ids = self.list_deleted_message_ids(session_id)?;
         Ok(SessionSnapshot {
             session,
             messages,
             artifacts,
+            artifact_versions,
+            file_checkpoints,
+            trajectory_events,
+            checklist,
+            checklist_updated_at,
+            deleted_message_ids,
             exported_at: Utc::now(),
         })
     }
@@ -1475,44 +2029,354 @@ impl Storage {
         };
         self.upsert_session(&merged_session)?;
 
+        // 1. Merge deleted message tombstones & purge any tombstoned messages (prevents compaction/deletion resurrection)
         {
             let conn = self.lock_conn()?;
+            let now_s = Utc::now().to_rfc3339();
+            for del_id in &snapshot.deleted_message_ids {
+                conn.execute(
+                    "INSERT OR IGNORE INTO session_deleted_messages (session_id, message_id, deleted_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![snapshot.session.id, del_id, now_s],
+                )
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            }
+            let mut deleted_set: HashSet<String> = HashSet::new();
+            {
+                let mut stmt = conn
+                    .prepare("SELECT message_id FROM session_deleted_messages WHERE session_id = ?1")
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![snapshot.session.id], |r| r.get::<_, String>(0))
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                for r in rows {
+                    deleted_set.insert(r.map_err(|e| CoreError::Storage(e.to_string()))?);
+                }
+            }
+            for del_id in &deleted_set {
+                let _ = conn.execute(
+                    "DELETE FROM messages_fts WHERE session_id = ?1 AND message_id = ?2",
+                    params![snapshot.session.id, del_id],
+                );
+                let _ = conn.execute(
+                    "DELETE FROM messages WHERE session_id = ?1 AND id = ?2",
+                    params![snapshot.session.id, del_id],
+                );
+            }
             for msg in &snapshot.messages {
-                if msg.session_id != snapshot.session.id {
+                if msg.session_id != snapshot.session.id || deleted_set.contains(&msg.id) {
                     continue;
                 }
                 Self::save_message_raw(&conn, msg)?;
             }
         }
+
+        // 2. Merge artifacts and complete artifact version histories
+        let mut versions_by_artifact: HashMap<&str, Vec<&ArtifactVersion>> = HashMap::new();
+        for av in &snapshot.artifact_versions {
+            versions_by_artifact
+                .entry(av.artifact_id.as_str())
+                .or_default()
+                .push(av);
+        }
+
         for art in &snapshot.artifacts {
             if art.session_id != snapshot.session.id {
                 continue;
             }
             let conn = self.lock_conn()?;
-            let existing_art: Option<bool> = conn
-                .query_row(
-                    "SELECT title, kind, language, content, file_path FROM artifacts WHERE id = ?1",
-                    params![art.id],
-                    |r| {
-                        let title: String = r.get(0)?;
-                        let kind_s: String = r.get(1)?;
-                        let lang: Option<String> = r.get(2)?;
-                        let content: String = r.get(3)?;
-                        let fp: Option<String> = r.get(4)?;
-                        Ok(title == art.title
-                            && serde_json::from_str::<ArtifactKind>(&kind_s).ok()
-                                == Some(art.kind)
-                            && lang == art.language
-                            && content == art.content
-                            && fp == art.file_path)
-                    },
-                )
-                .optional()
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
-            if !existing_art.unwrap_or(false) {
-                Self::upsert_artifact_raw(&conn, art)?;
+            let incoming_versions = versions_by_artifact.get(art.id.as_str());
+            if let Some(rem_versions) = incoming_versions
+                && !rem_versions.is_empty()
+            {
+                let existing_meta: Option<(u32, String)> = conn
+                    .query_row(
+                        "SELECT version, updated_at FROM artifacts WHERE id = ?1",
+                        params![art.id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+                // Ensure the parent artifact row exists before inserting versions (FK constraint)
+                match existing_meta {
+                    None => {
+                        conn.execute(
+                            "INSERT INTO artifacts (id, session_id, title, kind, language, content, file_path, version, created_at, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                            params![
+                                art.id,
+                                art.session_id,
+                                art.title,
+                                serde_json::to_string(&art.kind)?,
+                                art.language,
+                                art.content,
+                                art.file_path,
+                                art.version.max(1),
+                                art.created_at.to_rfc3339(),
+                                art.updated_at.to_rfc3339(),
+                            ],
+                        )
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    }
+                    Some((local_ver, local_updated_s)) => {
+                        let local_updated = DateTime::parse_from_rfc3339(&local_updated_s)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| DateTime::<Utc>::from_timestamp(0, 0).unwrap());
+                        if art.updated_at > local_updated
+                            || (art.updated_at == local_updated && art.version > local_ver)
+                        {
+                            conn.execute(
+                                "UPDATE artifacts
+                                 SET title = ?1, kind = ?2, language = ?3, content = ?4,
+                                     file_path = ?5, version = ?6, updated_at = ?7
+                                 WHERE id = ?8",
+                                params![
+                                    art.title,
+                                    serde_json::to_string(&art.kind)?,
+                                    art.language,
+                                    art.content,
+                                    art.file_path,
+                                    art.version.max(local_ver),
+                                    art.updated_at.to_rfc3339(),
+                                    art.id,
+                                ],
+                            )
+                            .map_err(|e| CoreError::Storage(e.to_string()))?;
+                        }
+                    }
+                }
+
+                // Merge every historical version without clobbering conflicting edits or duplicating identical ones
+                let mut existing_versions: HashMap<u32, (String, String)> = HashMap::new();
+                let mut existing_contents: HashSet<(String, String)> = HashSet::new();
+                let mut max_ver: u32 = 0;
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT version, title, content FROM artifact_versions WHERE artifact_id = ?1",
+                        )
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(params![art.id], |r| {
+                            Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                        })
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    for r in rows {
+                        let (v, t, c) = r.map_err(|e| CoreError::Storage(e.to_string()))?;
+                        max_ver = max_ver.max(v);
+                        existing_contents.insert((t.clone(), c.clone()));
+                        existing_versions.insert(v, (t, c));
+                    }
+                }
+
+                let mut sorted_versions: Vec<&ArtifactVersion> = rem_versions.clone();
+                sorted_versions.sort_by_key(|v| v.version);
+                for av in sorted_versions {
+                    if let Some((et, ec)) = existing_versions.get(&av.version) {
+                        if et == &av.title && ec == &av.content {
+                            continue;
+                        }
+                        if existing_contents.contains(&(av.title.clone(), av.content.clone())) {
+                            continue;
+                        }
+                        max_ver = max_ver.saturating_add(1);
+                        let assigned_v = max_ver;
+                        conn.execute(
+                            "INSERT OR IGNORE INTO artifact_versions (artifact_id, version, title, content, created_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![
+                                art.id,
+                                assigned_v,
+                                av.title,
+                                av.content,
+                                av.created_at.to_rfc3339(),
+                            ],
+                        )
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                        existing_versions.insert(assigned_v, (av.title.clone(), av.content.clone()));
+                        existing_contents.insert((av.title.clone(), av.content.clone()));
+                    } else {
+                        max_ver = max_ver.max(av.version);
+                        conn.execute(
+                            "INSERT OR IGNORE INTO artifact_versions (artifact_id, version, title, content, created_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![
+                                art.id,
+                                av.version,
+                                av.title,
+                                av.content,
+                                av.created_at.to_rfc3339(),
+                            ],
+                        )
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                        existing_versions.insert(av.version, (av.title.clone(), av.content.clone()));
+                        existing_contents.insert((av.title.clone(), av.content.clone()));
+                    }
+                }
+
+                // Keep artifacts.version aligned with highest stored version
+                if max_ver > 0 {
+                    let _ = conn.execute(
+                        "UPDATE artifacts SET version = MAX(version, ?1) WHERE id = ?2",
+                        params![max_ver, art.id],
+                    );
+                }
+            } else {
+                // Backward-compatible path for legacy snapshots without artifact_versions
+                let existing_art: Option<bool> = conn
+                    .query_row(
+                        "SELECT title, kind, language, content, file_path FROM artifacts WHERE id = ?1",
+                        params![art.id],
+                        |r| {
+                            let title: String = r.get(0)?;
+                            let kind_s: String = r.get(1)?;
+                            let lang: Option<String> = r.get(2)?;
+                            let content: String = r.get(3)?;
+                            let fp: Option<String> = r.get(4)?;
+                            Ok(title == art.title
+                                && serde_json::from_str::<ArtifactKind>(&kind_s).ok()
+                                    == Some(art.kind)
+                                && lang == art.language
+                                && content == art.content
+                                && fp == art.file_path)
+                        },
+                    )
+                    .optional()
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                if !existing_art.unwrap_or(false) {
+                    Self::upsert_artifact_raw(&conn, art)?;
+                }
             }
         }
+
+        // 3. Merge file checkpoints (Co-work rollback history)
+        if !snapshot.file_checkpoints.is_empty() {
+            let conn = self.lock_conn()?;
+            for cp in &snapshot.file_checkpoints {
+                if cp.session_id != snapshot.session.id {
+                    continue;
+                }
+                conn.execute(
+                    "INSERT OR IGNORE INTO file_checkpoints
+                        (id, session_id, file_path, existed_before, previous_content, summary, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        cp.id,
+                        cp.session_id,
+                        cp.file_path,
+                        cp.existed_before as i32,
+                        cp.previous_content,
+                        cp.summary,
+                        cp.created_at.to_rfc3339(),
+                    ],
+                )
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            }
+        }
+
+        // 4. Merge Harness execution trajectory events without clobbering concurrent turns
+        if !snapshot.trajectory_events.is_empty() {
+            let conn = self.lock_conn()?;
+            let mut existing_seqs: HashSet<u64> = HashSet::new();
+            let mut existing_sigs: HashSet<(u32, u32, String, String, String)> = HashSet::new();
+            let mut max_seq: u64 = 0;
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT seq, turn, step, kind, summary, timestamp
+                         FROM session_trajectory_events WHERE session_id = ?1",
+                    )
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![snapshot.session.id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?.max(0) as u64,
+                            r.get::<_, i64>(1)?.max(0) as u32,
+                            r.get::<_, i64>(2)?.max(0) as u32,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    })
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                for r in rows {
+                    let (seq, turn, step, kind_s, summary, ts_s) =
+                        r.map_err(|e| CoreError::Storage(e.to_string()))?;
+                    max_seq = max_seq.max(seq);
+                    existing_seqs.insert(seq);
+                    existing_sigs.insert((turn, step, kind_s, summary, ts_s));
+                }
+            }
+            for ev in &snapshot.trajectory_events {
+                if ev.session_id != snapshot.session.id {
+                    continue;
+                }
+                let kind_s = serde_json::to_string(&ev.kind)?;
+                let ts_s = ev.timestamp.to_rfc3339();
+                let sig = (ev.turn, ev.step, kind_s.clone(), ev.summary.clone(), ts_s.clone());
+                if existing_sigs.contains(&sig) {
+                    continue;
+                }
+                let assigned_seq = if ev.seq > 0 && !existing_seqs.contains(&ev.seq) {
+                    max_seq = max_seq.max(ev.seq);
+                    ev.seq
+                } else {
+                    max_seq = max_seq.saturating_add(1);
+                    max_seq
+                };
+                let meta_json = serde_json::to_string(&ev.meta)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO session_trajectory_events
+                        (session_id, seq, turn, step, kind, summary, meta_json, timestamp)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        ev.session_id,
+                        assigned_seq as i64,
+                        ev.turn as i64,
+                        ev.step as i64,
+                        kind_s,
+                        ev.summary,
+                        meta_json,
+                        ts_s,
+                    ],
+                )
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+                existing_seqs.insert(assigned_seq);
+                existing_sigs.insert(sig);
+            }
+            let _ = conn.execute(
+                "DELETE FROM session_trajectory_events
+                 WHERE session_id = ?1
+                   AND seq NOT IN (
+                       SELECT seq FROM session_trajectory_events
+                       WHERE session_id = ?1
+                       ORDER BY seq DESC
+                       LIMIT ?2
+                   )",
+                params![snapshot.session.id, MAX_STORED_TRAJECTORY_EVENTS as i64],
+            );
+        }
+
+        // 5. Merge Co-work task checklist (last-write-wins by checklist_updated_at)
+        if snapshot.checklist_updated_at.is_some() || !snapshot.checklist.is_empty() {
+            let incoming_ts = snapshot.checklist_updated_at.unwrap_or(snapshot.exported_at);
+            let (_, local_ts) = self.get_session_checklist_with_time(&snapshot.session.id)?;
+            if local_ts.is_none_or(|lt| incoming_ts > lt) {
+                let conn = self.lock_conn()?;
+                let items_json = serde_json::to_string(&snapshot.checklist)?;
+                conn.execute(
+                    "INSERT INTO session_checklists (session_id, items_json, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(session_id) DO UPDATE SET
+                        items_json = excluded.items_json,
+                        updated_at = excluded.updated_at",
+                    params![snapshot.session.id, items_json, incoming_ts.to_rfc3339()],
+                )
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            }
+        }
+
         Ok(())
     }
 
@@ -2423,5 +3287,170 @@ mod tests {
         assert_eq!(store.load_pet_state().unwrap().total_pets, 80);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_session_snapshot_restores_versions_checkpoints_trajectory_checklist_and_respects_tombstones() {
+        let (dir1, store1) = temp_storage("full_snap_src");
+        let (dir2, store2) = temp_storage("full_snap_dst");
+
+        let s = Session::new(
+            "Complete Recovery",
+            SessionMode::Cowork,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            Some("/tmp/Orrery-Workspaces/s-full".into()),
+        );
+        store1.create_session(&s).unwrap();
+
+        let mut old_msg = Message::new(
+            &s.id,
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "old message to compact".into(),
+            }],
+        );
+        old_msg.id = "msg-old-1".into();
+        let mut kept_msg = Message::new(
+            &s.id,
+            Role::Assistant,
+            vec![
+                ContentBlock::Thinking {
+                    thinking: "deep chain of thought".into(),
+                    signature: Some("sig-1".into()),
+                },
+                ContentBlock::ToolUse {
+                    id: "tu-1".into(),
+                    name: "workspace_write_file".into(),
+                    input: serde_json::json!({"path": "a.rs"}),
+                    thought_signature: None,
+                },
+                ContentBlock::Text {
+                    text: "Done".into(),
+                },
+            ],
+        );
+        kept_msg.id = "msg-kept-2".into();
+        store1.save_message(&old_msg).unwrap();
+        store1.save_message(&kept_msg).unwrap();
+
+        // Compact old_msg into summary (records tombstone for msg-old-1)
+        let mut summary = Message::new(
+            &s.id,
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text: "compacted summary".into(),
+            }],
+        );
+        summary.id = "msg-summary-1".into();
+        store1
+            .compact_messages_by_ids(&s.id, &[old_msg.id.clone()], &summary)
+            .unwrap();
+
+        // Multi-version artifact (v1 -> v2 -> v3)
+        let now = Utc::now();
+        let mut art = Artifact {
+            id: "art-multi".into(),
+            session_id: s.id.clone(),
+            title: "Spec v1".into(),
+            kind: ArtifactKind::Markdown,
+            language: None,
+            content: "body v1".into(),
+            file_path: Some("/tmp/Orrery-Workspaces/s-full/spec.md".into()),
+            version: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        store1.upsert_artifact(&art).unwrap();
+        art.title = "Spec v2".into();
+        art.content = "body v2".into();
+        store1.upsert_artifact(&art).unwrap();
+        art.title = "Spec v3".into();
+        art.content = "body v3".into();
+        store1.upsert_artifact(&art).unwrap();
+        assert_eq!(store1.list_artifact_versions("art-multi").unwrap().len(), 3);
+
+        // File checkpoint
+        let cp = FileCheckpoint {
+            id: "cp-1".into(),
+            session_id: s.id.clone(),
+            file_path: "/tmp/Orrery-Workspaces/s-full/a.rs".into(),
+            existed_before: true,
+            previous_content: Some("fn old() {}".into()),
+            summary: "Before edit a.rs".into(),
+            created_at: now,
+        };
+        store1.save_checkpoint(&cp).unwrap();
+
+        // Harness trajectory events
+        let ev1 = TrajectoryEvent {
+            seq: 1,
+            session_id: s.id.clone(),
+            turn: 1,
+            step: 0,
+            kind: TrajectoryKind::TurnStart,
+            summary: "Turn 1 started".into(),
+            meta: serde_json::json!({"mode": "cowork"}),
+            timestamp: now,
+        };
+        let ev2 = TrajectoryEvent {
+            seq: 2,
+            session_id: s.id.clone(),
+            turn: 1,
+            step: 1,
+            kind: TrajectoryKind::TurnEnd,
+            summary: "Turn 1 completed".into(),
+            meta: serde_json::json!({"status": "completed"}),
+            timestamp: now,
+        };
+        store1.append_trajectory_event(&ev1).unwrap();
+        store1.append_trajectory_event(&ev2).unwrap();
+
+        // Co-work checklist
+        let checklist = vec![
+            ChecklistItem {
+                id: "t1".into(),
+                title: "Write code".into(),
+                status: "done".into(),
+            },
+            ChecklistItem {
+                id: "t2".into(),
+                title: "Run tests".into(),
+                status: "in_progress".into(),
+            },
+        ];
+        store1.save_session_checklist(&s.id, &checklist).unwrap();
+
+        // Export & import into fresh store2
+        let snap = store1.export_session_snapshot(&s.id).unwrap();
+        assert_eq!(snap.artifact_versions.len(), 3);
+        assert_eq!(snap.file_checkpoints.len(), 1);
+        assert_eq!(snap.trajectory_events.len(), 2);
+        assert_eq!(snap.checklist.len(), 2);
+        assert_eq!(snap.deleted_message_ids, vec!["msg-old-1".to_string()]);
+
+        store2.import_session_snapshot(&snap).unwrap();
+
+        // Re-importing identical snapshot must be completely idempotent
+        store2.import_session_snapshot(&snap).unwrap();
+        assert_eq!(store2.list_artifact_versions("art-multi").unwrap().len(), 3);
+        assert_eq!(store2.list_all_checkpoints(&s.id).unwrap().len(), 1);
+        assert_eq!(store2.list_trajectory_events(&s.id, None).unwrap().len(), 2);
+        assert_eq!(store2.get_session_checklist(&s.id).unwrap(), checklist);
+        let msgs2 = store2.list_messages(&s.id).unwrap();
+        assert_eq!(msgs2.len(), 2);
+        assert!(msgs2.iter().all(|m| m.id != "msg-old-1"));
+
+        // Stale peer snapshot containing old_msg MUST NOT resurrect msg-old-1!
+        let mut stale_snap = snap.clone();
+        stale_snap.deleted_message_ids.clear();
+        stale_snap.messages.push(old_msg);
+        store2.import_session_snapshot(&stale_snap).unwrap();
+        let msgs2_after = store2.list_messages(&s.id).unwrap();
+        assert_eq!(msgs2_after.len(), 2);
+        assert!(msgs2_after.iter().all(|m| m.id != "msg-old-1"));
+
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

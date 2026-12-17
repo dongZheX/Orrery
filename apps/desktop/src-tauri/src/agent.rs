@@ -1378,6 +1378,26 @@ fn save_partial_cancelled_message(
     partial_thinking: &Arc<Mutex<String>>,
     partial_text: &Arc<Mutex<String>>,
 ) {
+    save_partial_interrupted_message(
+        ctx,
+        session,
+        assistant_msg_id,
+        partial_thinking,
+        partial_text,
+        "*[Generation stopped]*",
+        true,
+    );
+}
+
+fn save_partial_interrupted_message(
+    ctx: &AgentContext,
+    session: &Session,
+    assistant_msg_id: &str,
+    partial_thinking: &Arc<Mutex<String>>,
+    partial_text: &Arc<Mutex<String>>,
+    footer_note: &str,
+    emit_done: bool,
+) {
     let mut partial_blocks = Vec::new();
     if let Ok(th) = partial_thinking.lock()
         && !th.is_empty()
@@ -1391,7 +1411,12 @@ fn save_partial_cancelled_message(
         && !tx_str.is_empty()
     {
         partial_blocks.push(ContentBlock::Text {
-            text: format!("{}\n\n*[Generation stopped]*", *tx_str),
+            text: format!("{}\n\n{footer_note}", *tx_str),
+        });
+    } else if !partial_blocks.is_empty() {
+        // Preserve interrupted thinking even if no visible answer text was streamed yet.
+        partial_blocks.push(ContentBlock::Text {
+            text: footer_note.to_string(),
         });
     }
     if !partial_blocks.is_empty() {
@@ -1407,13 +1432,15 @@ fn save_partial_cancelled_message(
         };
         let _ = ctx.storage.save_message(&msg);
     }
-    emit_event(
-        &ctx.app,
-        AgentEvent::MessageDone {
-            session_id: session.id.clone(),
-            message_id: assistant_msg_id.to_string(),
-        },
-    );
+    if emit_done {
+        emit_event(
+            &ctx.app,
+            AgentEvent::MessageDone {
+                session_id: session.id.clone(),
+                message_id: assistant_msg_id.to_string(),
+            },
+        );
+    }
 }
 
 struct TurnRuntime<'a> {
@@ -1866,6 +1893,7 @@ async fn run_acp_single_turn(
                 }
             }
             AcpEvent::PlanUpdate(items) => {
+                let _ = ctx.storage.save_session_checklist(session_id, &items);
                 emit_event(
                     &ctx.app,
                     AgentEvent::ChecklistUpdate {
@@ -2834,18 +2862,28 @@ async fn run_single_step(
                         _ = rt.ctx.cancel_handle.cancelled() => true,
                     };
                     if cancelled {
-                        emit_event(
-                            &rt.ctx.app,
-                            AgentEvent::MessageDone {
-                                session_id: session_id.to_string(),
-                                message_id: assistant_msg_id,
-                            },
+                        save_partial_cancelled_message(
+                            rt.ctx,
+                            rt.session,
+                            &assistant_msg_id,
+                            &partial_thinking,
+                            &partial_text,
                         );
                         return Ok(StepOutcome::Finished("cancelled"));
                     }
                     continue;
                 }
 
+                // Persist any partial thinking/text generated before stream failure so thinking history is never lost
+                save_partial_interrupted_message(
+                    rt.ctx,
+                    rt.session,
+                    &assistant_msg_id,
+                    &partial_thinking,
+                    &partial_text,
+                    "*[Stream interrupted by error]*",
+                    false,
+                );
                 return Err(err);
             }
         }
@@ -3455,6 +3493,7 @@ async fn execute_tool(
                     .cloned()
                     .unwrap_or_else(|| json!([])),
             )?;
+            let _ = ctx.storage.save_session_checklist(session_id, &items);
             emit_event(
                 &ctx.app,
                 AgentEvent::ChecklistUpdate {

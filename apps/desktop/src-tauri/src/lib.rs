@@ -17,12 +17,14 @@ use cr_computer_use::{
 };
 use cr_core::{
     default_app_data_dir, default_model_catalog, normalize_daily_hhmm, AgentEvent, AppSettings,
-    Artifact, ArtifactKind, ArtifactVersion, CompanionCareConfig, CompanionReminder,
+    Artifact, ArtifactKind, ArtifactVersion, ChecklistItem, CompanionCareConfig, CompanionReminder,
     CompanionVoiceConfig, DailyScheduleItem, FileCheckpoint, ModelDescriptor, PetState, Project,
     ProviderKind, ScheduledTask, Session, SessionMode,
 };
 use cr_cowork::{detect_local_agent_clis, CoworkExecutor, FileEntry, LocalCliInfo};
-use cr_harness::{SessionInbox, TrajectoryEvent, TrajectoryStore};
+use cr_harness::{
+    SessionInbox, TrajectoryEvent, TrajectoryPersistence, TrajectoryStore, MAX_EVENTS_PER_SESSION,
+};
 use cr_mcp::{discover_all_mcp_tools, McpToolInfo};
 use cr_memory::{
     DreamCandidate, DreamConfig, DreamDiaryEntry, DreamSweepReport, DreamTranscriptTurn,
@@ -47,6 +49,20 @@ use tauri::{
     WebviewUrl,
 };
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct PetHitRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Debug, Default)]
+pub struct PetHitRegionsState {
+    pub rects: Vec<PetHitRect>,
+    pub interactive_lock: bool,
+}
+
 pub struct AppState {
     pub data_dir: PathBuf,
     pub storage: Storage,
@@ -68,6 +84,29 @@ pub struct AppState {
     pub browser_pane_rect: BrowserPaneRect,
     pub browser_page_loaded: Arc<AtomicBool>,
     pub browser_load_notify: Arc<tokio::sync::Notify>,
+    pub pet_hit_regions: Arc<Mutex<PetHitRegionsState>>,
+}
+
+struct StorageTrajectoryPersistence {
+    storage: Storage,
+}
+
+impl TrajectoryPersistence for StorageTrajectoryPersistence {
+    fn load_events(&self, session_id: &str) -> Vec<TrajectoryEvent> {
+        self.storage
+            .list_trajectory_events(session_id, None)
+            .unwrap_or_default()
+    }
+
+    fn save_event(&self, event: &TrajectoryEvent) {
+        if let Err(err) = self.storage.append_trajectory_event(event) {
+            tracing::warn!("failed to persist trajectory event: {err}");
+        }
+    }
+
+    fn clear_events(&self, session_id: &str) {
+        let _ = self.storage.clear_trajectory_events(session_id);
+    }
 }
 
 fn err_str(e: impl std::fmt::Display) -> String {
@@ -713,6 +752,39 @@ fn clear_session_trajectory(state: State<'_, AppState>, session_id: String) {
 }
 
 #[tauri::command]
+fn get_session_checklist(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Vec<ChecklistItem>, String> {
+    state
+        .storage
+        .get_session_checklist(&session_id)
+        .map_err(err_str)
+}
+
+#[tauri::command]
+fn get_client_ui_state(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    Ok(state
+        .storage
+        .load_client_ui_state()
+        .map_err(err_str)?
+        .map(|s| s.data)
+        .unwrap_or_else(|| serde_json::json!({})))
+}
+
+#[tauri::command]
+fn save_client_ui_state(
+    state: State<'_, AppState>,
+    ui_state: serde_json::Value,
+) -> Result<(), String> {
+    state
+        .storage
+        .save_client_ui_state(ui_state)
+        .map(|_| ())
+        .map_err(err_str)
+}
+
+#[tauri::command]
 fn stop_generation(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
     state.inbox.clear(&session_id);
     let map = state.active_cancels.lock().map_err(err_str)?;
@@ -857,6 +929,7 @@ async fn sync_sessions_webdav(
         .sync_everything_with_workspaces(&state.storage, &state.memory, Some(&ws_root))
         .await
         .map_err(err_str)?;
+    state.trajectory.invalidate_cache(None);
     let storage = state.storage.clone();
     if let Ok(Ok(pet)) = tauri::async_runtime::spawn_blocking(move || {
         storage
@@ -870,6 +943,7 @@ async fn sync_sessions_webdav(
     {
         let _ = app.emit("pet-state-updated", &pet);
     }
+    let _ = app.emit("cloud-sync-completed", &report);
     Ok(report)
 }
 
@@ -4892,6 +4966,106 @@ async fn get_or_create_pet_session(
     Ok(session)
 }
 
+fn pet_cursor_hits_any_rect(
+    lx: f64,
+    ly: f64,
+    lw: f64,
+    lh: f64,
+    rects: &[PetHitRect],
+    interactive_lock: bool,
+) -> bool {
+    if interactive_lock {
+        return true;
+    }
+    if lx < 0.0 || ly < 0.0 || lx > lw || ly > lh {
+        return false;
+    }
+    if rects.is_empty() {
+        // Fallback tight mascot body box before frontend reports first DOM rects
+        let fx = (lw * 0.5 - 46.0).max(0.0);
+        let fy = (lh - 154.0).max(0.0);
+        return lx >= fx && lx <= fx + 92.0 && ly >= fy && ly <= fy + 128.0;
+    }
+    rects
+        .iter()
+        .any(|r| r.w > 0.0 && r.h > 0.0 && lx >= r.x && lx <= r.x + r.w && ly >= r.y && ly <= r.y + r.h)
+}
+
+fn spawn_pet_clickthrough_daemon(
+    app: AppHandle,
+    pet_hit_regions: Arc<Mutex<PetHitRegionsState>>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_ignored: Option<bool> = None;
+        loop {
+            let Some(win) = app.get_webview_window("pet-companion") else {
+                last_ignored = None;
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                continue;
+            };
+            if !win.is_visible().unwrap_or(false) {
+                last_ignored = None;
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                continue;
+            }
+
+            if let (Ok(cursor), Ok(outer_pos), Ok(outer_size)) = (
+                win.cursor_position(),
+                win.outer_position(),
+                win.outer_size(),
+            ) {
+                let scale = win.scale_factor().unwrap_or(2.0).max(1.0);
+                let lx = (cursor.x - outer_pos.x as f64) / scale;
+                let ly = (cursor.y - outer_pos.y as f64) / scale;
+                let lw = outer_size.width as f64 / scale;
+                let lh = outer_size.height as f64 / scale;
+
+                let hit = if let Ok(guard) = pet_hit_regions.lock() {
+                    pet_cursor_hits_any_rect(
+                        lx,
+                        ly,
+                        lw,
+                        lh,
+                        &guard.rects,
+                        guard.interactive_lock,
+                    )
+                } else {
+                    true
+                };
+
+                let should_ignore = !hit;
+                if last_ignored != Some(should_ignore) {
+                    if win.set_ignore_cursor_events(should_ignore).is_ok() {
+                        last_ignored = Some(should_ignore);
+                        let _ = app.emit_to("pet-companion", "pet-cursor-passthrough", should_ignore);
+                    }
+                }
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(26)).await;
+        }
+    });
+}
+
+#[tauri::command]
+fn set_pet_hit_regions(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rects: Vec<PetHitRect>,
+    interactive_lock: bool,
+) -> Result<(), String> {
+    if let Ok(mut guard) = state.pet_hit_regions.lock() {
+        guard.rects = rects;
+        guard.interactive_lock = interactive_lock;
+    }
+    if interactive_lock
+        && let Some(win) = app.get_webview_window("pet-companion")
+    {
+        let _ = win.set_ignore_cursor_events(false);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn set_pet_window_mode(app: AppHandle, mode: String) -> Result<(), String> {
     let Some(win) = app.get_webview_window("pet-companion") else {
@@ -7028,8 +7202,9 @@ async fn run_eternal_companion_maintenance(
                         .await
                     {
                     Ok(sync_rep) => {
+                        state.trajectory.invalidate_cache(None);
                         backed_up_cloud = true;
-                        backup_summary = sync_rep.message;
+                        backup_summary = sync_rep.message.clone();
                         let storage_stamp = state.storage.clone();
                         let _ = tauri::async_runtime::spawn_blocking(move || {
                             storage_stamp.update_pet_state(|pet| {
@@ -7038,6 +7213,7 @@ async fn run_eternal_companion_maintenance(
                             })
                         })
                         .await;
+                        let _ = app.emit("cloud-sync-completed", &sync_rep);
                     }
                     Err(err) => {
                         backup_summary = format!("云端备份失败：{err}");
@@ -8114,7 +8290,8 @@ fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: Me
                             .sync_everything_with_workspaces(&storage, &memory, Some(&ws_root))
                             .await
                         {
-                            Ok(_) => {
+                            Ok(sync_rep) => {
+                                app.state::<AppState>().trajectory.invalidate_cache(None);
                                 let storage_stamp = storage.clone();
                                 if let Ok(Ok(pet)) = tauri::async_runtime::spawn_blocking(move || {
                                     storage_stamp
@@ -8129,6 +8306,7 @@ fn spawn_companion_proactive_daemon(app: AppHandle, storage: Storage, memory: Me
                                 {
                                     let _ = app.emit("pet-state-updated", &pet);
                                 }
+                                let _ = app.emit("cloud-sync-completed", &sync_rep);
                             }
                             Err(err) => {
                                 tracing::warn!("periodic auto Jianguoyun sync failed: {err}");
@@ -8555,6 +8733,13 @@ pub fn run() {
     let memory = MemoryStore::open(&data_dir).expect("failed to open memory store");
     let skills = SkillRegistry::new(&data_dir).expect("failed to init skills registry");
 
+    let trajectory = TrajectoryStore::with_persistence(
+        MAX_EVENTS_PER_SESSION,
+        Arc::new(StorageTrajectoryPersistence {
+            storage: storage.clone(),
+        }),
+    );
+
     let app_state = AppState {
         data_dir,
         storage,
@@ -8563,7 +8748,7 @@ pub fn run() {
         computer_use: MacComputerUse::new(),
         input_monitor: UserInputMonitor::new(),
         inbox: SessionInbox::new(),
-        trajectory: TrajectoryStore::new(),
+        trajectory,
         acp_pool: Arc::new(AcpSessionPool::new()),
         active_cancels: Arc::new(Mutex::new(HashMap::new())),
         pending_approvals: Arc::new(Mutex::new(HashMap::new())),
@@ -8576,6 +8761,7 @@ pub fn run() {
         browser_pane_rect: Arc::new(Mutex::new(None)),
         browser_page_loaded: Arc::new(AtomicBool::new(false)),
         browser_load_notify: Arc::new(tokio::sync::Notify::new()),
+        pet_hit_regions: Arc::new(Mutex::new(PetHitRegionsState::default())),
     };
 
     tauri::Builder::default()
@@ -8667,6 +8853,7 @@ pub fn run() {
                 state.storage.clone(),
                 state.memory.clone(),
             );
+            spawn_pet_clickthrough_daemon(app.handle().clone(), state.pet_hit_regions.clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -8696,6 +8883,9 @@ pub fn run() {
             steer_session,
             get_session_trajectory,
             clear_session_trajectory,
+            get_session_checklist,
+            get_client_ui_state,
+            save_client_ui_state,
             stop_generation,
             resolve_approval,
             list_checkpoints,
@@ -8764,6 +8954,7 @@ pub fn run() {
             list_preset_3d_avatars,
             install_preset_3d_avatar,
             get_or_create_pet_session,
+            set_pet_hit_regions,
             set_pet_window_mode,
             toggle_pet_window,
             focus_main_window,
@@ -9785,6 +9976,21 @@ mod tests {
             compute_pet_window_rect(2544, 1300, 480, 480, 400.0, 560.0, 2.0, monitor);
         assert_eq!(x_right, 2224);
         assert_eq!(y_right, 660);
+
+        // Transparent area click-through hit testing
+        let rects = vec![PetHitRect {
+            x: 76.0,
+            y: 90.0,
+            w: 88.0,
+            h: 118.0,
+        }];
+        // Inside mascot body -> interactive (hit = true)
+        assert!(pet_cursor_hits_any_rect(120.0, 150.0, 240.0, 240.0, &rects, false));
+        // Transparent margin beside/above mascot -> click-through (hit = false)
+        assert!(!pet_cursor_hits_any_rect(30.0, 150.0, 240.0, 240.0, &rects, false));
+        assert!(!pet_cursor_hits_any_rect(120.0, 40.0, 240.0, 240.0, &rects, false));
+        // Drag lock keeps window interactive even if cursor briefly leads window
+        assert!(pet_cursor_hits_any_rect(30.0, 40.0, 240.0, 240.0, &rects, true));
     }
 
     #[test]

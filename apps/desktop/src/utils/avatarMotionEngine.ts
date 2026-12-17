@@ -337,6 +337,58 @@ export function mapToolToAvatarAction(
   return "nod";
 }
 
+export type AutonomousMotionCadence = "off" | "calm" | "lively" | "playful";
+
+export interface AutonomousCadenceMeta {
+  id: AutonomousMotionCadence;
+  label: string;
+  hint: string;
+  minSec: number;
+  maxSec: number;
+}
+
+export const AUTONOMOUS_MOTION_CADENCES: AutonomousCadenceMeta[] = [
+  { id: "playful", label: "频繁", hint: "每 6~11 秒随机互动", minSec: 6, maxSec: 11 },
+  { id: "lively", label: "活泼", hint: "每 10~18 秒随机互动", minSec: 10, maxSec: 18 },
+  { id: "calm", label: "轻柔", hint: "每 22~36 秒偶发动作", minSec: 22, maxSec: 36 },
+  { id: "off", label: "关闭", hint: "仅保留自然呼吸与视线", minSec: 99999, maxSec: 99999 },
+];
+
+const AUTO_CADENCE_STORAGE_KEY = "orrery.auto_motion_cadence";
+
+export function loadAutonomousMotionCadence(): AutonomousMotionCadence {
+  if (typeof window === "undefined") return "lively";
+  try {
+    const raw = window.localStorage.getItem(AUTO_CADENCE_STORAGE_KEY);
+    if (raw === "off" || raw === "calm" || raw === "lively" || raw === "playful") {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "lively";
+}
+
+export function saveAutonomousMotionCadence(cadence: AutonomousMotionCadence): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(AUTO_CADENCE_STORAGE_KEY, cadence);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function nextAutonomousDelaySec(
+  cadence: AutonomousMotionCadence,
+  isSleepy: boolean
+): number {
+  const meta =
+    AUTONOMOUS_MOTION_CADENCES.find((c) => c.id === cadence) ??
+    AUTONOMOUS_MOTION_CADENCES[1];
+  const base = meta.minSec + Math.random() * (meta.maxSec - meta.minSec);
+  return isSleepy ? base * 1.35 : base;
+}
+
 const CLICK_REACTION_POOL: ThreeAvatarAction[] = [
   "wave",
   "wink",
@@ -359,22 +411,161 @@ export function nextClickReactionAction(): ThreeAvatarAction {
   return action;
 }
 
-const AUTONOMOUS_IDLE_POOL: ThreeAvatarAction[] = [
-  "wave",
-  "wink",
-  "stretch",
-  "think",
-  "tsundere",
-  "nod",
-  "shy",
-  "blow_kiss",
-];
+/**
+ * Mood- & time-of-day weighted non-repeating random action selector so autonomous
+ * companion behavior feels alive, varied, and naturally in character.
+ */
+export function pickRandomAutonomousAction(opts: {
+  emotion: string;
+  pose: string;
+  recentHistory: ThreeAvatarAction[];
+}): ThreeAvatarAction {
+  const { emotion, pose, recentHistory } = opts;
+  const hour = new Date().getHours();
+  const isLateNight = hour >= 23 || hour < 6;
+  const isMorning = hour >= 6 && hour < 11;
 
-const AUTONOMOUS_SLEEPY_POOL: ThreeAvatarAction[] = [
-  "sleepy",
-  "stretch",
-  "shy",
-];
+  const weights: Partial<Record<ThreeAvatarAction, number>> =
+    pose === "sleeping" || emotion === "sleepy"
+      ? {
+          sleepy: 4.0,
+          stretch: 2.5,
+          shy: 1.5,
+          petted: 1.4,
+          nod: 1.0,
+        }
+      : {
+          wave: isMorning ? 3.2 : 2.0,
+          wink: 2.4,
+          blow_kiss: emotion === "affectionate" || emotion === "ecstatic" ? 2.6 : 1.8,
+          tsundere: emotion === "pouty" ? 3.6 : 2.1,
+          dance: emotion === "ecstatic" || emotion === "happy" ? 2.2 : 1.3,
+          spin: emotion === "ecstatic" || emotion === "happy" ? 1.8 : 1.1,
+          cheer: isMorning || emotion === "ecstatic" ? 2.0 : 1.2,
+          encourage: 1.9,
+          stretch: isMorning || isLateNight ? 2.8 : 1.7,
+          shy: emotion === "shy" ? 3.2 : 1.7,
+          petted: emotion === "affectionate" ? 2.5 : 1.4,
+          think: 1.5,
+          bow: 0.9,
+          nod: 1.1,
+          ...(isLateNight ? { sleepy: 2.4 } : {}),
+        };
+
+  const entries = (Object.entries(weights) as [ThreeAvatarAction, number][]).filter(
+    ([, w]) => w > 0
+  );
+  // Strongly avoid repeating any of the last 4 actions
+  const fresh = entries.filter(([act]) => !recentHistory.includes(act));
+  const candidates = fresh.length > 0 ? fresh : entries;
+
+  let total = 0;
+  for (const [, w] of candidates) total += w;
+  let r = Math.random() * total;
+  for (const [act, w] of candidates) {
+    r -= w;
+    if (r <= 0) return act;
+  }
+  return candidates[candidates.length - 1]?.[0] ?? "wave";
+}
+
+const AUTONOMOUS_ACTION_LINES: Record<
+  ThreeAvatarAction,
+  { default: string[]; tsundere?: string[] }
+> = {
+  wave: {
+    default: ["嗨～还在忙吗？抬头看看我呀 👋", "挥挥手～我一直在这里陪着你喔 👋"],
+    tsundere: ["喂，别光顾着盯屏幕，好歹回应本学姐一下呀 👋"],
+  },
+  wink: {
+    default: ["偷偷朝你眨个眼，被发现啦 😉", "Biu～给你一个元气 Wink ✨"],
+    tsundere: ["才不是特意对你眨眼的，刚、刚好进了沙子而已 😉"],
+  },
+  blow_kiss: {
+    default: ["接好啦，偷偷送你一个飞吻 😘", "Mua～补充一点今日份心动能量 💕"],
+    tsundere: ["别误会，只是顺手送你个飞吻犒劳一下…不许躲开喔 😘"],
+  },
+  tsundere: {
+    default: ["哼～这么久都不理我，小心我叉腰生气啦 😤", "哼！忙归忙，可别忘了还有我在旁边看着你 😤"],
+    tsundere: ["哼，这么久不跟学姐说话，你是打算被吐槽了吗 😤"],
+  },
+  dance: {
+    default: ["趁你不注意偷偷跳一小段，心情变好了没？💃", "踩着节拍晃一晃，帮你赶走疲惫 ✨"],
+  },
+  spin: {
+    default: ["转个圈圈给你看～今天状态满分 ✨", "哒啦～优雅转圈登场 🌀"],
+  },
+  cheer: {
+    default: ["耶！今天也要元气满满地推进下去 🎉", "给你欢呼打气，你超棒的 ✨"],
+  },
+  encourage: {
+    default: ["加油加油！这一段马上就能搞定 💪", "握拳打气～需要帮忙随时叫我 💪"],
+    tsundere: ["快打起精神来！这点小事对我们来说还不是手到擒来 💪"],
+  },
+  stretch: {
+    default: ["坐了好一会儿啦，跟我一起伸个懒腰吧～ 🙆", "活动一下肩膀和脖子，别久坐僵住啦 🙆"],
+  },
+  shy: {
+    default: ["哎呀，一直盯着我看会不好意思的啦 😳", "唔…突然有点害羞呢 😳"],
+    tsundere: ["看、看什么看啦，专心做你的事去 😳"],
+  },
+  petted: {
+    default: ["感觉今天很想被摸摸头呢 🥰", "蹭蹭～点我一下就会更开心喔 🥰"],
+  },
+  think: {
+    default: ["唔…在想等会儿怎么帮你把事情做得更漂亮 🤔", "托腮思考中…有什么新点子随时跟我聊 🤔"],
+  },
+  bow: {
+    default: ["辛苦啦，随时吩咐我都可以哟 🙇"],
+  },
+  nod: {
+    default: ["嗯嗯，我觉得你现在的节奏很稳喔 ✨"],
+  },
+  sleepy: {
+    default: ["哈啊…有点犯困了，你也要记得休息呀 😴", "困困的…别熬太晚喔 💤"],
+  },
+  surprised: {
+    default: ["咦？！刚刚好像灵光一闪 😮"],
+  },
+  typing: {
+    default: ["进入专注模式，随时待命敲代码 💻"],
+  },
+  casting: {
+    default: ["屏控魔导回路就绪，开口就能帮你操作 ⚡"],
+  },
+};
+
+export function getAutonomousActionLine(
+  action: ThreeAvatarAction,
+  personality?: string
+): string {
+  const bank = AUTONOMOUS_ACTION_LINES[action];
+  if (!bank) return "我在这里陪你呢 ✨";
+  const list =
+    (personality === "tsundere" || personality === "custom") && bank.tsundere && Math.random() < 0.65
+      ? bank.tsundere
+      : bank.default;
+  return list[Math.floor(Math.random() * list.length)] ?? list[0];
+}
+
+/**
+ * Picks a fitting 3D companion action from the assistant's reply text/tone.
+ */
+export function inferReplyAvatarAction(text: string): ThreeAvatarAction {
+  const t = text.trim();
+  if (!t) return Math.random() < 0.5 ? "cheer" : "wink";
+  if (/飞吻|亲亲|mua|么么/i.test(t)) return "blow_kiss";
+  if (/哼|才不是|笨蛋|别误会|骄傲|叉腰/.test(t)) return "tsundere";
+  if (/害羞|脸红|不好意思|羞/.test(t)) return "shy";
+  if (/晚安|早点睡|犯困|打盹|休息|睡觉/.test(t)) return "sleepy";
+  if (/拉伸|伸懒腰|活动一下|久坐/.test(t)) return "stretch";
+  if (/早安|早上好|你好|哈喽|嗨|欢迎/.test(t)) return "wave";
+  if (/加油|冲呀|一定可以|相信你|打气/.test(t)) return "encourage";
+  if (/谢谢|不客气|荣幸|效劳|收到/.test(t)) return "bow";
+  if (/哇|居然|没想到|惊喜|太棒/.test(t)) return "cheer";
+  if (/跳舞|转圈|开心|快乐|哈哈/.test(t)) return Math.random() < 0.5 ? "dance" : "spin";
+  return Math.random() < 0.5 ? "wink" : "nod";
+}
 
 /**
  * Universal Portable 3D Motion Controller.
@@ -388,9 +579,11 @@ export class VrmMotionController {
   private actionElapsed = 0;
   private actionDuration = 2.6;
 
-  // Trigger first gentle idle life quickly so the 3D companion feels alive right away
-  private nextAutoIdleIn = 3.8;
-  private autoIdleCounter = 0;
+  // Trigger first autonomous interaction quickly so the 3D companion feels alive right away
+  private nextAutoIdleIn = 4.2;
+  private recentAutonomous: ThreeAvatarAction[] = [];
+  private pendingAutonomousAction: ThreeAvatarAction | null = null;
+  private lastCadence: AutonomousMotionCadence = "lively";
 
   // Timed 3D action FX cue emitter (e.g. floating hearts on blow_kiss release, sparkles on cheer)
   private fxSeq = 0;
@@ -402,13 +595,19 @@ export class VrmMotionController {
     this.actionElapsed = 0;
     this.actionDuration = ACTION_DURATION_MAP[action] ?? 2.6;
     this.fxStage = 0;
-    this.nextAutoIdleIn = 7.5 + Math.random() * 5.5;
+    this.nextAutoIdleIn = nextAutonomousDelaySec(this.lastCadence, false);
   }
 
   public consumeFxCue(): ActionFxCue | null {
     const cue = this.pendingFxCue;
     this.pendingFxCue = null;
     return cue;
+  }
+
+  public consumeAutonomousAction(): ThreeAvatarAction | null {
+    const act = this.pendingAutonomousAction;
+    this.pendingAutonomousAction = null;
+    return act;
   }
 
   private emitFxOnce(stage: number, kind: ActionFxKind): void {
@@ -438,6 +637,7 @@ export class VrmMotionController {
     smoothPitch: number;
     voiceLevel: number;
     userOrbitYaw: number;
+    autoMotionCadence?: AutonomousMotionCadence;
   }): ExpressionOverride | null {
     const {
       adapter,
@@ -452,7 +652,19 @@ export class VrmMotionController {
       smoothPitch,
       voiceLevel,
       userOrbitYaw,
+      autoMotionCadence = "lively",
     } = params;
+
+    if (autoMotionCadence !== this.lastCadence) {
+      this.lastCadence = autoMotionCadence;
+      if (autoMotionCadence !== "off") {
+        // Reschedule promptly when the user changes cadence so they feel the new tempo immediately
+        const meta =
+          AUTONOMOUS_MOTION_CADENCES.find((c) => c.id === autoMotionCadence) ??
+          AUTONOMOUS_MOTION_CADENCES[1];
+        this.nextAutoIdleIn = Math.min(this.nextAutoIdleIn, meta.minSec * 0.75);
+      }
+    }
 
     // 1. Advance active one-shot action
     if (isAnim && this.activeAction) {
@@ -463,28 +675,33 @@ export class VrmMotionController {
       }
     }
 
-    // 2. Autonomous organic idle life (works for ALL 3D models & even sleepy emotion!)
+    // 2. Autonomous randomized idle life (mood & time-of-day weighted, non-repeating across all 3D models!)
+    const isIdleEligible =
+      pose === "idle" || pose === "happy" || pose === "sleeping" || pose === "hungry";
     if (
       isAnim &&
+      autoMotionCadence !== "off" &&
       !this.activeAction &&
-      (pose === "idle" || pose === "happy" || pose === "sleeping")
+      voiceLevel < 0.05 &&
+      isIdleEligible
     ) {
       this.nextAutoIdleIn -= delta;
       if (this.nextAutoIdleIn <= 0) {
-        const pool =
-          pose === "sleeping" || emotion === "sleepy"
-            ? AUTONOMOUS_SLEEPY_POOL
-            : AUTONOMOUS_IDLE_POOL;
-        const picked = pool[this.autoIdleCounter % pool.length];
-        this.autoIdleCounter += 1;
+        const picked = pickRandomAutonomousAction({
+          emotion,
+          pose,
+          recentHistory: this.recentAutonomous,
+        });
+        this.recentAutonomous = [...this.recentAutonomous.slice(-3), picked];
         this.activeAction = picked;
         this.actionElapsed = 0;
         this.actionDuration = ACTION_DURATION_MAP[picked] ?? 2.6;
         this.fxStage = 0;
-        this.nextAutoIdleIn =
+        this.pendingAutonomousAction = picked;
+        this.nextAutoIdleIn = nextAutonomousDelaySec(
+          autoMotionCadence,
           pose === "sleeping" || emotion === "sleepy"
-            ? 8.5 + Math.random() * 5.5
-            : 6.0 + Math.random() * 5.5;
+        );
       }
     }
 

@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import {
   Bell,
   BellRing,
@@ -101,11 +101,17 @@ import {
 } from "./PetAvatar";
 import { AI_CHARACTER_3D_AVATARS } from "../utils/aiCharacterAvatars";
 import {
+  AUTONOMOUS_MOTION_CADENCES,
+  getAutonomousActionLine,
+  inferReplyAvatarAction,
+  loadAutonomousMotionCadence,
   mapPetInteractionToAction,
   mapToolToAvatarAction,
   MOTION_PACKS,
   nextClickReactionAction,
+  saveAutonomousMotionCadence,
   THREE_AVATAR_ACTIONS,
+  type AutonomousMotionCadence,
   type MotionPackId,
   type ThreeAvatarAction,
 } from "../utils/avatarMotionEngine";
@@ -504,9 +510,43 @@ export function PersonalAgentView({
   );
   const [avatarActionNonce, setAvatarActionNonce] = useState(0);
   const [motionPack, setMotionPack] = useState<MotionPackId>("daily");
+  const [autoMotionCadence, setAutoMotionCadence] =
+    useState<AutonomousMotionCadence>(() => loadAutonomousMotionCadence());
+  const updateAutoMotionCadence = useCallback(
+    (next: AutonomousMotionCadence) => {
+      setAutoMotionCadence(next);
+      saveAutonomousMotionCadence(next);
+      if (isTauriRuntime()) {
+        emit("auto-motion-cadence-changed", { cadence: next }).catch(() => {});
+      }
+    },
+    []
+  );
   const trigger3DAction = useCallback((act: ThreeAvatarAction) => {
     setAvatarAction(act);
     setAvatarActionNonce((n) => n + 1);
+  }, []);
+
+  // Sync autonomous motion cadence changes from floating pet window
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const unlisten = listen<{ cadence?: AutonomousMotionCadence }>(
+      "auto-motion-cadence-changed",
+      (ev) => {
+        const next = ev.payload?.cadence;
+        if (
+          next === "off" ||
+          next === "calm" ||
+          next === "lively" ||
+          next === "playful"
+        ) {
+          setAutoMotionCadence(next);
+        }
+      }
+    );
+    return () => {
+      unlisten.then((u) => u());
+    };
   }, []);
 
   // Drive expressive 3D motions on the studio portrait during live agent tool calls & completions
@@ -514,6 +554,7 @@ export function PersonalAgentView({
     if (!isTauriRuntime()) return;
     let hadToolsInRound = false;
     let triggeredThinkInRound = false;
+    let replyBuf = "";
     const unlisten = listen<AgentEvent>("agent-event", (ev) => {
       const e = ev.payload;
       if (
@@ -527,21 +568,32 @@ export function PersonalAgentView({
       if (e.type === "message_start") {
         hadToolsInRound = false;
         triggeredThinkInRound = false;
+        replyBuf = "";
       } else if (e.type === "thinking_delta") {
         if (!triggeredThinkInRound) {
           triggeredThinkInRound = true;
           trigger3DAction("think");
         }
+      } else if (e.type === "text_delta") {
+        replyBuf = (replyBuf + e.delta).slice(-400);
       } else if (e.type === "tool_call_start") {
         hadToolsInRound = true;
         trigger3DAction(mapToolToAvatarAction(e.name, e.input));
       } else if (e.type === "message_done") {
         if (!hadToolsInRound) {
-          trigger3DAction(Math.random() < 0.5 ? "cheer" : "wink");
+          trigger3DAction(
+            replyBuf.trim()
+              ? inferReplyAvatarAction(replyBuf)
+              : Math.random() < 0.5
+              ? "cheer"
+              : "wink"
+          );
+          replyBuf = "";
         }
         hadToolsInRound = false;
       } else if (e.type === "error") {
         hadToolsInRound = false;
+        replyBuf = "";
         trigger3DAction("surprised");
       }
     });
@@ -2152,6 +2204,20 @@ export function PersonalAgentView({
                       animate={stageOpen && leftTab === "interact"}
                       action={avatarAction}
                       actionNonce={avatarActionNonce}
+                      autoMotionCadence={autoMotionCadence}
+                      onAutonomousAction={(act) => {
+                        const meta = THREE_AVATAR_ACTIONS.find(
+                          (a) => a.id === act
+                        );
+                        if (meta) {
+                          spawnPop(`${meta.emoji} ${meta.label}`);
+                        }
+                        if (!isStreaming) {
+                          setSpeechLine(
+                            getAutonomousActionLine(act, pet.personality)
+                          );
+                        }
+                      }}
                     />
                   </div>
                 </button>
@@ -2195,6 +2261,29 @@ export function PersonalAgentView({
                       >
                         <span>{act.emoji}</span>
                         <span>{act.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center justify-center gap-1 pt-0.5">
+                    <span className="text-[9.5px] text-[var(--text-muted)] mr-0.5">
+                      随机互动:
+                    </span>
+                    {AUTONOMOUS_MOTION_CADENCES.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => {
+                          updateAutoMotionCadence(c.id);
+                          spawnPop(`自主互动 · ${c.label}`);
+                        }}
+                        className={`px-1.5 py-0.5 rounded-md text-[9px] font-medium transition-colors cursor-pointer ${
+                          autoMotionCadence === c.id
+                            ? "bg-[#D97757] text-white"
+                            : "bg-[var(--bg-elevated)]/85 text-[var(--text-muted)] border border-[var(--border-subtle)] hover:text-[var(--text-primary)]"
+                        }`}
+                        title={c.hint}
+                      >
+                        {c.label}
                       </button>
                     ))}
                   </div>

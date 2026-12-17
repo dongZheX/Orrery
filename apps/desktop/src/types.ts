@@ -544,6 +544,9 @@ export interface SyncReport {
   workspaces_uploaded?: number;
   workspaces_downloaded?: number;
   avatars_synced?: number;
+  attachments_synced?: number;
+  settings_synced?: boolean;
+  skipped_oversize_files?: number;
 }
 
 export interface BrowserPageSnapshot {

@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::Utc;
+pub use cr_core::{TrajectoryEvent, TrajectoryKind};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -7,46 +7,37 @@ use std::sync::{Arc, Mutex};
 /// Default per-session ring buffer capacity for recorded trajectory events.
 pub const MAX_EVENTS_PER_SESSION: usize = 500;
 
-/// Lifecycle event kinds forming a DSH-style turn-enclosure execution trajectory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrajectoryKind {
-    TurnStart,
-    StepStart,
-    ContextCompacted,
-    RetryScheduled,
-    SteeringInjected,
-    ToolWavePlanned,
-    DoomLoopNudge,
-    StepEnd,
-    TurnEnd,
-}
-
-/// One structured execution trajectory entry belonging to a session turn/step.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TrajectoryEvent {
-    pub seq: u64,
-    pub session_id: String,
-    pub turn: u32,
-    pub step: u32,
-    pub kind: TrajectoryKind,
-    pub summary: String,
-    pub meta: Value,
-    pub timestamp: DateTime<Utc>,
+/// Optional durable persistence backend for [`TrajectoryStore`].
+pub trait TrajectoryPersistence: Send + Sync {
+    fn load_events(&self, session_id: &str) -> Vec<TrajectoryEvent>;
+    fn save_event(&self, event: &TrajectoryEvent);
+    fn clear_events(&self, session_id: &str);
 }
 
 #[derive(Debug, Default)]
 struct SessionLog {
     next_seq: u64,
     last_turn: u32,
+    hydrated: bool,
     events: VecDeque<TrajectoryEvent>,
 }
 
-/// Thread-safe, per-session bounded ring buffer recording turn and step execution trajectories.
-#[derive(Debug, Clone)]
+/// Thread-safe, per-session bounded ring buffer recording turn and step execution trajectories,
+/// optionally backed by durable SQLite persistence so restarts and cloud sync preserve full history.
+#[derive(Clone)]
 pub struct TrajectoryStore {
     max_events_per_session: usize,
     sessions: Arc<Mutex<HashMap<String, SessionLog>>>,
+    persistence: Option<Arc<dyn TrajectoryPersistence>>,
+}
+
+impl std::fmt::Debug for TrajectoryStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrajectoryStore")
+            .field("max_events_per_session", &self.max_events_per_session)
+            .field("persistent", &self.persistence.is_some())
+            .finish()
+    }
 }
 
 impl Default for TrajectoryStore {
@@ -66,18 +57,73 @@ impl TrajectoryStore {
         Self {
             max_events_per_session: max_events_per_session.max(1),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            persistence: None,
+        }
+    }
+
+    /// Creates a `TrajectoryStore` backed by a durable persistence implementation.
+    pub fn with_persistence(
+        max_events_per_session: usize,
+        persistence: Arc<dyn TrajectoryPersistence>,
+    ) -> Self {
+        Self {
+            max_events_per_session: max_events_per_session.max(1),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            persistence: Some(persistence),
+        }
+    }
+
+    fn ensure_hydrated(&self, guard: &mut HashMap<String, SessionLog>, session_id: &str) {
+        if guard.get(session_id).is_some_and(|l| l.hydrated) {
+            return;
+        }
+        let loaded = self
+            .persistence
+            .as_ref()
+            .map(|p| p.load_events(session_id))
+            .unwrap_or_default();
+        let log = guard.entry(session_id.to_string()).or_default();
+        if !log.hydrated {
+            for ev in loaded {
+                if ev.seq > log.next_seq {
+                    log.next_seq = ev.seq;
+                }
+                if ev.turn > log.last_turn {
+                    log.last_turn = ev.turn;
+                }
+                if log.events.len() >= self.max_events_per_session {
+                    log.events.pop_front();
+                }
+                log.events.push_back(ev);
+            }
+            log.hydrated = true;
+        }
+    }
+
+    /// Drops cached in-memory trajectory logs so subsequent reads re-hydrate from durable storage
+    /// (e.g., after a cloud sync merges remote trajectory events).
+    pub fn invalidate_cache(&self, session_id: Option<&str>) {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match session_id {
+            Some(sid) => {
+                guard.remove(sid);
+            }
+            None => {
+                guard.clear();
+            }
         }
     }
 
     /// Allocates and returns the next monotonically increasing 1-based turn number for `session_id`.
     pub fn next_turn_number(&self, session_id: &str) -> u32 {
         let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_hydrated(&mut guard, session_id);
         let log = guard.entry(session_id.to_string()).or_default();
         log.last_turn = log.last_turn.saturating_add(1);
         log.last_turn
     }
 
-    /// Appends a new trajectory event to `session_id`'s bounded ring buffer and returns it.
+    /// Appends a new trajectory event to `session_id`'s bounded ring buffer (and durable backend if configured).
     pub fn record(
         &self,
         session_id: &str,
@@ -87,33 +133,41 @@ impl TrajectoryStore {
         summary: impl Into<String>,
         meta: Value,
     ) -> TrajectoryEvent {
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let log = guard.entry(session_id.to_string()).or_default();
-        log.next_seq = log.next_seq.saturating_add(1);
-        if turn > log.last_turn {
-            log.last_turn = turn;
-        }
-        let event = TrajectoryEvent {
-            seq: log.next_seq,
-            session_id: session_id.to_string(),
-            turn,
-            step,
-            kind,
-            summary: summary.into(),
-            meta,
-            timestamp: Utc::now(),
+        let event = {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            self.ensure_hydrated(&mut guard, session_id);
+            let log = guard.entry(session_id.to_string()).or_default();
+            log.next_seq = log.next_seq.saturating_add(1);
+            if turn > log.last_turn {
+                log.last_turn = turn;
+            }
+            let event = TrajectoryEvent {
+                seq: log.next_seq,
+                session_id: session_id.to_string(),
+                turn,
+                step,
+                kind,
+                summary: summary.into(),
+                meta,
+                timestamp: Utc::now(),
+            };
+            if log.events.len() >= self.max_events_per_session {
+                log.events.pop_front();
+            }
+            log.events.push_back(event.clone());
+            event
         };
-        if log.events.len() >= self.max_events_per_session {
-            log.events.pop_front();
+        if let Some(p) = &self.persistence {
+            p.save_event(&event);
         }
-        log.events.push_back(event.clone());
         event
     }
 
     /// Lists recorded events for `session_id` in chronological order.
     /// When `limit` is `Some(n)`, returns at most the latest `n` events.
     pub fn list(&self, session_id: &str, limit: Option<usize>) -> Vec<TrajectoryEvent> {
-        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_hydrated(&mut guard, session_id);
         let Some(log) = guard.get(session_id) else {
             return Vec::new();
         };
@@ -127,8 +181,13 @@ impl TrajectoryStore {
 
     /// Clears all trajectory state and turn counters for `session_id`.
     pub fn clear(&self, session_id: &str) {
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(session_id);
+        {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(session_id);
+        }
+        if let Some(p) = &self.persistence {
+            p.clear_events(session_id);
+        }
     }
 }
 
@@ -218,5 +277,76 @@ mod tests {
         let decoded: TrajectoryEvent =
             serde_json::from_str(&encoded).expect("deserialize trajectory event");
         assert_eq!(decoded, ev);
+    }
+
+    #[test]
+    fn persistent_trajectory_hydrates_across_restart_and_invalidates_cache() {
+        #[derive(Default)]
+        struct MemBackend {
+            events: Mutex<HashMap<String, Vec<TrajectoryEvent>>>,
+        }
+        impl TrajectoryPersistence for MemBackend {
+            fn load_events(&self, session_id: &str) -> Vec<TrajectoryEvent> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .get(session_id)
+                    .cloned()
+                    .unwrap_or_default()
+            }
+            fn save_event(&self, event: &TrajectoryEvent) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .entry(event.session_id.clone())
+                    .or_default()
+                    .push(event.clone());
+            }
+            fn clear_events(&self, session_id: &str) {
+                self.events.lock().unwrap().remove(session_id);
+            }
+        }
+
+        let backend = Arc::new(MemBackend::default());
+        let store_a = TrajectoryStore::with_persistence(500, backend.clone());
+        let t1 = store_a.next_turn_number("s-persist");
+        assert_eq!(t1, 1);
+        store_a.record(
+            "s-persist",
+            t1,
+            0,
+            TrajectoryKind::TurnStart,
+            "Turn 1 start",
+            json!({}),
+        );
+        store_a.record(
+            "s-persist",
+            t1,
+            1,
+            TrajectoryKind::TurnEnd,
+            "Turn 1 end",
+            json!({}),
+        );
+
+        // Simulate app restart with a fresh TrajectoryStore backed by the same durable store
+        let store_b = TrajectoryStore::with_persistence(500, backend.clone());
+        let restored = store_b.list("s-persist", None);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[1].seq, 2);
+        // Turn and seq counters continue monotonically across restarts!
+        assert_eq!(store_b.next_turn_number("s-persist"), 2);
+        let ev3 = store_b.record(
+            "s-persist",
+            2,
+            0,
+            TrajectoryKind::TurnStart,
+            "Turn 2 start",
+            json!({}),
+        );
+        assert_eq!(ev3.seq, 3);
+
+        // Invalidating cache re-hydrates external writes (e.g. cloud sync)
+        store_a.invalidate_cache(None);
+        assert_eq!(store_a.list("s-persist", None).len(), 3);
     }
 }

@@ -656,7 +656,7 @@ pub struct Artifact {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactVersion {
     pub artifact_id: String,
     pub version: u32,
@@ -665,7 +665,7 @@ pub struct ArtifactVersion {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileCheckpoint {
     pub id: String,
     pub session_id: String,
@@ -676,11 +676,39 @@ pub struct FileCheckpoint {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChecklistItem {
     pub id: String,
     pub title: String,
     pub status: String, // pending | in_progress | done | failed
+}
+
+/// Lifecycle event kinds forming a DSH-style turn-enclosure execution trajectory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrajectoryKind {
+    TurnStart,
+    StepStart,
+    ContextCompacted,
+    RetryScheduled,
+    SteeringInjected,
+    ToolWavePlanned,
+    DoomLoopNudge,
+    StepEnd,
+    TurnEnd,
+}
+
+/// One structured execution trajectory entry belonging to a session turn/step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrajectoryEvent {
+    pub seq: u64,
+    pub session_id: String,
+    pub turn: u32,
+    pub step: u32,
+    pub kind: TrajectoryKind,
+    pub summary: String,
+    pub meta: serde_json::Value,
+    pub timestamp: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

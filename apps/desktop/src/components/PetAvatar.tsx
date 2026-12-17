@@ -5,7 +5,10 @@ import {
   AI_CHARACTER_3D_AVATARS,
   findAiCharacter3DAvatar,
 } from "../utils/aiCharacterAvatars";
-import type { ThreeAvatarAction } from "../utils/avatarMotionEngine";
+import type {
+  AutonomousMotionCadence,
+  ThreeAvatarAction,
+} from "../utils/avatarMotionEngine";
 import type { RigAdapterSummary } from "../utils/avatarRigAdapter";
 import type {
   CompanionCareConfig,
@@ -1408,6 +1411,10 @@ export interface PetAvatarProps {
   cameraOffsetYOverride?: number;
   /** Optional callback reporting which universal 3D rig adapter bound to the loaded model */
   onRigReady?: (summary: RigAdapterSummary) => void;
+  /** Frequency of autonomous randomized idle interactions ("off" | "calm" | "lively" | "playful") */
+  autoMotionCadence?: AutonomousMotionCadence;
+  /** Fired whenever the autonomous scheduler triggers a random motion */
+  onAutonomousAction?: (action: ThreeAvatarAction) => void;
 }
 
 function starPath(cx: number, cy: number, r: number): string {
@@ -1433,6 +1440,8 @@ export function PetAvatar({
   cameraZoomOverride,
   cameraOffsetYOverride,
   onRigReady,
+  autoMotionCadence,
+  onAutonomousAction,
 }: PetAvatarProps) {
   const uid = useId().replace(/:/g, "");
   const customAvatars = useCustomAvatars();
@@ -5051,6 +5060,8 @@ export function PetAvatar({
             actionNonce={actionNonce}
             interactiveOrbit={interactiveOrbit}
             onRigReady={onRigReady}
+            autoMotionCadence={autoMotionCadence}
+            onAutonomousAction={onAutonomousAction}
             onError={() => {
               if (currentAvatarKey) {
                 setFailedAvatarKey(currentAvatarKey);
@@ -5094,6 +5105,8 @@ export function PetAvatar({
             actionNonce={actionNonce}
             interactiveOrbit={interactiveOrbit}
             onRigReady={onRigReady}
+            autoMotionCadence={autoMotionCadence}
+            onAutonomousAction={onAutonomousAction}
             onError={() => {
               if (currentAvatarKey) {
                 setFailedAvatarKey(currentAvatarKey);
@@ -5182,6 +5195,8 @@ export function PetAvatar({
               actionNonce={actionNonce}
               interactiveOrbit={interactiveOrbit}
               onRigReady={onRigReady}
+              autoMotionCadence={autoMotionCadence}
+              onAutonomousAction={onAutonomousAction}
               onError={() => {
                 if (currentAvatarKey) {
                   setFailedAvatarKey(currentAvatarKey);

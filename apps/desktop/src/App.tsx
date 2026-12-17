@@ -2439,6 +2439,107 @@ export function App() {
     }
   };
 
+  // Mirror client-side UI preferences & sidebar folders to SQLite so WebDAV sync restores them across devices
+  const clientUiHydratedRef = useRef(false);
+  const clientUiApplyingRemoteRef = useRef(false);
+  const clientUiSaveTimerRef = useRef<number | null>(null);
+
+  const applyHydratedClientUiState = useCallback((raw: Record<string, unknown> | null | undefined) => {
+    if (!raw || typeof raw !== "object") return;
+    clientUiApplyingRemoteRef.current = true;
+    try {
+      if (raw.ui_prefs_v2 && typeof raw.ui_prefs_v2 === "object") {
+        const mergedPrefs = { ...DEFAULT_UI_PREFS, ...(raw.ui_prefs_v2 as Partial<UiPrefs>) };
+        setUiPrefs(mergedPrefs);
+        try {
+          localStorage.setItem("cr_ui_prefs_v2", JSON.stringify(mergedPrefs));
+        } catch {
+          // ignore
+        }
+      }
+      if (Array.isArray(raw.custom_folders)) {
+        const nextFolders = raw.custom_folders as CustomFolder[];
+        setFolders(nextFolders);
+        try {
+          localStorage.setItem("cr_custom_folders", JSON.stringify(nextFolders));
+        } catch {
+          // ignore
+        }
+      }
+      if (typeof raw.auto_motion_cadence === "string" && raw.auto_motion_cadence.trim()) {
+        try {
+          localStorage.setItem("orrery.auto_motion_cadence", raw.auto_motion_cadence);
+        } catch {
+          // ignore
+        }
+      }
+      if (typeof raw.browser_zoom === "number" && Number.isFinite(raw.browser_zoom)) {
+        try {
+          localStorage.setItem("cr_browser_zoom", String(raw.browser_zoom));
+        } catch {
+          // ignore
+        }
+      }
+    } finally {
+      window.setTimeout(() => {
+        clientUiApplyingRemoteRef.current = false;
+      }, 150);
+    }
+  }, []);
+
+  const buildCurrentClientUiState = useCallback(
+    (nextPrefs: UiPrefs, nextFolders: CustomFolder[]): Record<string, unknown> => {
+      let autoCadence: string | undefined;
+      let browserZoom: number | undefined;
+      try {
+        autoCadence = localStorage.getItem("orrery.auto_motion_cadence") ?? undefined;
+        const z = Number(localStorage.getItem("cr_browser_zoom"));
+        if (Number.isFinite(z) && z > 0) browserZoom = z;
+      } catch {
+        // ignore
+      }
+      return {
+        ui_prefs_v2: nextPrefs,
+        custom_folders: nextFolders,
+        ...(autoCadence ? { auto_motion_cadence: autoCadence } : {}),
+        ...(browserZoom ? { browser_zoom: browserZoom } : {}),
+      };
+    },
+    []
+  );
+
+  // Hydrate persisted client UI state once on startup (or seed SQLite from existing localStorage)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    api
+      .getClientUiState()
+      .then((remote) => {
+        if (cancelled) return;
+        const hasRemote =
+          remote &&
+          typeof remote === "object" &&
+          (Boolean(remote.ui_prefs_v2) ||
+            (Array.isArray(remote.custom_folders) && remote.custom_folders.length > 0) ||
+            typeof remote.auto_motion_cadence === "string" ||
+            typeof remote.browser_zoom === "number");
+        if (hasRemote) {
+          applyHydratedClientUiState(remote);
+        } else {
+          const snapshot = buildCurrentClientUiState(uiPrefs, folders);
+          api.saveClientUiState(snapshot).catch(() => {});
+        }
+        clientUiHydratedRef.current = true;
+      })
+      .catch(() => {
+        clientUiHydratedRef.current = true;
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     try {
       localStorage.setItem("cr_custom_folders", JSON.stringify(folders));
@@ -2446,6 +2547,37 @@ export function App() {
       // ignore
     }
   }, [folders]);
+
+  useEffect(() => {
+    if (!isTauriRuntime() || !clientUiHydratedRef.current || clientUiApplyingRemoteRef.current) {
+      return;
+    }
+    if (clientUiSaveTimerRef.current) {
+      window.clearTimeout(clientUiSaveTimerRef.current);
+    }
+    clientUiSaveTimerRef.current = window.setTimeout(() => {
+      const snapshot = buildCurrentClientUiState(uiPrefs, folders);
+      api.saveClientUiState(snapshot).catch(() => {});
+    }, 400);
+    return () => {
+      if (clientUiSaveTimerRef.current) {
+        window.clearTimeout(clientUiSaveTimerRef.current);
+      }
+    };
+  }, [uiPrefs, folders, buildCurrentClientUiState]);
+
+  // Also persist autonomous motion cadence changes into SQLite client UI state
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const unlisten = listen<string>("auto-motion-cadence-changed", () => {
+      if (!clientUiHydratedRef.current || clientUiApplyingRemoteRef.current) return;
+      const snapshot = buildCurrentClientUiState(uiPrefs, folders);
+      api.saveClientUiState(snapshot).catch(() => {});
+    });
+    return () => {
+      unlisten.then((u) => u());
+    };
+  }, [uiPrefs, folders, buildCurrentClientUiState]);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) ?? null,
@@ -2702,13 +2834,17 @@ export function App() {
     prevScrollTopRef.current = 0;
     (async () => {
       try {
-        const [msgs, arts] = await Promise.all([
+        const [msgs, arts, savedChecklist, savedTrajectory] = await Promise.all([
           api.listMessages(activeSessionId),
           api.listArtifacts(activeSessionId),
+          api.getSessionChecklist(activeSessionId).catch(() => [] as ChecklistItem[]),
+          api.getSessionTrajectory(activeSessionId, 120).catch(() => [] as TrajectoryEvent[]),
         ]);
         if (activeSessionIdRef.current !== activeSessionId) return;
         setMessages(msgs);
         setArtifacts(arts);
+        setChecklist(savedChecklist);
+        setTrajectory(savedTrajectory);
         const requestedArtId = pendingArtifactIdRef.current;
         pendingArtifactIdRef.current = null;
         if (requestedArtId && arts.some((a) => a.id === requestedArtId)) {
@@ -3053,6 +3189,52 @@ export function App() {
       }
     );
 
+    const unlistenCloudSync = listen("cloud-sync-completed", () => {
+      void (async () => {
+        const [
+          freshSessions,
+          freshMemories,
+          freshPet,
+          freshProjects,
+          freshTasks,
+          freshSettings,
+          freshClientUi,
+        ] = await Promise.all([
+          api.listSessions().catch(() => null),
+          api.listMemories().catch(() => null),
+          api.getPetState().catch(() => null),
+          api.listProjects().catch(() => null),
+          api.listScheduledTasks().catch(() => null),
+          api.getSettings().catch(() => null),
+          api.getClientUiState().catch(() => null),
+        ]);
+        if (freshSessions) setSessions(freshSessions);
+        if (freshMemories) setMemories(freshMemories);
+        if (freshPet) setPetState(freshPet);
+        if (freshProjects) setProjects(freshProjects);
+        if (freshTasks) setScheduledTasks(freshTasks);
+        if (freshSettings) setSettings(freshSettings);
+        if (freshClientUi) applyHydratedClientUiState(freshClientUi);
+
+        const currentSid = activeSessionIdRef.current;
+        if (currentSid && !streamingBySessionRef.current[currentSid]) {
+          const [freshMsgs, freshArts, freshChecklist, freshTrajectory] =
+            await Promise.all([
+              api.listMessages(currentSid).catch(() => null),
+              api.listArtifacts(currentSid).catch(() => null),
+              api.getSessionChecklist(currentSid).catch(() => null),
+              api.getSessionTrajectory(currentSid, 120).catch(() => null),
+            ]);
+          if (activeSessionIdRef.current === currentSid) {
+            if (freshMsgs) setMessages(freshMsgs);
+            if (freshArts) setArtifacts(freshArts);
+            if (freshChecklist) setChecklist(freshChecklist);
+            if (freshTrajectory) setTrajectory(freshTrajectory);
+          }
+        }
+      })();
+    });
+
     return () => {
       unlistenPetState.then((u) => u());
       unlistenPetQuickAsk.then((u) => u());
@@ -3060,8 +3242,9 @@ export function App() {
       unlistenOpenPersonal.then((u) => u());
       unlistenProactive.then((u) => u());
       unlistenMaintenance.then((u) => u());
+      unlistenCloudSync.then((u) => u());
     };
-  }, [appendProactiveMessage, openPersonalAgentStudio]);
+  }, [appendProactiveMessage, openPersonalAgentStudio, applyHydratedClientUiState]);
 
   // Listen to Freefall Esc x2 global kill switch & user-input takeover safety events
   useEffect(() => {
@@ -8106,6 +8289,8 @@ export function App() {
               freshProjects,
               freshTasks,
               freshSkills,
+              freshSettings,
+              freshClientUi,
             ] = await Promise.all([
               api.listSessions().catch(() => null),
               api.listMemories().catch(() => null),
@@ -8113,6 +8298,8 @@ export function App() {
               api.listProjects().catch(() => null),
               api.listScheduledTasks().catch(() => null),
               api.listSkills(activeSession?.workspace_dir).catch(() => null),
+              api.getSettings().catch(() => null),
+              api.getClientUiState().catch(() => null),
             ]);
             if (freshSessions) setSessions(freshSessions);
             if (freshMemories) setMemories(freshMemories);
@@ -8120,6 +8307,8 @@ export function App() {
             if (freshProjects) setProjects(freshProjects);
             if (freshTasks) setScheduledTasks(freshTasks);
             if (freshSkills) setSkills(freshSkills);
+            if (freshSettings) setSettings(freshSettings);
+            if (freshClientUi) applyHydratedClientUiState(freshClientUi);
             const currentSid =
               activeSessionIdRef.current ?? freshPet?.personal_session_id ?? null;
             if (
@@ -8132,10 +8321,14 @@ export function App() {
               Promise.all([
                 api.listMessages(currentSid).catch(() => null),
                 api.listArtifacts(currentSid).catch(() => null),
-              ]).then(([freshMsgs, freshArts]) => {
+                api.getSessionChecklist(currentSid).catch(() => null),
+                api.getSessionTrajectory(currentSid, 120).catch(() => null),
+              ]).then(([freshMsgs, freshArts, freshChecklist, freshTrajectory]) => {
                 if (activeSessionIdRef.current === currentSid) {
                   if (freshMsgs) setMessages(freshMsgs);
                   if (freshArts) setArtifacts(freshArts);
+                  if (freshChecklist) setChecklist(freshChecklist);
+                  if (freshTrajectory) setTrajectory(freshTrajectory);
                 }
               });
             }

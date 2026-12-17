@@ -49,11 +49,17 @@ import {
 import { sanitizeInputText } from "../utils/inputSanitizer";
 import { AI_CHARACTER_3D_AVATARS } from "../utils/aiCharacterAvatars";
 import {
+  AUTONOMOUS_MOTION_CADENCES,
+  getAutonomousActionLine,
+  inferReplyAvatarAction,
+  loadAutonomousMotionCadence,
   mapPetInteractionToAction,
   mapToolToAvatarAction,
   MOTION_PACKS,
   nextClickReactionAction,
+  saveAutonomousMotionCadence,
   THREE_AVATAR_ACTIONS,
+  type AutonomousMotionCadence,
   type MotionPackId,
   type ThreeAvatarAction,
 } from "../utils/avatarMotionEngine";
@@ -560,6 +566,18 @@ export function DesktopPetWindow() {
   const [panelOpen, setPanelOpen] = useState(false);
   const [motionPickerOpen, setMotionPickerOpen] = useState(false);
   const [activeMotionPack, setActiveMotionPack] = useState<MotionPackId>("daily");
+  const [autoMotionCadence, setAutoMotionCadence] =
+    useState<AutonomousMotionCadence>(() => loadAutonomousMotionCadence());
+  const updateAutoMotionCadence = useCallback(
+    (next: AutonomousMotionCadence) => {
+      setAutoMotionCadence(next);
+      saveAutonomousMotionCadence(next);
+      if (isTauriRuntime()) {
+        emit("auto-motion-cadence-changed", { cadence: next }).catch(() => {});
+      }
+    },
+    []
+  );
   const [activeLiveToolLabel, setActiveLiveToolLabel] = useState<string | null>(
     null
   );
@@ -571,6 +589,11 @@ export function DesktopPetWindow() {
   const [pops, setPops] = useState<FloatingPop[]>([]);
 
   const mascotAnchorRef = useRef<HTMLDivElement>(null);
+  const overlayStackRef = useRef<HTMLDivElement>(null);
+  const actionPillRef = useRef<HTMLDivElement>(null);
+  const draggingLockRef = useRef(false);
+  const showActionsRef = useRef(false);
+  const syncHitRegionsRef = useRef<() => void>(() => {});
   const chatInputRef = useRef<HTMLInputElement>(null);
   const miniChatScrollRef = useRef<HTMLDivElement>(null);
   const miniUserScrolledUpRef = useRef(false);
@@ -599,6 +622,10 @@ export function DesktopPetWindow() {
   const roundTriggeredThinkRef = useRef(false);
   const roundToolsSettleTimerRef = useRef<number | null>(null);
   const sessionRoundHadToolsRef = useRef<Record<string, boolean>>({});
+  const roundReplyTextRef = useRef<string>("");
+  const uiOverlayOpenRef = useRef(false);
+  const hasActiveBubbleRef = useRef(false);
+  const hasLiveToolRef = useRef(false);
 
   const [voiceRecording, setVoiceRecording] = useState(false);
   const [voiceTranscribing, setVoiceTranscribing] = useState(false);
@@ -1178,6 +1205,21 @@ export function DesktopPetWindow() {
       }
     });
 
+    const unlistenAutoCadence = listen<{ cadence?: AutonomousMotionCadence }>(
+      "auto-motion-cadence-changed",
+      (ev) => {
+        const next = ev.payload?.cadence;
+        if (
+          next === "off" ||
+          next === "calm" ||
+          next === "lively" ||
+          next === "playful"
+        ) {
+          setAutoMotionCadence(next);
+        }
+      }
+    );
+
     const unlistenApprovalResolved = listen<{ approval_id?: string }>(
       "approval-resolved",
       (ev) => {
@@ -1262,6 +1304,7 @@ export function DesktopPetWindow() {
           clearRoundSettleTimer();
           roundHadToolsRef.current = false;
           roundTriggeredThinkRef.current = false;
+          roundReplyTextRef.current = "";
           flushMiniDelta();
           setMiniStreaming(true);
           setMiniTurns((prev) =>
@@ -1400,6 +1443,7 @@ export function DesktopPetWindow() {
           );
         } else if (e.type === "text_delta") {
           clearRoundSettleTimer();
+          roundReplyTextRef.current = (roundReplyTextRef.current + e.delta).slice(-400);
           setMiniStreaming(true);
           const buf = miniDeltaRef.current;
           buf.delta += e.delta;
@@ -1635,7 +1679,14 @@ export function DesktopPetWindow() {
           }
           setActiveLiveToolLabel(null);
           updateAgentPose("celebrate");
-          trigger3DAction(Math.random() < 0.5 ? "cheer" : "wink");
+          trigger3DAction(
+            isPersonalSession && roundReplyTextRef.current.trim()
+              ? inferReplyAvatarAction(roundReplyTextRef.current)
+              : Math.random() < 0.5
+              ? "cheer"
+              : "wink"
+          );
+          roundReplyTextRef.current = "";
           if (!miniChatOpenRef.current) {
             flashBubble(getPersonalityBubble(personality, "celebrate"), 4500);
           }
@@ -1690,6 +1741,19 @@ export function DesktopPetWindow() {
             ? "happy"
             : "happy";
         flashOverridePose(pose, 9000);
+        const proactiveAction: ThreeAvatarAction =
+          payload.reminder_kind === "night"
+            ? "sleepy"
+            : payload.reminder_kind === "stretch"
+            ? "stretch"
+            : payload.reminder_kind === "morning"
+            ? "wave"
+            : payload.reminder_kind === "water"
+            ? "encourage"
+            : Math.random() < 0.5
+            ? "wink"
+            : "blow_kiss";
+        trigger3DAction(proactiveAction);
 
         const text =
           (payload.message ? extractMessageText(payload.message) : "") ||
@@ -1728,6 +1792,7 @@ export function DesktopPetWindow() {
       unlistenPet.then((u) => u());
       unlistenQuickAsk.then((u) => u());
       unlistenTheme.then((u) => u());
+      unlistenAutoCadence.then((u) => u());
       unlistenApprovalResolved.then((u) => u());
       unlistenAgent.then((u) => u());
       unlistenProactive.then((u) => u());
@@ -1943,11 +2008,17 @@ export function DesktopPetWindow() {
       if (e.button !== 0) return;
       dragCleanupRef.current?.();
       dragStartRef.current = { x: e.clientX, y: e.clientY, dragged: false };
+      draggingLockRef.current = true;
+      syncHitRegionsRef.current();
 
       const cleanup = () => {
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
         window.removeEventListener("blur", onUp);
+        if (draggingLockRef.current) {
+          draggingLockRef.current = false;
+          syncHitRegionsRef.current();
+        }
         if (dragCleanupRef.current === cleanup) {
           dragCleanupRef.current = null;
         }
@@ -1965,9 +2036,15 @@ export function DesktopPetWindow() {
           }
           cleanup();
           if (isTauriRuntime()) {
+            draggingLockRef.current = true;
+            syncHitRegionsRef.current();
             getCurrentWindow()
               .startDragging()
-              .catch(() => {});
+              .catch(() => {})
+              .finally(() => {
+                draggingLockRef.current = false;
+                syncHitRegionsRef.current();
+              });
           }
         }
       };
@@ -2212,6 +2289,7 @@ export function DesktopPetWindow() {
     pet.personality === "custom" ? "自定义人设" : personalityMeta.label;
 
   const showActions = hovered || miniChatOpen || panelOpen || motionPickerOpen;
+  showActionsRef.current = showActions;
   const hasTallOverlay = Boolean(
     currentApproval || panelOpen || miniChatOpen || motionPickerOpen
   );
@@ -2243,6 +2321,97 @@ export function DesktopPetWindow() {
       !hasLiveToolPill
   );
 
+  uiOverlayOpenRef.current = Boolean(
+    currentApproval || panelOpen || miniChatOpen || motionPickerOpen
+  );
+  hasActiveBubbleRef.current = Boolean(bubble);
+  hasLiveToolRef.current = Boolean(activeLiveToolLabel);
+
+  const handleAutonomousAction = useCallback(
+    (act: ThreeAvatarAction) => {
+      const meta = THREE_AVATAR_ACTIONS.find((a) => a.id === act);
+      if (meta) {
+        spawnPop(`${meta.emoji} ${meta.label}`);
+      }
+      // When collapsed & quiet, occasionally accompany random actions with a short playful micro-line
+      if (
+        !uiOverlayOpenRef.current &&
+        !hasActiveBubbleRef.current &&
+        !hasLiveToolRef.current &&
+        Math.random() < 0.58
+      ) {
+        flashBubble(getAutonomousActionLine(act, personalityRef.current), 4400);
+      }
+    },
+    [flashBubble, spawnPop]
+  );
+
+  // Report exact pixel-tight interactive DOM rects to Rust so all surrounding transparent
+  // regions of the floating pet window pass mouse clicks straight through to apps underneath!
+  const syncPetHitRegions = useCallback(() => {
+    if (!isTauriRuntime()) return;
+    const rects: { x: number; y: number; w: number; h: number }[] = [];
+
+    const overlayStack = overlayStackRef.current;
+    if (overlayStack) {
+      for (const child of Array.from(overlayStack.children)) {
+        const r = child.getBoundingClientRect();
+        if (r.width > 2 && r.height > 2) {
+          rects.push({
+            x: Math.max(0, r.left - 3),
+            y: Math.max(0, r.top - 3),
+            w: r.width + 6,
+            h: r.height + 6,
+          });
+        }
+      }
+    }
+
+    const mascot = mascotAnchorRef.current;
+    if (mascot) {
+      const r = mascot.getBoundingClientRect();
+      if (r.width > 4 && r.height > 4) {
+        // Inset horizontally so transparent canvas margins beside the standing figure stay click-through
+        const insetX = Math.min(18, Math.round(r.width * 0.14));
+        rects.push({
+          x: r.left + insetX,
+          y: r.top + 2,
+          w: Math.max(48, r.width - insetX * 2),
+          h: Math.max(48, r.height - 2),
+        });
+      }
+    }
+
+    if (showActionsRef.current && actionPillRef.current) {
+      const r = actionPillRef.current.getBoundingClientRect();
+      if (r.width > 4 && r.height > 4) {
+        // Bridge 10px upward to mascot bottom so cursor glides smoothly onto the quick-action pill
+        rects.push({
+          x: Math.max(0, r.left - 4),
+          y: Math.max(0, r.top - 10),
+          w: r.width + 8,
+          h: r.height + 14,
+        });
+      }
+    }
+
+    api.setPetHitRegions(rects, draggingLockRef.current).catch(() => {});
+  }, []);
+  syncHitRegionsRef.current = syncPetHitRegions;
+
+  // Clear hover state cleanly when Rust switches the window into click-through mode
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const unlisten = listen<boolean>("pet-cursor-passthrough", (ev) => {
+      if (ev.payload === true) {
+        handleWindowMouseLeave();
+      }
+    });
+    return () => {
+      unlisten.then((u) => u());
+    };
+  }, [handleWindowMouseLeave]);
+
   // Auto-sync floating pet window size anchored at bottom-center (zero clipping for bubbles & drawers!)
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -2256,7 +2425,15 @@ export function DesktopPetWindow() {
         : hasVisibleBubble || hasLiveToolPill
         ? "bubble"
         : "compact";
-    api.setPetWindowMode(mode).catch(() => {});
+    api
+      .setPetWindowMode(mode)
+      .then(() => {
+        requestAnimationFrame(() => {
+          syncPetHitRegions();
+          window.setTimeout(syncPetHitRegions, 60);
+        });
+      })
+      .catch(() => {});
   }, [
     miniChatOpen,
     miniChatExpanded,
@@ -2265,6 +2442,38 @@ export function DesktopPetWindow() {
     currentApproval,
     hasVisibleBubble,
     hasLiveToolPill,
+    syncPetHitRegions,
+  ]);
+
+  // Keep transparent click-through hit regions synced on layout/hover/bubble changes & resizes
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const raf = requestAnimationFrame(syncPetHitRegions);
+    const onResize = () => requestAnimationFrame(syncPetHitRegions);
+    window.addEventListener("resize", onResize);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && overlayStackRef.current) {
+      ro = new ResizeObserver(() => requestAnimationFrame(syncPetHitRegions));
+      ro.observe(overlayStackRef.current);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("resize", onResize);
+      ro?.disconnect();
+    };
+  }, [
+    showActions,
+    hasTallOverlay,
+    hasVisibleBubble,
+    hasLiveToolPill,
+    displayBubble,
+    activeLiveToolLabel,
+    miniChatOpen,
+    miniChatExpanded,
+    panelOpen,
+    motionPickerOpen,
+    currentApproval,
+    syncPetHitRegions,
   ]);
 
   return (
@@ -2276,6 +2485,7 @@ export function DesktopPetWindow() {
     >
       {/* TOP OVERLAY STACK — uses flex-1 min-h-0 whenever a drawer OR speech bubble is visible so NOTHING ever clips! */}
       <div
+        ref={overlayStackRef}
         className={`w-full flex flex-col items-center justify-end min-h-0 ${
           hasTallOverlay
             ? "flex-1 overflow-hidden mb-1.5"
@@ -3254,6 +3464,31 @@ export function DesktopPetWindow() {
                       </button>
                     ))}
                   </div>
+                  <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-[var(--border-subtle)]/50">
+                    <span className="text-[9.5px] text-[var(--text-muted)] shrink-0">
+                      定时随机互动
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {AUTONOMOUS_MOTION_CADENCES.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => {
+                            updateAutoMotionCadence(c.id);
+                            spawnPop(`自主互动 · ${c.label}`);
+                          }}
+                          className={`px-1.5 py-0.5 rounded-md text-[9px] font-medium transition-colors cursor-pointer ${
+                            autoMotionCadence === c.id
+                              ? "bg-[#D97757] text-white"
+                              : "bg-[var(--bg-card)] text-[var(--text-muted)] border border-[var(--border-subtle)] hover:text-[var(--text-primary)]"
+                          }`}
+                          title={c.hint}
+                        >
+                          {c.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 </div>
 
                 {(pet.species === "puppy" || pet.species === "kitten") && (
@@ -3586,6 +3821,32 @@ export function DesktopPetWindow() {
                 </button>
               ))}
             </div>
+
+            <div className="flex items-center justify-between gap-1.5 pt-1.5 border-t border-[var(--border-subtle)]/70">
+              <span className="text-[9.5px] text-[var(--text-muted)] shrink-0">
+                定时随机动作
+              </span>
+              <div className="flex items-center gap-1">
+                {AUTONOMOUS_MOTION_CADENCES.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => {
+                      updateAutoMotionCadence(c.id);
+                      spawnPop(`自主互动 · ${c.label}`);
+                    }}
+                    className={`px-1.5 py-0.5 rounded-md text-[9.5px] font-medium transition-colors cursor-pointer ${
+                      autoMotionCadence === c.id
+                        ? "bg-[#D97757] text-white"
+                        : "bg-[var(--bg-card)] text-[var(--text-muted)] border border-[var(--border-subtle)] hover:text-[var(--text-primary)]"
+                    }`}
+                    title={c.hint}
+                  >
+                    {c.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
         )}
 
@@ -3698,12 +3959,15 @@ export function DesktopPetWindow() {
             eyeOffset={eyeOffset}
             action={avatarAction}
             actionNonce={avatarActionNonce}
+            autoMotionCadence={autoMotionCadence}
+            onAutonomousAction={handleAutonomousAction}
           />
         </div>
       </div>
 
-      {/* HOVER QUICK ACTION PILL: 抚摸 / 打招呼 / 喂食 / 聊天 / 更多 */}
+      {/* HOVER QUICK ACTION PILL: 抚摸 / 打招呼 / 喂食 / 动作 / 屏控 / 聊天 / 更多 */}
       <div
+        ref={actionPillRef}
         className={`shrink-0 mt-1 flex items-center gap-0.5 px-1.5 py-1 rounded-full bg-[#FFFDFA]/90 dark:bg-[#232220]/90 backdrop-blur-xl border border-[var(--border-subtle)]/90 shadow-[0_8px_22px_rgba(20,18,16,0.16)] transition-all duration-200 ${
           showActions
             ? "opacity-100 translate-y-0 pointer-events-auto"

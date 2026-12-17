@@ -693,16 +693,28 @@ export function SettingsModal({
       if (typeof report.avatars_synced === "number" && report.avatars_synced > 0) {
         extras.push(`自定义形象 ${report.avatars_synced} 个`);
       }
+      if (typeof report.attachments_synced === "number" && report.attachments_synced > 0) {
+        extras.push(`附件 ${report.attachments_synced} 个`);
+      }
       if (typeof report.memories_synced === "number") {
         extras.push(`长期记忆 ${report.memories_synced} 条`);
       }
       if (typeof report.diary_synced === "number") {
         extras.push(`手账日记 ${report.diary_synced} 篇`);
       }
+      if (report.settings_synced) {
+        extras.push("通用配置与文件夹已同步");
+      }
       if (typeof report.companion_synced === "boolean") {
         extras.push(
           report.companion_synced ? "伴侣档案已同步" : "伴侣档案无变更"
         );
+      }
+      if (
+        typeof report.skipped_oversize_files === "number" &&
+        report.skipped_oversize_files > 0
+      ) {
+        extras.push(`跳过超大文件 ${report.skipped_oversize_files} 个`);
       }
       setSyncStatus(
         extras.length > 0

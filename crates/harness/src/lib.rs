@@ -35,5 +35,5 @@ pub use inbox::{InboxTarget, QueuedInput, SessionInbox};
 pub use retry::{classify_error, ErrorClass, RetryPolicy};
 pub use scheduler::{is_parallel_safe_tool, plan_tool_waves, ToolWave};
 pub use trajectory::{
-    TrajectoryEvent, TrajectoryKind, TrajectoryStore, MAX_EVENTS_PER_SESSION,
+    TrajectoryEvent, TrajectoryKind, TrajectoryPersistence, TrajectoryStore, MAX_EVENTS_PER_SESSION,
 };

@@ -6,6 +6,7 @@ import type {
   Artifact,
   ArtifactVersion,
   BrowserPageSnapshot,
+  ChecklistItem,
   CompanionCareConfig,
   CompanionMaintenanceReport,
   CompanionReminder,
@@ -138,6 +139,12 @@ export const api = {
     invoke<TrajectoryEvent[]>("get_session_trajectory", { sessionId, limit }),
   clearSessionTrajectory: (sessionId: string) =>
     invoke<void>("clear_session_trajectory", { sessionId }),
+  getSessionChecklist: (sessionId: string) =>
+    invoke<ChecklistItem[]>("get_session_checklist", { sessionId }),
+  getClientUiState: () =>
+    invoke<Record<string, unknown>>("get_client_ui_state"),
+  saveClientUiState: (uiState: Record<string, unknown>) =>
+    invoke<void>("save_client_ui_state", { uiState }),
   resolveApproval: (
     approvalId: string,
     decision: "approve_once" | "approve_session" | "deny"
@@ -415,6 +422,14 @@ export const api = {
   setPetWindowMode: (
     mode: "compact" | "bubble" | "popover" | "chat" | "expanded"
   ) => invoke<void>("set_pet_window_mode", { mode }),
+  setPetHitRegions: (
+    rects: { x: number; y: number; w: number; h: number }[],
+    interactiveLock = false
+  ) =>
+    invoke<void>("set_pet_hit_regions", {
+      rects,
+      interactiveLock,
+    }),
   focusMainWindow: (openPersonalSessionId?: string | null) =>
     invoke<void>("focus_main_window", {
       openPersonalSessionId: openPersonalSessionId ?? null,

@@ -28,10 +28,11 @@ import {
 } from "../utils/avatarRigAdapter";
 import {
   VrmMotionController,
+  type AutonomousMotionCadence,
   type ThreeAvatarAction,
 } from "../utils/avatarMotionEngine";
 
-export type { RigAdapterSummary, ThreeAvatarAction };
+export type { AutonomousMotionCadence, RigAdapterSummary, ThreeAvatarAction };
 
 const _fxTextureCache = new Map<string, THREE.CanvasTexture>();
 
@@ -105,6 +106,10 @@ export interface ThreeAvatarRendererProps {
   autoRigHumanoid?: HumanoidRigProfile | "auto" | null;
   /** Optional callback reporting which universal rig adapter was bound for portable motion packs */
   onRigReady?: (summary: RigAdapterSummary) => void;
+  /** Frequency of autonomous randomized idle interactions ("off" | "calm" | "lively" | "playful") */
+  autoMotionCadence?: AutonomousMotionCadence;
+  /** Fired whenever the autonomous scheduler triggers a random motion so UI can show synced pops/lines */
+  onAutonomousAction?: (action: ThreeAvatarAction) => void;
   onError?: () => void;
 }
 
@@ -608,6 +613,8 @@ export default function ThreeAvatarRenderer({
   interactiveOrbit = false,
   autoRigHumanoid = null,
   onRigReady,
+  autoMotionCadence = "lively",
+  onAutonomousAction,
   onError,
 }: ThreeAvatarRendererProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -626,6 +633,8 @@ export default function ThreeAvatarRenderer({
     autoRigHumanoid
   );
   const onRigReadyRef = useRef(onRigReady);
+  const autoMotionCadenceRef = useRef<AutonomousMotionCadence>(autoMotionCadence);
+  const onAutonomousActionRef = useRef(onAutonomousAction);
   const onErrorRef = useRef(onError);
   const sizeRef = useRef(size);
 
@@ -655,6 +664,8 @@ export default function ThreeAvatarRenderer({
   characterStyleRef.current = characterStyle;
   autoRigHumanoidRef.current = autoRigHumanoid;
   onRigReadyRef.current = onRigReady;
+  autoMotionCadenceRef.current = autoMotionCadence;
+  onAutonomousActionRef.current = onAutonomousAction;
   onErrorRef.current = onError;
   sizeRef.current = size;
 
@@ -1098,6 +1109,7 @@ export default function ThreeAvatarRenderer({
           smoothPitch,
           voiceLevel: smoothMouth,
           userOrbitYaw: orbitYawRef.current,
+          autoMotionCadence: autoMotionCadenceRef.current,
         });
 
         const expr = vrm.expressionManager;
@@ -1225,6 +1237,10 @@ export default function ThreeAvatarRenderer({
         if (fxCue && isAnim) {
           spawnActionFx(fxCue.kind);
         }
+        const autoAct = motionControllerRef.current.consumeAutonomousAction();
+        if (autoAct && isAnim) {
+          onAutonomousActionRef.current?.(autoAct);
+        }
       } else if (glbRoot && rigAdapter) {
         if (mixer && isAnim) {
           mixer.update(delta);
@@ -1245,10 +1261,15 @@ export default function ThreeAvatarRenderer({
           smoothPitch,
           voiceLevel: smoothMouth,
           userOrbitYaw: orbitYawRef.current,
+          autoMotionCadence: autoMotionCadenceRef.current,
         });
         const fxCue = motionControllerRef.current.consumeFxCue();
         if (fxCue && isAnim) {
           spawnActionFx(fxCue.kind);
+        }
+        const autoAct = motionControllerRef.current.consumeAutonomousAction();
+        if (autoAct && isAnim) {
+          onAutonomousActionRef.current?.(autoAct);
         }
       }
 

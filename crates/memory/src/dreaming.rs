@@ -1676,6 +1676,43 @@ impl MemoryStore {
         Ok(items)
     }
 
+    /// Reconciles `<data_dir>/DREAMS.md` with all entries stored in SQLite `dream_diary`,
+    /// appending any missing synced diary entries in chronological order without clobbering
+    /// existing entries or non-UTF-8 files.
+    pub fn sync_dreams_markdown(&self, data_dir: &std::path::Path) -> Result<bool> {
+        let mut entries = self.list_dream_diary(500)?;
+        if entries.is_empty() {
+            return Ok(false);
+        }
+        entries.reverse(); // chronological order
+
+        let dreams_path: PathBuf = data_dir.join("DREAMS.md");
+        let existing_text = if dreams_path.exists() {
+            let raw = std::fs::read(&dreams_path)?;
+            match String::from_utf8(raw) {
+                Ok(text) => Some(text),
+                Err(_) => return Ok(false), // OpenClaw safety rule: never overwrite non-UTF-8
+            }
+        } else {
+            None
+        };
+
+        let existing_ref = existing_text.as_deref().unwrap_or("");
+        let mut wrote_any = false;
+        let empty_rejections = HashMap::new();
+        for entry in &entries {
+            let timestamp = entry.swept_at.format("%Y-%m-%d %H:%M:%S UTC");
+            let header = format!("## {timestamp} — Dream Consolidation Sweep");
+            if existing_ref.contains(&header) {
+                continue;
+            }
+            if append_dreams_markdown(data_dir, entry, &empty_rejections)?.is_some() {
+                wrote_any = true;
+            }
+        }
+        Ok(wrote_any)
+    }
+
     /// Lists recorded Dream Diary entries, newest first.
     pub fn list_dream_diary(&self, limit: usize) -> Result<Vec<DreamDiaryEntry>> {
         if limit == 0 {

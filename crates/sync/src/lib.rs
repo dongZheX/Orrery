@@ -1,13 +1,13 @@
 use chrono::{DateTime, Utc};
-use cr_core::{CoreError, PetState, Project, Result, ScheduledTask, WebDavSyncConfig};
+use cr_core::{AppSettings, CoreError, PetState, Project, Result, ScheduledTask, WebDavSyncConfig};
 use cr_memory::{MemoryBackupSnapshot, MemoryStore};
-use cr_storage::{SessionSnapshot, Storage};
+use cr_storage::{AttachmentMeta, SessionSnapshot, Storage, StoredClientUiState};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -18,9 +18,10 @@ use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-const MAX_SYNC_FILE_BYTES: u64 = 15 * 1024 * 1024; // 15 MiB per file
-const MAX_SYNC_ARCHIVE_BYTES: u64 = 30 * 1024 * 1024; // 30 MiB raw payload per workspace/avatar pack
-const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024; // 256 KiB per skill text file
+const MAX_SYNC_FILE_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB per file (supports large custom VRM/GLB avatars)
+const MAX_SYNC_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB raw payload per workspace/avatar pack
+const MAX_SKILL_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB per skill text file
+const MAX_SKILL_WALK_DEPTH: usize = 6;
 const IGNORED_WORKSPACE_DIRS: &[&str] = &[
     ".git",
     "node_modules",
@@ -66,6 +67,40 @@ pub struct SyncReport {
     pub workspaces_downloaded: usize,
     #[serde(default)]
     pub avatars_synced: usize,
+    #[serde(default)]
+    pub attachments_synced: usize,
+    #[serde(default)]
+    pub settings_synced: bool,
+    #[serde(default)]
+    pub skipped_oversize_files: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct AttachmentsBackupSnapshot {
+    #[serde(default)]
+    attachments: Vec<AttachmentMeta>,
+    #[serde(default)]
+    uploaded_blobs: BTreeSet<String>,
+    #[serde(default = "Utc::now")]
+    updated_at: DateTime<Utc>,
+}
+
+fn default_portable_settings_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PortableSettingsSnapshot {
+    #[serde(default = "default_portable_settings_version")]
+    version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_settings: Option<AppSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_settings_updated_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_ui_state: Option<StoredClientUiState>,
+    #[serde(default = "Utc::now")]
+    updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -190,6 +225,22 @@ impl WebDavSyncEngine {
         Self::append_segments(&self.base_url(), &["avatars"])
     }
 
+    fn blobs_url(&self) -> String {
+        Self::append_segments(&self.base_url(), &["blobs"])
+    }
+
+    fn blob_file_url(&self, sha256: &str) -> String {
+        Self::append_segments(&self.blobs_url(), &[sha256])
+    }
+
+    fn attachments_meta_url(&self) -> String {
+        Self::append_segments(&self.meta_url(), &["attachments.json"])
+    }
+
+    fn portable_settings_url(&self) -> String {
+        Self::append_segments(&self.meta_url(), &["settings_portable.json"])
+    }
+
     fn memory_vault_url(&self) -> String {
         Self::append_segments(&self.memory_url(), &["memory_vault.json"])
     }
@@ -302,6 +353,7 @@ impl WebDavSyncEngine {
         self.mkcol(&self.meta_url()).await?;
         self.mkcol(&self.workspaces_url()).await?;
         self.mkcol(&self.avatars_url()).await?;
+        self.mkcol(&self.blobs_url()).await?;
         Ok(())
     }
 
@@ -400,7 +452,7 @@ impl WebDavSyncEngine {
 
     async fn upload_snapshot(&self, snapshot: &SessionSnapshot) -> Result<Option<String>> {
         let url = self.session_file_url(&snapshot.session.id);
-        let payload = serde_json::to_string_pretty(snapshot)?;
+        let payload = serde_json::to_string(snapshot)?;
         let resp = self
             .send_with_retry(|| {
                 self.client
@@ -659,6 +711,9 @@ impl WebDavSyncEngine {
             workspaces_uploaded: 0,
             workspaces_downloaded: 0,
             avatars_synced: 0,
+            attachments_synced: 0,
+            settings_synced: false,
+            skipped_oversize_files: 0,
         })
     }
 
@@ -758,10 +813,12 @@ impl WebDavSyncEngine {
 
         // 2. Memory Vault bidirectional sync (memory/memory_vault.json)
         let vault_url = self.memory_vault_url();
+        let mut diary_merged = 0usize;
         if let Some(remote_text) = self.download_optional_text(&vault_url).await? {
             match serde_json::from_str::<MemoryBackupSnapshot>(&remote_text) {
                 Ok(remote_snap) => {
                     let (m_merged, d_merged) = memory.merge_backup_snapshot(&remote_snap)?;
+                    diary_merged = d_merged;
                     info!(
                         "Merged remote memory vault: memories_merged={}, diary_merged={}",
                         m_merged, d_merged
@@ -770,6 +827,11 @@ impl WebDavSyncEngine {
                 Err(e) => {
                     warn!("Remote memory vault JSON invalid ({e}); overwriting with local vault");
                 }
+            }
+        }
+        if diary_merged > 0 || !storage.data_dir().join("DREAMS.md").exists() {
+            if let Err(e) = memory.sync_dreams_markdown(storage.data_dir()) {
+                warn!("Failed to reconcile DREAMS.md after memory sync: {e}");
             }
         }
         let merged_snap = memory.export_backup_snapshot()?;
@@ -811,11 +873,13 @@ impl WebDavSyncEngine {
         report.tasks_synced = self.sync_scheduled_tasks(storage, workspaces_root).await?;
 
         // 6. Custom Skills & Disabled Toggles bidirectional sync (meta/skills.json)
-        report.skills_synced = self.sync_skills(storage.data_dir()).await?;
+        let (skills_synced, skills_skipped) = self.sync_skills(storage.data_dir()).await?;
+        report.skills_synced = skills_synced;
+        report.skipped_oversize_files += skills_skipped;
 
         // 7. Managed Session & Companion Workspace Artifact Files (workspaces/{slug}.zip)
         if let Some(ws_root) = workspaces_root {
-            let (ws_total, ws_up, ws_down) = self
+            let (ws_total, ws_up, ws_down, ws_skipped) = self
                 .sync_dir_packs(
                     ws_root,
                     &self.workspaces_manifest_url(),
@@ -826,12 +890,13 @@ impl WebDavSyncEngine {
             report.workspaces_synced = ws_total;
             report.workspaces_uploaded = ws_up;
             report.workspaces_downloaded = ws_down;
+            report.skipped_oversize_files += ws_skipped;
         }
 
         // 8. User-Imported Custom Avatars (avatars/{slug}.zip, skipping bundled vroid-* models)
         let avatars_root = storage.data_dir().join("avatars");
         if avatars_root.is_dir() || self.download_optional_text(&self.avatars_manifest_url()).await?.is_some() {
-            let (av_total, _, _) = self
+            let (av_total, _, _, av_skipped) = self
                 .sync_dir_packs(
                     &avatars_root,
                     &self.avatars_manifest_url(),
@@ -840,12 +905,26 @@ impl WebDavSyncEngine {
                 )
                 .await?;
             report.avatars_synced = av_total;
+            report.skipped_oversize_files += av_skipped;
         }
 
-        // 9. Unified human-readable summary
+        // 9. Content-Addressed Attachments & Binary Blobs (meta/attachments.json + blobs/{sha256})
+        let (att_synced, att_skipped) = self.sync_attachments_and_blobs(storage).await?;
+        report.attachments_synced = att_synced;
+        report.skipped_oversize_files += att_skipped;
+
+        // 10. Non-Secret Portable AppSettings & Client UI State (meta/settings_portable.json)
+        report.settings_synced = self.sync_portable_settings(storage, workspaces_root).await?;
+
+        // 11. Unified human-readable summary
         report.synced_at = Utc::now();
+        let oversize_note = if report.skipped_oversize_files > 0 {
+            format!(" | {} oversize file(s) skipped", report.skipped_oversize_files)
+        } else {
+            String::new()
+        };
         report.message = format!(
-            "{} | Memory Vault: {} memories, {} diary entries | Projects: {}, Tasks: {}, Skills: {}, Workspaces: {} (↑{} ↓{}), Avatars: {} | Companion state synced",
+            "{} | Memory Vault: {} memories, {} diary entries | Projects: {}, Tasks: {}, Skills: {}, Workspaces: {} (↑{} ↓{}), Avatars: {}, Attachments: {} | Portable settings & Companion synced{}",
             report.message,
             report.memories_synced,
             report.diary_synced,
@@ -856,6 +935,8 @@ impl WebDavSyncEngine {
             report.workspaces_uploaded,
             report.workspaces_downloaded,
             report.avatars_synced,
+            report.attachments_synced,
+            oversize_note,
         );
 
         Ok(report)
@@ -947,9 +1028,9 @@ impl WebDavSyncEngine {
         Ok(final_list.len())
     }
 
-    async fn sync_skills(&self, data_dir: &Path) -> Result<usize> {
+    async fn sync_skills(&self, data_dir: &Path) -> Result<(usize, usize)> {
         let url = self.skills_url();
-        let mut local_snap = collect_local_skills_snapshot(data_dir);
+        let (mut local_snap, skipped_oversize) = collect_local_skills_snapshot(data_dir);
 
         if let Some(raw) = self.download_optional_text(&url).await? {
             match serde_json::from_str::<SkillsBackupSnapshot>(&raw) {
@@ -992,7 +1073,7 @@ impl WebDavSyncEngine {
             let payload = serde_json::to_string_pretty(&local_snap)?;
             self.upload_json_text(&url, payload).await?;
         }
-        Ok(count)
+        Ok((count, skipped_oversize))
     }
 
     async fn sync_dir_packs(
@@ -1001,7 +1082,7 @@ impl WebDavSyncEngine {
         manifest_url: &str,
         zip_url_for: impl Fn(&str) -> String,
         include_slug: impl Fn(&str) -> bool,
-    ) -> Result<(usize, usize, usize)> {
+    ) -> Result<(usize, usize, usize, usize)> {
         let mut remote_manifest: DirPackManifest =
             match self.download_optional_text(manifest_url).await? {
                 Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
@@ -1009,6 +1090,7 @@ impl WebDavSyncEngine {
             };
 
         let mut local_packs: BTreeMap<String, (DirPackEntry, PathBuf)> = BTreeMap::new();
+        let mut skipped_oversize = 0usize;
         if local_root.is_dir()
             && let Ok(entries) = fs::read_dir(local_root)
         {
@@ -1023,7 +1105,9 @@ impl WebDavSyncEngine {
                 if !is_safe_pack_slug(slug) || !include_slug(slug) {
                     continue;
                 }
-                if let Some(digest) = compute_dir_pack_digest(&path) {
+                let (digest_opt, skipped) = compute_dir_pack_digest(&path);
+                skipped_oversize += skipped;
+                if let Some(digest) = digest_opt {
                     local_packs.insert(slug.to_string(), (digest, path));
                 }
             }
@@ -1094,7 +1178,8 @@ impl WebDavSyncEngine {
                     {
                         warn!("Failed to merge remote pack '{slug}': {e}");
                     }
-                    if let Some(merged_digest) = compute_dir_pack_digest(local_dir) {
+                    let (merged_opt, _) = compute_dir_pack_digest(local_dir);
+                    if let Some(merged_digest) = merged_opt {
                         if merged_digest.sha256 != remote_entry.sha256 {
                             match build_dir_pack_zip(local_dir) {
                                 Ok(zip_bytes) => {
@@ -1122,7 +1207,179 @@ impl WebDavSyncEngine {
             self.upload_json_text(manifest_url, payload).await?;
         }
 
-        Ok((remote_manifest.entries.len(), uploaded, downloaded))
+        Ok((remote_manifest.entries.len(), uploaded, downloaded, skipped_oversize))
+    }
+
+    async fn sync_attachments_and_blobs(&self, storage: &Storage) -> Result<(usize, usize)> {
+        let meta_url = self.attachments_meta_url();
+        let local_list = storage.list_attachments()?;
+        let mut merged_meta: BTreeMap<String, AttachmentMeta> = local_list
+            .into_iter()
+            .map(|a| (a.id.clone(), a))
+            .collect();
+        let mut remote_uploaded_blobs: BTreeSet<String> = BTreeSet::new();
+        let mut manifest_dirty = false;
+
+        if let Some(raw) = self.download_optional_text(&meta_url).await? {
+            match serde_json::from_str::<AttachmentsBackupSnapshot>(&raw) {
+                Ok(remote_snap) => {
+                    remote_uploaded_blobs = remote_snap.uploaded_blobs;
+                    for meta in remote_snap.attachments {
+                        if !merged_meta.contains_key(&meta.id) {
+                            storage.upsert_attachment_meta(&meta)?;
+                            merged_meta.insert(meta.id.clone(), meta);
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("Remote attachments.json invalid ({e}); rebuilding from local attachments");
+                    manifest_dirty = true;
+                }
+            }
+        }
+
+        let mut unique_shas: BTreeSet<String> = BTreeSet::new();
+        for meta in merged_meta.values() {
+            if !meta.sha256.is_empty() && meta.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+                unique_shas.insert(meta.sha256.clone());
+            }
+        }
+        // Also discover any local blobs on disk not yet listed in remote manifest
+        if let Ok(entries) = fs::read_dir(storage.blobs_dir()) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                if let Some(name) = entry.file_name().to_str()
+                    && name.len() == 64
+                    && name.chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    unique_shas.insert(name.to_string());
+                }
+            }
+        }
+
+        let mut skipped_oversize = 0usize;
+        for sha in &unique_shas {
+            let local_has = storage.has_blob(sha);
+            let remote_has = remote_uploaded_blobs.contains(sha);
+            if local_has && !remote_has {
+                match storage.read_blob(sha) {
+                    Ok(bytes) => {
+                        if bytes.len() as u64 > MAX_SYNC_FILE_BYTES {
+                            warn!(
+                                "Skipping oversize attachment blob '{sha}' ({} bytes > {} limit)",
+                                bytes.len(),
+                                MAX_SYNC_FILE_BYTES
+                            );
+                            skipped_oversize += 1;
+                            continue;
+                        }
+                        let burl = self.blob_file_url(sha);
+                        self.upload_binary(&burl, "application/octet-stream", bytes)
+                            .await?;
+                        remote_uploaded_blobs.insert(sha.clone());
+                        manifest_dirty = true;
+                    }
+                    Err(e) => {
+                        warn!("Failed reading local blob '{sha}' for upload: {e}");
+                    }
+                }
+            } else if !local_has {
+                let burl = self.blob_file_url(sha);
+                if let Some(bytes) = self.download_optional_bytes(&burl).await? {
+                    if let Err(e) = storage.write_blob_verified(sha, &bytes) {
+                        warn!("Failed verifying/writing synced blob '{sha}': {e}");
+                    } else if remote_uploaded_blobs.insert(sha.clone()) {
+                        manifest_dirty = true;
+                    }
+                }
+            }
+        }
+
+        let total = merged_meta.len().max(remote_uploaded_blobs.len());
+        if manifest_dirty || (!merged_meta.is_empty() && !remote_uploaded_blobs.is_empty()) {
+            let snap = AttachmentsBackupSnapshot {
+                attachments: merged_meta.into_values().collect(),
+                uploaded_blobs: remote_uploaded_blobs,
+                updated_at: Utc::now(),
+            };
+            let payload = serde_json::to_string_pretty(&snap)?;
+            self.upload_json_text(&meta_url, payload).await?;
+        }
+        Ok((total, skipped_oversize))
+    }
+
+    async fn sync_portable_settings(
+        &self,
+        storage: &Storage,
+        workspaces_root: Option<&Path>,
+    ) -> Result<bool> {
+        let url = self.portable_settings_url();
+        let local_has_saved = storage.has_saved_settings()?;
+        let mut local_settings = storage.load_settings()?;
+        let mut local_settings_ts = storage.app_settings_updated_at()?;
+        let mut local_ui_state = storage.load_client_ui_state()?;
+
+        if let Some(raw) = self.download_optional_text(&url).await? {
+            match serde_json::from_str::<PortableSettingsSnapshot>(&raw) {
+                Ok(remote_snap) => {
+                    if let Some(remote_app) = remote_snap.app_settings.as_ref() {
+                        let remote_ts = remote_snap
+                            .app_settings_updated_at
+                            .unwrap_or(remote_snap.updated_at);
+                        let take_remote = !local_has_saved
+                            || local_settings_ts.is_none_or(|lt| remote_ts > lt);
+                        if take_remote {
+                            let merged = merge_portable_app_settings(
+                                &local_settings,
+                                remote_app,
+                                workspaces_root,
+                            );
+                            storage.save_settings_with_timestamp(&merged, remote_ts)?;
+                            local_settings = merged;
+                            local_settings_ts = Some(remote_ts);
+                        }
+                    }
+
+                    if let Some(remote_ui) = remote_snap.client_ui_state.as_ref() {
+                        let take_remote_ui = local_ui_state
+                            .as_ref()
+                            .is_none_or(|lu| remote_ui.updated_at > lu.updated_at);
+                        if take_remote_ui {
+                            storage.save_client_ui_state_with_timestamp(remote_ui)?;
+                            local_ui_state = Some(remote_ui.clone());
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("Remote settings_portable.json invalid ({e}); overwriting with local portable settings");
+                }
+            }
+        }
+
+        let effective_settings_ts = local_settings_ts.unwrap_or_else(Utc::now);
+        let cloud_snap = PortableSettingsSnapshot {
+            version: default_portable_settings_version(),
+            app_settings: if local_has_saved || local_settings_ts.is_some() {
+                Some(redact_app_settings_for_cloud(&local_settings))
+            } else {
+                None
+            },
+            app_settings_updated_at: if local_has_saved || local_settings_ts.is_some() {
+                Some(effective_settings_ts)
+            } else {
+                None
+            },
+            client_ui_state: local_ui_state,
+            updated_at: Utc::now(),
+        };
+        if cloud_snap.app_settings.is_some() || cloud_snap.client_ui_state.is_some() {
+            let payload = serde_json::to_string_pretty(&cloud_snap)?;
+            self.upload_json_text(&url, payload).await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Pulls pending remote mobile commands from `inbox/mobile_commands.json` and clears
@@ -1343,10 +1600,109 @@ fn remap_managed_workspace_path(raw: &str, local_workspaces_root: &Path) -> Opti
     Some(local_workspaces_root.join(safe_tail).to_string_lossy().to_string())
 }
 
+fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    [
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "AUTH",
+        "CREDENTIAL",
+        "COOKIE",
+        "PRIVATE",
+        "BEARER",
+    ]
+    .iter()
+    .any(|needle| upper.contains(needle))
+}
+
+fn redact_app_settings_for_cloud(settings: &AppSettings) -> AppSettings {
+    let mut cloud = settings.clone();
+    cloud.anthropic.api_key.clear();
+    cloud.openai.api_key.clear();
+    cloud.gemini.api_key.clear();
+    cloud.webdav = WebDavSyncConfig::default();
+    cloud.search.serper_api_key.clear();
+    cloud.search.tavily_api_key.clear();
+    cloud.search.brave_api_key.clear();
+
+    // Only keep default_workspace in cloud if it points inside managed Orrery-Workspaces
+    if let Some(ws) = cloud.default_workspace.as_deref() {
+        if !ws.replace('\\', "/").contains("/Orrery-Workspaces/") {
+            cloud.default_workspace = None;
+        }
+    }
+
+    for srv in &mut cloud.mcp_servers {
+        srv.env.retain(|k, _| !is_sensitive_env_key(k));
+    }
+    for harness in &mut cloud.acp_harnesses {
+        harness.env.retain(|k, _| !is_sensitive_env_key(k));
+    }
+    cloud
+}
+
+fn merge_portable_app_settings(
+    local: &AppSettings,
+    remote_redacted: &AppSettings,
+    local_workspaces_root: Option<&Path>,
+) -> AppSettings {
+    let mut merged = remote_redacted.clone();
+
+    // Always preserve local machine's secret credentials & WebDAV configuration
+    merged.anthropic.api_key = local.anthropic.api_key.clone();
+    merged.openai.api_key = local.openai.api_key.clone();
+    merged.gemini.api_key = local.gemini.api_key.clone();
+    merged.webdav = local.webdav.clone();
+    merged.search.serper_api_key = local.search.serper_api_key.clone();
+    merged.search.tavily_api_key = local.search.tavily_api_key.clone();
+    merged.search.brave_api_key = local.search.brave_api_key.clone();
+
+    if merged.default_workspace.is_some() {
+        if let Some(ws_root) = local_workspaces_root {
+            remap_opt_workspace_path(&mut merged.default_workspace, ws_root);
+        }
+    } else {
+        merged.default_workspace = local.default_workspace.clone();
+    }
+
+    // Re-attach local machine's sensitive env vars on matching MCP servers / ACP harnesses
+    for srv in &mut merged.mcp_servers {
+        if let Some(local_srv) = local.mcp_servers.iter().find(|s| s.id == srv.id) {
+            for (k, v) in &local_srv.env {
+                if is_sensitive_env_key(k) && !v.is_empty() {
+                    srv.env.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    for harness in &mut merged.acp_harnesses {
+        if let Some(local_h) = local.acp_harnesses.iter().find(|h| h.id == harness.id) {
+            for (k, v) in &local_h.env {
+                if is_sensitive_env_key(k) && !v.is_empty() {
+                    harness.env.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+
+    merged
+}
+
 fn remap_snapshot_workspace_paths(snap: &mut SessionSnapshot, local_workspaces_root: &Path) {
     remap_opt_workspace_path(&mut snap.session.workspace_dir, local_workspaces_root);
     for art in &mut snap.artifacts {
         remap_opt_workspace_path(&mut art.file_path, local_workspaces_root);
+    }
+    for cp in &mut snap.file_checkpoints {
+        if !Path::new(&cp.file_path).exists()
+            && let Some(remapped) =
+                remap_managed_workspace_path(&cp.file_path, local_workspaces_root)
+        {
+            cp.file_path = remapped;
+        }
     }
 }
 
@@ -1361,9 +1717,10 @@ fn should_skip_workspace_entry(entry: &walkdir::DirEntry) -> bool {
     false
 }
 
-fn collect_pack_files(dir: &Path) -> Vec<(String, PathBuf, u64, DateTime<Utc>)> {
+fn collect_pack_files(dir: &Path) -> (Vec<(String, PathBuf, u64, DateTime<Utc>)>, usize) {
     let mut files = Vec::new();
     let mut total_bytes = 0u64;
+    let mut skipped_oversize = 0usize;
 
     let walker = WalkDir::new(dir)
         .follow_links(false)
@@ -1380,6 +1737,13 @@ fn collect_pack_files(dir: &Path) -> Vec<(String, PathBuf, u64, DateTime<Utc>)> 
         };
         let len = meta.len();
         if len > MAX_SYNC_FILE_BYTES || total_bytes.saturating_add(len) > MAX_SYNC_ARCHIVE_BYTES {
+            warn!(
+                "Skipping oversize sync file '{}' ({len} bytes; limits {} / {} bytes)",
+                path.display(),
+                MAX_SYNC_FILE_BYTES,
+                MAX_SYNC_ARCHIVE_BYTES
+            );
+            skipped_oversize += 1;
             continue;
         }
         let Ok(rel) = path.strip_prefix(dir) else {
@@ -1399,13 +1763,13 @@ fn collect_pack_files(dir: &Path) -> Vec<(String, PathBuf, u64, DateTime<Utc>)> 
     }
 
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    files
+    (files, skipped_oversize)
 }
 
-fn compute_dir_pack_digest(dir: &Path) -> Option<DirPackEntry> {
-    let files = collect_pack_files(dir);
+fn compute_dir_pack_digest(dir: &Path) -> (Option<DirPackEntry>, usize) {
+    let (files, skipped_oversize) = collect_pack_files(dir);
     if files.is_empty() {
-        return None;
+        return (None, skipped_oversize);
     }
     let mut hasher = Sha256::new();
     let mut total_bytes = 0u64;
@@ -1427,16 +1791,19 @@ fn compute_dir_pack_digest(dir: &Path) -> Option<DirPackEntry> {
         });
     }
 
-    Some(DirPackEntry {
-        sha256: hex::encode(hasher.finalize()),
-        updated_at: latest_mtime.unwrap_or_else(Utc::now),
-        file_count: files.len(),
-        total_bytes,
-    })
+    (
+        Some(DirPackEntry {
+            sha256: hex::encode(hasher.finalize()),
+            updated_at: latest_mtime.unwrap_or_else(Utc::now),
+            file_count: files.len(),
+            total_bytes,
+        }),
+        skipped_oversize,
+    )
 }
 
 fn build_dir_pack_zip(dir: &Path) -> Result<Vec<u8>> {
-    let files = collect_pack_files(dir);
+    let (files, _) = collect_pack_files(dir);
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut cursor);
@@ -1506,7 +1873,7 @@ fn extract_dir_pack_merge(
     Ok(())
 }
 
-fn collect_local_skills_snapshot(data_dir: &Path) -> SkillsBackupSnapshot {
+fn collect_local_skills_snapshot(data_dir: &Path) -> (SkillsBackupSnapshot, usize) {
     let disabled_path = data_dir.join("disabled_skills.json");
     let disabled_skills: Vec<String> = fs::read_to_string(&disabled_path)
         .ok()
@@ -1520,6 +1887,7 @@ fn collect_local_skills_snapshot(data_dir: &Path) -> SkillsBackupSnapshot {
         .unwrap_or_else(|| DateTime::<Utc>::from(SystemTime::UNIX_EPOCH));
 
     let mut skills = BTreeMap::new();
+    let mut skipped_oversize = 0usize;
     let skills_root = data_dir.join("skills");
     if let Ok(entries) = fs::read_dir(&skills_root) {
         for entry in entries.flatten() {
@@ -1535,7 +1903,12 @@ fn collect_local_skills_snapshot(data_dir: &Path) -> SkillsBackupSnapshot {
             }
             let mut files = BTreeMap::new();
             let mut pack_mtime = DateTime::<Utc>::from(SystemTime::UNIX_EPOCH);
-            for sub in WalkDir::new(&dir).max_depth(3).follow_links(false).into_iter().flatten() {
+            for sub in WalkDir::new(&dir)
+                .max_depth(MAX_SKILL_WALK_DEPTH)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
                 if !sub.file_type().is_file() {
                     continue;
                 }
@@ -1543,6 +1916,13 @@ fn collect_local_skills_snapshot(data_dir: &Path) -> SkillsBackupSnapshot {
                     continue;
                 };
                 if meta.len() > MAX_SKILL_FILE_BYTES {
+                    warn!(
+                        "Skipping oversize skill file '{}' ({} bytes > {} limit)",
+                        sub.path().display(),
+                        meta.len(),
+                        MAX_SKILL_FILE_BYTES
+                    );
+                    skipped_oversize += 1;
                     continue;
                 }
                 let Ok(rel) = sub.path().strip_prefix(&dir) else {
@@ -1575,11 +1955,14 @@ fn collect_local_skills_snapshot(data_dir: &Path) -> SkillsBackupSnapshot {
         }
     }
 
-    SkillsBackupSnapshot {
-        disabled_skills,
-        skills,
-        updated_at: latest,
-    }
+    (
+        SkillsBackupSnapshot {
+            disabled_skills,
+            skills,
+            updated_at: latest,
+        },
+        skipped_oversize,
+    )
 }
 
 fn write_disabled_skills(data_dir: &Path, disabled: &[String]) -> Result<()> {
@@ -1663,16 +2046,59 @@ fn parse_remote_inbox_commands(raw: &str) -> Vec<String> {
 }
 
 fn snapshot_has_unseen_items(remote_snap: &SessionSnapshot, local_snap: &SessionSnapshot) -> bool {
-    remote_snap
-        .messages
+    let local_deleted: HashSet<&str> = local_snap
+        .deleted_message_ids
         .iter()
-        .any(|rm| !local_snap.messages.iter().any(|lm| lm.id == rm.id))
-        || remote_snap.artifacts.iter().any(|ra| {
-            !local_snap
-                .artifacts
-                .iter()
-                .any(|la| la.id == ra.id && la.content == ra.content && la.title == ra.title)
+        .map(String::as_str)
+        .collect();
+    let unseen_messages = remote_snap.messages.iter().any(|rm| {
+        !local_deleted.contains(rm.id.as_str())
+            && !local_snap.messages.iter().any(|lm| lm.id == rm.id)
+    });
+    let unseen_deletions = remote_snap
+        .deleted_message_ids
+        .iter()
+        .any(|id| !local_deleted.contains(id.as_str()));
+    let unseen_artifacts = remote_snap.artifacts.iter().any(|ra| {
+        !local_snap
+            .artifacts
+            .iter()
+            .any(|la| la.id == ra.id && la.content == ra.content && la.title == ra.title)
+    });
+    let unseen_artifact_versions = remote_snap.artifact_versions.iter().any(|rav| {
+        !local_snap.artifact_versions.iter().any(|lav| {
+            lav.artifact_id == rav.artifact_id
+                && lav.title == rav.title
+                && lav.content == rav.content
         })
+    });
+    let unseen_checkpoints = remote_snap
+        .file_checkpoints
+        .iter()
+        .any(|rcp| !local_snap.file_checkpoints.iter().any(|lcp| lcp.id == rcp.id));
+    let unseen_trajectory = remote_snap.trajectory_events.iter().any(|rev| {
+        !local_snap.trajectory_events.iter().any(|lev| {
+            lev.turn == rev.turn
+                && lev.step == rev.step
+                && lev.kind == rev.kind
+                && lev.summary == rev.summary
+                && lev.timestamp == rev.timestamp
+        })
+    });
+    let newer_checklist = match (remote_snap.checklist_updated_at, local_snap.checklist_updated_at) {
+        (Some(rt), Some(lt)) => rt > lt,
+        (Some(_), None) => true,
+        (None, None) => !remote_snap.checklist.is_empty() && local_snap.checklist.is_empty(),
+        (None, Some(_)) => false,
+    };
+
+    unseen_messages
+        || unseen_deletions
+        || unseen_artifacts
+        || unseen_artifact_versions
+        || unseen_checkpoints
+        || unseen_trajectory
+        || newer_checklist
 }
 
 fn percent_decode_segment(raw: &str) -> String {
@@ -2219,6 +2645,7 @@ mod tests {
                 "/dav/nested/claude-rust/meta",
                 "/dav/nested/claude-rust/workspaces",
                 "/dav/nested/claude-rust/avatars",
+                "/dav/nested/claude-rust/blobs",
             ]
         );
     }
@@ -2944,6 +3371,336 @@ mod tests {
             fs::read(dir_b.join("avatars/my-cat-photo/avatar.png")).unwrap(),
             b"\x89PNG_CAT"
         );
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+        let _ = fs::remove_dir_all(&mdir_a);
+        let _ = fs::remove_dir_all(&mdir_b);
+    }
+
+    #[tokio::test]
+    async fn full_session_restoration_sync_covers_versions_checkpoints_trajectory_checklist_attachments_settings_dreams_and_anti_resurrection() {
+        let state = Arc::new(Mutex::new(MockDavState::default()));
+        let endpoint = spawn_mock_webdav(state.clone()).await;
+        let (dir_a, dev_a) = temp_storage("restore_a");
+        let (dir_b, dev_b) = temp_storage("restore_b");
+        let (mdir_a, mem_a) = temp_memory("restore_mem_a");
+        let (mdir_b, mem_b) = temp_memory("restore_mem_b");
+        let ws_root_a = dir_a.join("Orrery-Workspaces");
+        let ws_root_b = dir_b.join("Orrery-Workspaces");
+        fs::create_dir_all(&ws_root_a).unwrap();
+        fs::create_dir_all(&ws_root_b).unwrap();
+
+        let engine = WebDavSyncEngine::new(WebDavSyncConfig {
+            enabled: true,
+            endpoint,
+            username: "alice@example.com".into(),
+            password: "webdav-secret-password".into(),
+            remote_dir: "/restore-cloud".into(),
+            auto_sync: false,
+            auto_sync_interval_secs: 120,
+        })
+        .unwrap();
+
+        // 1. Seed Mac A with complete session state
+        let sess_ws_a = ws_root_a.join("s-full");
+        fs::create_dir_all(&sess_ws_a).unwrap();
+        let sess = Session::new(
+            "Full Restore Session",
+            SessionMode::Cowork,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            Some(sess_ws_a.to_string_lossy().to_string()),
+        );
+        dev_a.create_session(&sess).unwrap();
+
+        let mut m1 = Message::new(
+            &sess.id,
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "Please analyze architecture".into(),
+            }],
+        );
+        m1.id = "m-user-1".into();
+        let mut m2 = Message::new(
+            &sess.id,
+            Role::Assistant,
+            vec![
+                ContentBlock::Thinking {
+                    thinking: "Step 1: inspect modules...".into(),
+                    signature: Some("sig-thinking".into()),
+                },
+                ContentBlock::ToolUse {
+                    id: "call-1".into(),
+                    name: "workspace_write_file".into(),
+                    input: serde_json::json!({"path": "plan.md"}),
+                    thought_signature: None,
+                },
+                ContentBlock::Text {
+                    text: "Architecture analyzed.".into(),
+                },
+            ],
+        );
+        m2.id = "m-assistant-2".into();
+        dev_a.save_message(&m1).unwrap();
+        dev_a.save_message(&m2).unwrap();
+
+        // Multi-version artifact (v1 & v2)
+        let now = Utc::now();
+        let mut art = cr_core::Artifact {
+            id: "art-restore-1".into(),
+            session_id: sess.id.clone(),
+            title: "Plan v1".into(),
+            kind: cr_core::ArtifactKind::Markdown,
+            language: None,
+            content: "# V1".into(),
+            file_path: Some(sess_ws_a.join("plan.md").to_string_lossy().to_string()),
+            version: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        dev_a.upsert_artifact(&art).unwrap();
+        art.title = "Plan v2".into();
+        art.content = "# V2 refined".into();
+        dev_a.upsert_artifact(&art).unwrap();
+
+        // File checkpoint
+        dev_a
+            .save_checkpoint(&cr_core::FileCheckpoint {
+                id: "cp-restore-1".into(),
+                session_id: sess.id.clone(),
+                file_path: sess_ws_a.join("plan.md").to_string_lossy().to_string(),
+                existed_before: true,
+                previous_content: Some("# V1".into()),
+                summary: "Before refining plan.md".into(),
+                created_at: now,
+            })
+            .unwrap();
+
+        // Persisted Harness trajectory
+        dev_a
+            .append_trajectory_event(&cr_core::TrajectoryEvent {
+                seq: 1,
+                session_id: sess.id.clone(),
+                turn: 1,
+                step: 0,
+                kind: cr_core::TrajectoryKind::TurnStart,
+                summary: "Turn 1 start".into(),
+                meta: serde_json::json!({}),
+                timestamp: now,
+            })
+            .unwrap();
+        dev_a
+            .append_trajectory_event(&cr_core::TrajectoryEvent {
+                seq: 2,
+                session_id: sess.id.clone(),
+                turn: 1,
+                step: 1,
+                kind: cr_core::TrajectoryKind::TurnEnd,
+                summary: "Turn 1 done".into(),
+                meta: serde_json::json!({}),
+                timestamp: now,
+            })
+            .unwrap();
+
+        // Persisted Co-work checklist
+        dev_a
+            .save_session_checklist(
+                &sess.id,
+                &[cr_core::ChecklistItem {
+                    id: "c1".into(),
+                    title: "Analyze code".into(),
+                    status: "done".into(),
+                }],
+            )
+            .unwrap();
+
+        // Attachment & binary blob
+        let att_bytes = b"BINARY_ATTACHMENT_PAYLOAD_123456";
+        let att = dev_a
+            .save_attachment("diagram.bin", "application/octet-stream", att_bytes)
+            .unwrap();
+
+        // Portable AppSettings with secrets on Mac A + client UI state (folders & prefs)
+        let mut settings_a = AppSettings::default();
+        settings_a.theme = "dark".into();
+        settings_a.default_model = "gpt-5.4".into();
+        settings_a.anthropic.api_key = "sk-ant-secret-mac-a".into();
+        settings_a.search.tavily_api_key = "tvly-secret-mac-a".into();
+        settings_a.webdav.password = "webdav-secret-password".into();
+        settings_a.mcp_servers.push(cr_core::McpServerConfig {
+            id: "mcp-gh".into(),
+            name: "GitHub".into(),
+            command: "npx".into(),
+            args: vec!["@mcp/github".into()],
+            env: HashMap::from([
+                ("NODE_ENV".into(), "production".into()),
+                ("GITHUB_TOKEN".into(), "ghp_secret_mac_a".into()),
+            ]),
+            enabled: true,
+        });
+        dev_a
+            .save_settings_with_timestamp(&settings_a, now + chrono::Duration::seconds(10))
+            .unwrap();
+        dev_a
+            .save_client_ui_state(serde_json::json!({
+                "custom_folders": [{"id": "f1", "name": "Infra", "sessionIds": [sess.id]}],
+                "auto_motion_cadence": "playful"
+            }))
+            .unwrap();
+
+        // Dream diary entry in MemoryStore A
+        mem_a
+            .merge_backup_snapshot(&cr_memory::MemoryBackupSnapshot {
+                version: 1,
+                exported_at: now,
+                memories: vec![],
+                dream_diary: vec![cr_memory::DreamDiaryEntry {
+                    id: "dream-1".into(),
+                    swept_at: now,
+                    light_staged: 3,
+                    rem_themes: vec!["sync".into()],
+                    deep_promoted: 1,
+                    deep_merged: 0,
+                    deep_skipped: 0,
+                    narrative: "Reflected on complete cloud session recovery.".into(),
+                }],
+                dream_candidates: vec![],
+            })
+            .unwrap();
+
+        // Seed Mac B with its OWN local secrets (older timestamp so Mac A's portable settings win)
+        let mut settings_b = AppSettings::default();
+        settings_b.anthropic.api_key = "sk-ant-local-mac-b".into();
+        settings_b.search.tavily_api_key = "tvly-local-mac-b".into();
+        settings_b.mcp_servers.push(cr_core::McpServerConfig {
+            id: "mcp-gh".into(),
+            name: "GitHub".into(),
+            command: "npx".into(),
+            args: vec![],
+            env: HashMap::from([("GITHUB_TOKEN".into(), "ghp_local_mac_b".into())]),
+            enabled: true,
+        });
+        dev_b
+            .save_settings_with_timestamp(&settings_b, now - chrono::Duration::seconds(30))
+            .unwrap();
+
+        // 2. Sync Mac A -> Cloud -> Mac B
+        let rep_a = engine
+            .sync_everything_with_workspaces(&dev_a, &mem_a, Some(&ws_root_a))
+            .await
+            .unwrap();
+        assert_eq!(rep_a.attachments_synced, 1);
+        assert!(rep_a.settings_synced);
+
+        // Security audit: cloud settings_portable.json must contain ZERO secrets!
+        {
+            let guard = state.lock().unwrap();
+            let raw_settings = String::from_utf8(
+                guard
+                    .files
+                    .get("/dav/restore-cloud/meta/settings_portable.json")
+                    .expect("settings_portable.json uploaded")
+                    .0
+                    .clone(),
+            )
+            .unwrap();
+            assert!(!raw_settings.contains("sk-ant-secret-mac-a"));
+            assert!(!raw_settings.contains("tvly-secret-mac-a"));
+            assert!(!raw_settings.contains("webdav-secret-password"));
+            assert!(!raw_settings.contains("ghp_secret_mac_a"));
+            assert!(raw_settings.contains("NODE_ENV"));
+        }
+
+        let rep_b = engine
+            .sync_everything_with_workspaces(&dev_b, &mem_b, Some(&ws_root_b))
+            .await
+            .unwrap();
+        assert_eq!(rep_b.downloaded, 1);
+        assert_eq!(rep_b.attachments_synced, 1);
+        assert!(rep_b.settings_synced);
+
+        // 3. Verify EVERY piece of session + companion + settings state restored on Mac B
+        let msgs_b = dev_b.list_messages(&sess.id).unwrap();
+        assert_eq!(msgs_b.len(), 2);
+        assert!(msgs_b[1]
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Thinking { thinking, .. } if thinking.contains("Step 1"))));
+
+        assert_eq!(dev_b.list_artifact_versions("art-restore-1").unwrap().len(), 2);
+        let cps_b = dev_b.list_all_checkpoints(&sess.id).unwrap();
+        assert_eq!(cps_b.len(), 1);
+        assert_eq!(
+            cps_b[0].file_path,
+            ws_root_b.join("s-full/plan.md").to_string_lossy().as_ref()
+        );
+        assert_eq!(dev_b.list_trajectory_events(&sess.id, None).unwrap().len(), 2);
+        assert_eq!(dev_b.get_session_checklist(&sess.id).unwrap().len(), 1);
+
+        // Attachment metadata + verified binary blob restored on Mac B
+        assert_eq!(dev_b.list_attachments().unwrap().len(), 1);
+        assert_eq!(dev_b.read_blob(&att.sha256).unwrap(), att_bytes);
+
+        // Portable settings synced while Mac B's local API keys & secret MCP tokens stayed intact!
+        let restored_settings_b = dev_b.load_settings().unwrap();
+        assert_eq!(restored_settings_b.theme, "dark");
+        assert_eq!(restored_settings_b.default_model, "gpt-5.4");
+        assert_eq!(restored_settings_b.anthropic.api_key, "sk-ant-local-mac-b");
+        assert_eq!(restored_settings_b.search.tavily_api_key, "tvly-local-mac-b");
+        let gh_b = restored_settings_b
+            .mcp_servers
+            .iter()
+            .find(|s| s.id == "mcp-gh")
+            .unwrap();
+        assert_eq!(gh_b.env.get("NODE_ENV").map(String::as_str), Some("production"));
+        assert_eq!(
+            gh_b.env.get("GITHUB_TOKEN").map(String::as_str),
+            Some("ghp_local_mac_b")
+        );
+
+        // Client UI state (custom folders & cadence) restored on Mac B
+        let ui_b = dev_b.load_client_ui_state().unwrap().unwrap();
+        assert_eq!(ui_b.data["auto_motion_cadence"], "playful");
+        assert_eq!(ui_b.data["custom_folders"][0]["name"], "Infra");
+
+        // DREAMS.md automatically materialized on Mac B's disk!
+        let dreams_md_b = fs::read_to_string(dir_b.join("DREAMS.md")).unwrap();
+        assert!(dreams_md_b.contains("Reflected on complete cloud session recovery."));
+
+        // 4. Anti-resurrection check: Mac A deletes/compacts m1, syncs; Mac B pulls and purges m1
+        let mut summary = Message::new(
+            &sess.id,
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text: "Summary replacing m1".into(),
+            }],
+        );
+        summary.id = "m-summary-3".into();
+        dev_a
+            .compact_messages_by_ids(&sess.id, &[m1.id.clone()], &summary)
+            .unwrap();
+
+        engine
+            .sync_everything_with_workspaces(&dev_a, &mem_a, Some(&ws_root_a))
+            .await
+            .unwrap();
+        engine
+            .sync_everything_with_workspaces(&dev_b, &mem_b, Some(&ws_root_b))
+            .await
+            .unwrap();
+
+        let msgs_b_after = dev_b.list_messages(&sess.id).unwrap();
+        assert!(msgs_b_after.iter().all(|m| m.id != "m-user-1"));
+        assert!(msgs_b_after.iter().any(|m| m.id == "m-summary-3"));
+
+        // Re-sync Mac A -> m1 stays gone!
+        engine
+            .sync_everything_with_workspaces(&dev_a, &mem_a, Some(&ws_root_a))
+            .await
+            .unwrap();
+        let msgs_a_after = dev_a.list_messages(&sess.id).unwrap();
+        assert!(msgs_a_after.iter().all(|m| m.id != "m-user-1"));
 
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
